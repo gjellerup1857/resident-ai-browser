@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/prism-core",
+    "crates/prism-distiller",
+    "crates/prism-router",
+    "crates/prism-shields",
+    "crates/prism-guard",
+    "crates/prism-dsl",
+    "crates/prism-mcp",
+    "tests/cdp-harness",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+toml = "0.8"
+url = "2.5"
+uniffi = "0.28"
+
+# Sprint 1 core dependencies
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+tokio-util = "0.7"
+rand = "0.8"
+
+# Internal workspace crates
+prism-core = { path = "crates/prism-core" }
+prism-distiller = { path = "crates/prism-distiller" }
+prism-router = { path = "crates/prism-router" }
+prism-shields = { path = "crates/prism-shields" }
+prism-guard = { path = "crates/prism-guard" }
+prism-dsl = { path = "crates/prism-dsl" }
+prism-mcp = { path = "crates/prism-mcp" }

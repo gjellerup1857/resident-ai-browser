@@ -1,0 +1,46 @@
+(* ========================================================================== *)
+(* Project Prism — Browser Action & Policy DSL Grammar (v1.0)                 *)
+(* Parsed and statically verified by `crates/prism-dsl` before execution.     *)
+(*                                                                            *)
+(* STATIC SAFETY INVARIANTS (Enforced by AST Verifier):                       *)
+(*   1. No unbounded loops (`while`/`loop` forbidden; only bounded `repeat`). *)
+(*   2. Total flattened step count MUST be <= 15 (configurable ceiling).      *)
+(*   3. Every `navigate` URL MUST match declared `allow_origins` policy.      *)
+(*   4. Any `click`/`type` resolved as Red-tier still triggers native NSPanel.*)
+(* ========================================================================== *)
+
+program        = policy_block , { statement } ;
+
+policy_block   = "policy" , "{" ,
+                   "allow_origins" , ":" , string_list , ";" ,
+                   [ "max_steps" , ":" , integer , ";" ] ,
+                 "}" ;
+
+statement      = target_stmt
+               | read_stmt
+               | act_stmt
+               | wait_stmt
+               | repeat_stmt ;
+
+target_stmt    = "use" , target_ref , ";" ;
+target_ref     = "@active_tab" | "@sidepanel" | string_literal ;
+
+read_stmt      = "read" , ( "reader" | "axtree" ) , ";" ;
+
+act_stmt       = "click" , node_id , ";"
+               | "type" , node_id , string_literal , ";"
+               | "select" , node_id , string_literal , ";"
+               | "scroll" , ( "up" | "down" ) , integer , ";"
+               | "press" , string_literal , ";"
+               | "navigate" , string_literal , ";" ;
+
+wait_stmt      = "wait" , integer , "ms" , ";" ;
+
+(* Bounded repetition only: count MUST be 1..=5 *)
+repeat_stmt    = "repeat" , integer , "{" , { act_stmt | wait_stmt } , "}" ;
+
+node_id        = "#" , integer ;
+string_list    = "[" , [ string_literal , { "," , string_literal } ] , "]" ;
+string_literal = '"' , { ? any char except '"' and newline ? } , '"' ;
+integer        = digit , { digit } ;
+digit          = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;

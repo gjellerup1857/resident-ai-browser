@@ -1,0 +1,27 @@
+# Build artifacts (Rust & Swift)
+/target/
+/macos/.build/
+/macos/.swiftpm/
+/macos/build/
+
+# Reproducible native binaries & downloaded CEF distribution
+# Rebuild XCFramework via: ./macos/scripts/build-xcframework.sh
+/macos/Frameworks/PrismCore.xcframework/
+# Download prebuilt CEF via: ./macos/scripts/download-cef.sh
+/macos/ThirdParty/CEF/
+
+# Local agent runtime & editor files
+/.agents/
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local runtime databases, logs & secrets (never commit)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.jsonl
+*.env
+.env.*

@@ -1,0 +1,57 @@
+# Project Prism — Default Security & Zero-AI Policy (v1.0)
+# Single Source of Truth loaded by `crates/prism-guard`.
+
+[policy]
+default_max_steps = 15
+expert_max_steps_ceiling = 100
+repeated_noop_abort_threshold = 3
+esc_takeover_budget_ms = 100
+enforce_cross_pane_taint_tracking = true
+default_red_action_policy = "strict" # strict | critical_only | expert_auto_approve
+
+# Security Expert Mode guardrails (human UI-only via macOS LocalAuthentication).
+[expert_mode]
+require_macos_touch_id_to_relax = true
+default_auto_revert_minutes = 30
+auto_revert_on_window_close = true
+show_guard_relaxed_badge = true
+allow_mcp_policy_mutation = false # HARD INVARIANT: never allow LLM/MCP to mutate security settings
+audit_log_enabled = true
+user_allowlist_overrides = []
+
+# Hard-blocked domains: ZERO bytes read or sent to any LLM or MCP client.
+[zero_ai_domains]
+patterns = [
+    # Banking & Payments
+    "*.chase.com",
+    "*.bankofamerica.com",
+    "*.wellsfargo.com",
+    "*.citibank.com",
+    "*.hsbc.com",
+    "*.cathaybk.com.tw",
+    "*.esunbank.com.tw",
+    "*.ctbcbank.com",
+    "*.fubon.com",
+    "*.paypal.com",
+    "*.stripe.com/dashboard*",
+    # Password Managers & Identity Vaults
+    "*.1password.com",
+    "*.bitwarden.com",
+    "*.dashlane.com",
+    # Healthcare & Medical Portals
+    "*.mychart.org",
+    "*.nhi.gov.tw",
+    # Government & Tax Portals
+    "*.irs.gov",
+    "*.etax.nat.gov.tw",
+]
+
+# Deterministic Red-Tier triggers (always require unforgeable native AppKit NSPanel).
+[red_tier_rules]
+sensitive_input_types = ["password", "cc-number", "cc-csc", "cc-exp"]
+blocked_http_methods_without_approval = ["POST", "PUT", "DELETE", "PATCH"]
+high_risk_button_keywords = [
+    "pay", "checkout", "place order", "purchase", "buy now", "confirm payment",
+    "delete", "remove account", "transfer", "wire", "submit", "authorize",
+    "付款", "結帳", "確認付款", "立即購買", "下單", "轉帳", "刪除", "移除帳號", "送出"
+]

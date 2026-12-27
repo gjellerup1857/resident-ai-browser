@@ -1,0 +1,195 @@
+{
+  "$id": "urn:prism:contracts:prism-mcp:v1",
+  "title": "Project Prism Native MCP Server Tool Contracts (macOS v1.0)",
+  "version": "1.0.0",
+  "errorCodes": {
+    "ERR_ZERO_AI_DOMAIN": "Target matches a built-in or user-configured Zero-AI sensitive domain (banking, medical, auth). Hard-blocked with zero bytes read.",
+    "ERR_USER_REJECTED_RED_ACTION": "A Red-tier action was rejected or timed out in the unforgeable native macOS AppKit NSPanel.",
+    "ERR_STALE_AXTREE_REV": "The DOM mutated since the provided axtree_rev. Client must call prism_read_page(mode='axtree') again before acting.",
+    "ERR_TAINT_CROSS_ORIGIN": "Detected untrusted cross-origin or cross-pane (main tab <-> @sidepanel) sensitive data flow requiring explicit approval.",
+    "ERR_SIDEPANEL_AI_DISABLED": "User disabled 'Allow AI Read' on the Native Side Panel Rail."
+  },
+  "tools": [
+    {
+      "name": "prism_list_targets",
+      "riskTier": "green",
+      "description": "List open main browser tabs and the native @sidepanel target with Zero-AI status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "target_id": { "type": "string" },
+                "kind": { "type": "string", "enum": ["main_tab", "sidepanel"] },
+                "url": { "type": "string" },
+                "title": { "type": "string" },
+                "is_active": { "type": "boolean" },
+                "is_zero_ai_blocked": { "type": "boolean" },
+                "ai_read_enabled": { "type": "boolean" }
+              },
+              "required": ["target_id", "kind", "url", "title", "is_active", "is_zero_ai_blocked"]
+            }
+          }
+        },
+        "required": ["targets"]
+      }
+    },
+    {
+      "name": "prism_read_page",
+      "riskTier": "green",
+      "description": "Extract distilled semantic Markdown ('reader') or viewport-scoped interactive AXTree ('axtree') from a tab or '@sidepanel'.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "description": "Target tab ID, '@active_tab', or '@sidepanel'."
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["reader", "axtree"],
+            "default": "axtree"
+          },
+          "delta_since_rev": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional previous axtree_rev to return only changed nodes (Delta Diffing)."
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 8192,
+            "default": 2048
+          }
+        },
+        "required": ["target_id", "mode"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "target_id": { "type": "string" },
+          "axtree_rev": { "type": "integer", "minimum": 1 },
+          "content": { "type": "string" },
+          "estimated_tokens": { "type": "integer" },
+          "is_delta": { "type": "boolean" }
+        },
+        "required": ["target_id", "axtree_rev", "content", "is_delta"]
+      }
+    },
+    {
+      "name": "prism_act",
+      "riskTier": "dynamic",
+      "description": "Execute an atomic browser action on a distilled AXTree node_id. Enforces axtree_rev lock, Taint Tracking, and native NSPanel confirmation for Red actions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "description": "Target tab ID, '@active_tab', or '@sidepanel'."
+          },
+          "axtree_rev": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Revision lock from prism_read_page; returns ERR_STALE_AXTREE_REV if DOM changed."
+          },
+          "action": {
+            "type": "string",
+            "enum": ["click", "type", "scroll", "select", "press_key", "navigate"]
+          },
+          "node_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Short integer interactive node ID assigned by prism-distiller."
+          },
+          "value": {
+            "type": "string",
+            "description": "Input text for 'type', option for 'select', key name for 'press_key', or URL for 'navigate'."
+          },
+          "source_origin": {
+            "type": "string",
+            "description": "Optional origin of the data being typed/submitted for cross-origin and cross-pane Taint Tracking."
+          }
+        },
+        "required": ["target_id", "axtree_rev", "action"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "prism_sidepanel_control",
+      "riskTier": "yellow",
+      "description": "Open, close (physical WebContents teardown), navigate, or toggle AI read permission on the native macOS Side Panel Rail.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["open", "close", "navigate", "toggle_ai_read"]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Required when action is 'navigate'."
+          },
+          "ai_read_enabled": {
+            "type": "boolean",
+            "description": "Required when action is 'toggle_ai_read'."
+          }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "prism_shields_control",
+      "riskTier": "yellow",
+      "description": "Query or change Prism Shields ad/tracker blocking level for a specific site origin.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "origin": {
+            "type": "string",
+            "description": "Site origin (scheme + host + optional port)."
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["standard", "aggressive", "paused"],
+            "description": "Omit to query current mode without modifying."
+          }
+        },
+        "required": ["origin"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "prism_run_dsl",
+      "riskTier": "dynamic",
+      "description": "Execute a statically verified Browser Action & Policy DSL script with strict step budget (max_steps <= 15).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "dsl_source": {
+            "type": "string",
+            "description": "Declarative Browser Action DSL script conforming to contracts/dsl/browser_action_dsl.ebnf."
+          },
+          "max_steps": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 15,
+            "default": 10
+          }
+        },
+        "required": ["dsl_source"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

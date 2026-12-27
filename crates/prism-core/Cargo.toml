@@ -1,0 +1,38 @@
+[package]
+name = "prism-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "prism_core"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+rusqlite.workspace = true
+uniffi.workspace = true
+prism-distiller.workspace = true
+prism-router.workspace = true
+prism-shields.workspace = true
+prism-guard.workspace = true
+prism-dsl.workspace = true
+prism-mcp.workspace = true
+
+[build-dependencies]
+uniffi = { workspace = true, features = ["build"] }

@@ -1,0 +1,176 @@
+namespace prism_core {};
+
+// ============================================================================
+// Project Prism for macOS — UniFFI Core Contract (v1.0)
+// Single Source of Truth between Rust `prism-core` and Swift/AppKit `PrismApp`
+// ============================================================================
+
+[Error]
+enum PrismError {
+    "ZeroAiDomain",
+    "UserRejectedRedAction",
+    "StaleAxTreeRev",
+    "TaintCrossOrigin",
+    "SidePanelAiDisabled",
+    "TargetNotFound",
+    "DslStaticCheckFailed",
+    "StepBudgetExceeded",
+    "RouterAllModelsFailed",
+    "InternalError",
+};
+
+enum TargetKind {
+    "MainTab",
+    "SidePanel",
+};
+
+enum ReadMode {
+    "Reader",
+    "AxTree",
+};
+
+enum ActionKind {
+    "Click",
+    "Type",
+    "Scroll",
+    "Select",
+    "PressKey",
+    "Navigate",
+};
+
+enum RiskTier {
+    "Green",
+    "Yellow",
+    "Red",
+};
+
+enum ShieldMode {
+    "Standard",
+    "Aggressive",
+    "Paused",
+};
+
+enum SidePanelCommand {
+    "Open",
+    "Close",
+    "Navigate",
+    "ToggleAiRead",
+};
+
+dictionary BrowserTarget {
+    string target_id;
+    TargetKind kind;
+    string url;
+    string title;
+    boolean is_active;
+    boolean is_zero_ai_blocked;
+    boolean ai_read_enabled;
+};
+
+dictionary ReadPageRequest {
+    string target_id;
+    ReadMode mode;
+    u64? delta_since_rev;
+    u32 max_tokens;
+};
+
+dictionary ReadPageResponse {
+    string target_id;
+    u64 axtree_rev;
+    string content;
+    u32 estimated_tokens;
+    boolean is_delta;
+};
+
+dictionary ActionRequest {
+    string target_id;
+    u64 axtree_rev;
+    ActionKind action;
+    u32? node_id;
+    string? value;
+    string? source_origin;
+};
+
+dictionary ActionResult {
+    boolean executed;
+    RiskTier evaluated_tier;
+    u64 new_axtree_rev;
+    string? message;
+};
+
+dictionary RedActionPrompt {
+    string prompt_id;
+    string target_domain;
+    string action_summary;
+    string? element_label;
+    string? source_origin;
+    boolean is_cross_origin_taint;
+};
+
+dictionary ShieldDecision {
+    boolean block;
+    string? matched_rule;
+    string? redirect_url;
+};
+
+dictionary SidePanelResult {
+    boolean is_open;
+    string? current_url;
+    boolean ai_read_enabled;
+};
+
+enum RedActionPolicy {
+    "Strict",
+    "CriticalOnly",
+    "ExpertAutoApprove",
+};
+
+dictionary SecurityPolicyConfig {
+    boolean zero_ai_domains_enabled;
+    sequence<string> user_allowlist_domains;
+    RedActionPolicy red_action_policy;
+    boolean cross_pane_taint_tracking_enabled;
+    u8 max_agent_steps;
+    u32? auto_revert_minutes;
+    boolean auto_revert_on_window_close;
+};
+
+// Native macOS AppKit callback for unforgeable Red-Tier NSPanel confirmation.
+callback interface NativeSecurityUiCallback {
+    boolean request_red_action_approval(RedActionPrompt prompt);
+};
+
+interface PrismEngine {
+    constructor(string data_dir, string zero_ai_config_path, NativeSecurityUiCallback ui_callback);
+
+    // Target & Reading
+    [Throws=PrismError]
+    sequence<BrowserTarget> list_targets();
+
+    [Throws=PrismError]
+    ReadPageResponse read_page(ReadPageRequest req);
+
+    // Guarded Execution
+    [Throws=PrismError]
+    ActionResult execute_action(ActionRequest req);
+
+    [Throws=PrismError]
+    sequence<ActionResult> run_dsl(string dsl_source, u8 max_steps);
+
+    // Emergency 100ms Hardware Takeover (Esc)
+    void cancel_active_agent();
+
+    // Native AppKit Settings ONLY (after macOS Touch ID / LocalAuthentication).
+    // INVARIANT: NEVER expose this method to `prism-mcp`, DSL, or webpage JS.
+    void update_security_policy(SecurityPolicyConfig config);
+    SecurityPolicyConfig get_security_policy();
+
+    // Prism Shields (called synchronously from CEF OnBeforeResourceLoad)
+    ShieldDecision evaluate_network_request(string request_url, string source_url, string resource_type);
+    void set_shield_mode(string origin, ShieldMode mode);
+    ShieldMode get_shield_mode(string origin);
+
+    // Native Side Panel Control
+    [Throws=PrismError]
+    SidePanelResult control_sidepanel(SidePanelCommand command, string? url, boolean? ai_read_enabled);
+};

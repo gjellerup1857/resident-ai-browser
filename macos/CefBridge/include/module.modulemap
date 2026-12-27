@@ -1,0 +1,4 @@
+module CefBridge {
+    header "PrismCefBridge.h"
+    export *
+}
