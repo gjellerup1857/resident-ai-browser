@@ -117,9 +117,10 @@ public final class CefHostBox: @unchecked Sendable {
     }
 }
 
-/// Represents a single isolated browser tab backed by its own `PrismCefHostHandle` and native `NSView`.
+/// Represents a single isolated browser tab backed by its own `PrismCefHostHandle` and native `NSView`,
+/// with full support for stateful hibernation (physical CEF teardown) and `< 300ms` fast wake.
 @MainActor
-public final class TabItem: Identifiable {
+public final class TabItem: Identifiable, HibernatableTab {
     public let id: UUID
     public let targetID: String
     public private(set) var title: String
@@ -131,15 +132,26 @@ public final class TabItem: Identifiable {
     public private(set) var loadEndCount: Int = 0
     public var shieldMode: ShieldMode
 
-    /// Backing C/ObjC++ CEF host box exposing the underlying `OpaquePointer` (`PrismCefHostHandle *`).
-    public let cefHostBox: CefHostBox
+    /// Whether this tab is currently hibernated with its `PrismCefHostHandle` physically destroyed.
+    public private(set) var isHibernated: Bool = false
+    /// Timestamp of the tab's most recent active interaction (used for 15-min idle & LRU eviction).
+    public var lastActiveAt: Date
+    /// Most recent non-sensitive hibernation snapshot while hibernated (`nil` when live).
+    public private(set) var hibernatedRecord: HibernatedTabRecord?
 
-    /// Convenience accessor returning the active `PrismCefHostHandle` pointer (nil after teardown).
+    /// Backing C/ObjC++ CEF host box exposing the underlying `OpaquePointer` (`PrismCefHostHandle *`).
+    public private(set) var cefHostBox: CefHostBox
+
+    private let coreService: PrismCoreService
+    private let initialSize: CGSize
+    private let callbackRelay: MainActorTabCallbackRelay
+
+    /// Convenience accessor returning the active `PrismCefHostHandle` pointer (nil after teardown/hibernation).
     public var cefHost: OpaquePointer? {
         cefHostBox.rawHandle
     }
 
-    /// Native AppKit `NSView` provided by `CefBridge` for this tab.
+    /// Native AppKit `NSView` provided by `CefBridge` for this tab (nil while hibernated or torn down).
     public var hostView: NSView? {
         guard let handle = cefHost else { return nil }
         return prism_cef_host_get_view(handle)
@@ -161,7 +173,8 @@ public final class TabItem: Identifiable {
         id: UUID = UUID(),
         initialURL: String = AddressBarInputResolver.defaultHomeURL,
         coreService: PrismCoreService,
-        initialSize: CGSize = CGSize(width: 1200, height: 800)
+        initialSize: CGSize = CGSize(width: 1200, height: 800),
+        createdAt: Date = Date()
     ) {
         let resolvedURL = AddressBarInputResolver.resolve(initialURL)
         let origin = AddressBarInputResolver.origin(for: resolvedURL)
@@ -176,58 +189,125 @@ public final class TabItem: Identifiable {
         self.canGoForward = false
         self.blockedCount = 0
         self.shieldMode = coreService.getShieldMode(origin: origin)
+        self.lastActiveAt = createdAt
+        self.coreService = coreService
+        self.initialSize = initialSize
 
-        let createdHandle: OpaquePointer? = targetID.withCString { tid in
-            resolvedURL.withCString { urlCStr in
-                let config = PrismCefHostConfig(
-                    target_kind: .mainTab,
-                    target_id: tid,
-                    initial_url: urlCStr,
-                    width: Double(initialSize.width),
-                    height: Double(initialSize.height)
-                )
-                return prism_cef_host_create(config)
-            }
-        }
-
-        guard let handle = createdHandle else {
-            preconditionFailure("CefBridge failed to allocate PrismCefHostHandle for \(targetID)")
-        }
-
-        // Weak bridge closure box created before `self` escapes via C callbacks.
-        let callbackRelay = MainActorTabCallbackRelay()
-
-        let interceptorContext = CefInterceptorContext(
+        let relay = MainActorTabCallbackRelay()
+        self.callbackRelay = relay
+        self.cefHostBox = Self.allocateCefHostBox(
+            targetID: targetID,
+            initialURL: resolvedURL,
+            initialSize: initialSize,
             coreService: coreService,
-            onBlockedHit: { [callbackRelay] sourceUrl in
-                callbackRelay.notifyBlockedHit(sourceUrl: sourceUrl)
-            }
-        )
-        let interceptorPtr = Unmanaged.passRetained(interceptorContext).toOpaque()
-        prism_cef_host_register_request_interceptor(handle, prismCefRequestInterceptor, interceptorPtr)
-
-        let loadEndContext = CefLoadEndContext { [callbackRelay] pageUrl, statusCode in
-            callbackRelay.notifyLoadEnd(pageUrl: pageUrl, statusCode: statusCode)
-        }
-        let loadEndPtr = Unmanaged.passRetained(loadEndContext).toOpaque()
-        prism_cef_host_register_load_end_callback(handle, prismCefLoadEndCallback, loadEndPtr)
-
-        self.cefHostBox = CefHostBox(
-            handle: handle,
-            interceptorCtx: interceptorPtr,
-            loadEndCtx: loadEndPtr
+            callbackRelay: relay
         )
 
-        callbackRelay.attach(self)
+        relay.attach(self)
         syncNavigationMetadataFromHost(coreService: coreService)
-        prism_cef_host_refresh_view_display(handle)
+        if let handle = cefHost {
+            prism_cef_host_refresh_view_display(handle)
+        }
     }
+
+    // MARK: - Hibernation & Fast Wake (`HibernatableTab`)
+
+    /// Marks this tab active at `date` (resetting its idle hibernation countdown).
+    public func markActive(at date: Date = Date()) {
+        lastActiveAt = date
+    }
+
+    /// Hibernates this tab through `coordinator`, physically destroying its `CefHost` after
+    /// saving a sanitized non-sensitive snapshot.
+    @discardableResult
+    public func hibernate(
+        using coordinator: TabHibernationCoordinator,
+        force: Bool = false
+    ) -> HibernatedTabRecord? {
+        coordinator.hibernate(tab: self, force: force)
+    }
+
+    /// Wakes this tab through `coordinator` if it is currently hibernated (`< 300ms` SLA).
+    @discardableResult
+    public func wakeIfNeeded(using coordinator: TabHibernationCoordinator) -> HibernationWakeResult? {
+        coordinator.wakeIfNeeded(tab: self)
+    }
+
+    /// Sets the host's current scroll position (captured on hibernation and restored on wake).
+    public func setScrollOffset(x: Double, y: Double) {
+        guard let handle = cefHost else { return }
+        prism_cef_host_set_scroll_offset(handle, x, y)
+    }
+
+    /// Sets the host's form state JSON (scrubbed by both CefBridge C++ and Swift sanitizer).
+    public func setFormStateJSON(_ json: String) {
+        guard let handle = cefHost else { return }
+        json.withCString { ptr in
+            prism_cef_host_set_form_state_json(handle, ptr)
+        }
+    }
+
+    public func releaseCefHostForHibernation() {
+        // Preserve `onStateUpdated` and `onSiteBlockedHit` so the tab seamlessly resumes after wake.
+        cefHostBox.teardown()
+    }
+
+    public func markHibernated(record: HibernatedTabRecord) {
+        isHibernated = true
+        isLoading = false
+        url = record.url
+        title = record.title
+        hibernatedRecord = record
+        onStateUpdated?(self)
+    }
+
+    public func restoreCefHostFromHibernation(record: HibernatedTabRecord) {
+        // Ensure any prior handle is cleanly released before allocating a fresh host.
+        cefHostBox.teardown()
+
+        let resolvedURL = AddressBarInputResolver.resolve(record.url)
+        let rebuiltBox = Self.allocateCefHostBox(
+            targetID: targetID,
+            initialURL: resolvedURL,
+            initialSize: initialSize,
+            coreService: coreService,
+            callbackRelay: callbackRelay
+        )
+        cefHostBox = rebuiltBox
+        callbackRelay.attach(self)
+
+        if let handle = rebuiltBox.rawHandle {
+            if !record.title.isEmpty {
+                record.title.withCString { titlePtr in
+                    prism_cef_host_set_title(handle, titlePtr)
+                }
+            }
+            prism_cef_host_set_scroll_offset(handle, record.scrollX, record.scrollY)
+            let safeFormJson = HibernationFormSanitizer.sanitize(record.nonSensitiveFormJson)
+            safeFormJson.withCString { formPtr in
+                prism_cef_host_set_form_state_json(handle, formPtr)
+            }
+            prism_cef_host_refresh_view_display(handle)
+        }
+
+        url = resolvedURL
+        title = record.title.isEmpty ? AddressBarInputResolver.displayTitle(for: resolvedURL) : record.title
+        isHibernated = false
+        isLoading = false
+        hibernatedRecord = nil
+        lastActiveAt = Date()
+        syncNavigationMetadataFromHost(coreService: coreService)
+        onStateUpdated?(self)
+    }
+
+    // MARK: - Navigation & Shields
 
     @discardableResult
     public func navigate(to rawInput: String, coreService: PrismCoreService) -> Bool {
         guard let handle = cefHost else { return false }
         let resolvedURL = AddressBarInputResolver.resolve(rawInput)
         isLoading = true
+        lastActiveAt = Date()
 
         let accepted = resolvedURL.withCString { cUrl in
             prism_cef_host_navigate(handle, cUrl)
@@ -251,6 +331,7 @@ public final class TabItem: Identifiable {
     @discardableResult
     public func goBack(coreService: PrismCoreService) -> Bool {
         guard let handle = cefHost, prism_cef_host_go_back(handle) else { return false }
+        lastActiveAt = Date()
         syncNavigationMetadataFromHost(coreService: coreService)
         prism_cef_host_refresh_view_display(handle)
         onStateUpdated?(self)
@@ -260,6 +341,7 @@ public final class TabItem: Identifiable {
     @discardableResult
     public func goForward(coreService: PrismCoreService) -> Bool {
         guard let handle = cefHost, prism_cef_host_go_forward(handle) else { return false }
+        lastActiveAt = Date()
         syncNavigationMetadataFromHost(coreService: coreService)
         prism_cef_host_refresh_view_display(handle)
         onStateUpdated?(self)
@@ -270,6 +352,7 @@ public final class TabItem: Identifiable {
     public func reload(coreService: PrismCoreService) -> Bool {
         guard let handle = cefHost else { return false }
         isLoading = true
+        lastActiveAt = Date()
         let reloaded = prism_cef_host_reload(handle)
         if reloaded {
             // `isLoading` is cleared by `handleLoadEnd` when `CefBridge` delivers `OnLoadEnd`.
@@ -331,10 +414,57 @@ public final class TabItem: Identifiable {
     public func teardown() {
         onStateUpdated = nil
         onSiteBlockedHit = nil
+        hibernatedRecord = nil
         cefHostBox.teardown()
     }
 
     // MARK: - Internal Callback & Host Sync
+
+    private static func allocateCefHostBox(
+        targetID: String,
+        initialURL: String,
+        initialSize: CGSize,
+        coreService: PrismCoreService,
+        callbackRelay: MainActorTabCallbackRelay
+    ) -> CefHostBox {
+        let createdHandle: OpaquePointer? = targetID.withCString { tid in
+            initialURL.withCString { urlCStr in
+                let config = PrismCefHostConfig(
+                    target_kind: .mainTab,
+                    target_id: tid,
+                    initial_url: urlCStr,
+                    width: Double(initialSize.width),
+                    height: Double(initialSize.height)
+                )
+                return prism_cef_host_create(config)
+            }
+        }
+
+        guard let handle = createdHandle else {
+            preconditionFailure("CefBridge failed to allocate PrismCefHostHandle for \(targetID)")
+        }
+
+        let interceptorContext = CefInterceptorContext(
+            coreService: coreService,
+            onBlockedHit: { [callbackRelay] sourceUrl in
+                callbackRelay.notifyBlockedHit(sourceUrl: sourceUrl)
+            }
+        )
+        let interceptorPtr = Unmanaged.passRetained(interceptorContext).toOpaque()
+        prism_cef_host_register_request_interceptor(handle, prismCefRequestInterceptor, interceptorPtr)
+
+        let loadEndContext = CefLoadEndContext { [callbackRelay] pageUrl, statusCode in
+            callbackRelay.notifyLoadEnd(pageUrl: pageUrl, statusCode: statusCode)
+        }
+        let loadEndPtr = Unmanaged.passRetained(loadEndContext).toOpaque()
+        prism_cef_host_register_load_end_callback(handle, prismCefLoadEndCallback, loadEndPtr)
+
+        return CefHostBox(
+            handle: handle,
+            interceptorCtx: interceptorPtr,
+            loadEndCtx: loadEndPtr
+        )
+    }
 
     fileprivate func recordBlockedHit(sourceUrl: String) {
         if syncBlockedCountFromHost(sourceUrl: sourceUrl) {

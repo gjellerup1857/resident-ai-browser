@@ -1,0 +1,2014 @@
+import AppKit
+import CefBridge
+import Foundation
+import os
+import PrismCoreService
+
+// MARK: - Canonical Target Constants & Host Provider Contract
+
+/// Canonical target identifiers matching `contracts/uniffi/prism_core.udl` and Rust `prism-core`.
+public enum DualTargetConstants {
+    public static let activeTabTargetID = "@active_tab"
+    public static let sidePanelTargetID = "@sidepanel"
+}
+
+/// Immutable point-in-time snapshot of a live browser host (MainTab or SidePanel).
+public struct DualTargetHostSnapshot: Sendable, Equatable, Hashable {
+    public let targetID: String
+    public let kind: TargetKind
+    public let url: String
+    public let title: String
+    public let isActive: Bool
+    public let aiReadEnabled: Bool
+    public let isTornDown: Bool
+
+    public init(
+        targetID: String,
+        kind: TargetKind,
+        url: String,
+        title: String,
+        isActive: Bool,
+        aiReadEnabled: Bool = true,
+        isTornDown: Bool = false
+    ) {
+        self.targetID = targetID
+        self.kind = kind
+        self.url = url
+        self.title = title
+        self.isActive = isActive
+        self.aiReadEnabled = aiReadEnabled
+        self.isTornDown = isTornDown
+    }
+}
+
+/// Audit record emitted whenever a citation jump dispatches a source highlight directive.
+public struct SourceHighlightEvent: Sendable, Equatable {
+    public let targetID: String
+    public let targetKind: TargetKind
+    public let url: String
+    public let citationIndex: Int
+    public let excerpt: String
+    public let snippetAnchor: String
+    public let cdpMessageID: Int32
+    public let cdpDispatched: Bool
+    public let cdpResponseOk: Bool
+    public let timestamp: Date
+
+    public init(
+        targetID: String,
+        targetKind: TargetKind,
+        url: String,
+        citationIndex: Int,
+        excerpt: String,
+        snippetAnchor: String,
+        cdpMessageID: Int32,
+        cdpDispatched: Bool,
+        cdpResponseOk: Bool,
+        timestamp: Date = Date()
+    ) {
+        self.targetID = targetID
+        self.targetKind = targetKind
+        self.url = url
+        self.citationIndex = citationIndex
+        self.excerpt = excerpt
+        self.snippetAnchor = snippetAnchor
+        self.cdpMessageID = cdpMessageID
+        self.cdpDispatched = cdpDispatched
+        self.cdpResponseOk = cdpResponseOk
+        self.timestamp = timestamp
+    }
+}
+
+/// Clean integration protocol decoupling `DualTargetCdpBridge` from concrete window controllers.
+///
+/// Allows `BrowserWindowController` (`TabManager` + `SidePanelController`) to plug in with
+/// zero architectural coupling while keeping `@active_tab` and `@sidepanel` strictly isolated.
+@MainActor
+public protocol DualTargetHostProvider: AnyObject {
+    /// Active main browser tab snapshot (`@active_tab`), if any.
+    var activeMainTabTarget: DualTargetHostSnapshot? { get }
+
+    /// Native 44px Side Panel snapshot (`@sidepanel`), or `nil` when closed / physically torn down.
+    var sidePanelTarget: DualTargetHostSnapshot? { get }
+
+    /// All currently open main browser tabs in this window.
+    var allMainTabTargets: [DualTargetHostSnapshot] { get }
+
+    /// Returns the live `PrismCefHostHandle` (`OpaquePointer`) for `targetID`
+    /// (`@active_tab`, `@sidepanel`, or an explicit tab ID).
+    func cefHostHandle(for targetID: String) -> OpaquePointer?
+
+    /// Switches focus to `targetID` (selecting the owning main tab or revealing/expanding `@sidepanel`).
+    @discardableResult
+    func activateTarget(targetID: String) -> Bool
+
+    /// Optional extracted reader text/Markdown when bridge-host-only mode lacks a live Chromium DOM.
+    func readerMarkdownFallback(for targetID: String) -> String?
+
+    /// Optional UI notification invoked after a citation highlight directive is dispatched.
+    @discardableResult
+    func handleHighlightApplied(targetID: String, event: SourceHighlightEvent) -> Bool
+}
+
+public extension DualTargetHostProvider {
+    var allMainTabTargets: [DualTargetHostSnapshot] {
+        if let active = activeMainTabTarget {
+            return [active]
+        }
+        return []
+    }
+
+    func readerMarkdownFallback(for targetID: String) -> String? {
+        nil
+    }
+
+    @discardableResult
+    func handleHighlightApplied(targetID: String, event: SourceHighlightEvent) -> Bool {
+        false
+    }
+}
+
+/// Lightweight closure-based adapter implementing `DualTargetHostProvider` so window controllers
+/// can wire `TabManager` and `SidePanelController` in a few lines without extra boilerplate.
+@MainActor
+public final class ClosureDualTargetHostProvider: DualTargetHostProvider {
+    private let activeMainTabProvider: @MainActor () -> DualTargetHostSnapshot?
+    private let sidePanelProvider: @MainActor () -> DualTargetHostSnapshot?
+    private let allMainTabsProvider: @MainActor () -> [DualTargetHostSnapshot]
+    private let hostHandleResolver: @MainActor (String) -> OpaquePointer?
+    private let targetActivator: @MainActor (String) -> Bool
+    private let readerFallbackProvider: @MainActor (String) -> String?
+    private let highlightHandler: @MainActor (String, SourceHighlightEvent) -> Bool
+
+    public init(
+        activeMainTab: @escaping @MainActor () -> DualTargetHostSnapshot?,
+        sidePanel: @escaping @MainActor () -> DualTargetHostSnapshot?,
+        allMainTabs: (@MainActor () -> [DualTargetHostSnapshot])? = nil,
+        cefHostHandle: @escaping @MainActor (String) -> OpaquePointer?,
+        activateTarget: @escaping @MainActor (String) -> Bool,
+        readerMarkdownFallback: (@MainActor (String) -> String?)? = nil,
+        onHighlightApplied: (@MainActor (String, SourceHighlightEvent) -> Bool)? = nil
+    ) {
+        self.activeMainTabProvider = activeMainTab
+        self.sidePanelProvider = sidePanel
+        self.allMainTabsProvider = allMainTabs ?? {
+            if let active = activeMainTab() {
+                return [active]
+            }
+            return []
+        }
+        self.hostHandleResolver = cefHostHandle
+        self.targetActivator = activateTarget
+        self.readerFallbackProvider = readerMarkdownFallback ?? { _ in nil }
+        self.highlightHandler = onHighlightApplied ?? { _, _ in false }
+    }
+
+    public var activeMainTabTarget: DualTargetHostSnapshot? {
+        activeMainTabProvider()
+    }
+
+    public var sidePanelTarget: DualTargetHostSnapshot? {
+        sidePanelProvider()
+    }
+
+    public var allMainTabTargets: [DualTargetHostSnapshot] {
+        allMainTabsProvider()
+    }
+
+    public func cefHostHandle(for targetID: String) -> OpaquePointer? {
+        hostHandleResolver(targetID)
+    }
+
+    @discardableResult
+    public func activateTarget(targetID: String) -> Bool {
+        targetActivator(targetID)
+    }
+
+    public func readerMarkdownFallback(for targetID: String) -> String? {
+        readerFallbackProvider(targetID)
+    }
+
+    @discardableResult
+    public func handleHighlightApplied(targetID: String, event: SourceHighlightEvent) -> Bool {
+        highlightHandler(targetID, event)
+    }
+}
+
+// MARK: - CDP Response & Dispatch Telemetry Models
+
+/// Mouse event types mapped directly to CDP `Input.dispatchMouseEvent`.
+public enum CdpMouseEventType: String, Sendable, Equatable {
+    case mouseMoved
+    case mousePressed
+    case mouseReleased
+    case mouseWheel
+}
+
+/// Mouse buttons mapped directly to CDP `Input.dispatchMouseEvent`.
+public enum CdpMouseButton: String, Sendable, Equatable {
+    case none
+    case left
+    case middle
+    case right
+}
+
+/// Normalized CDP response delivered from `CefBridge` Hook 3 (`PrismCdpResponseCallback`).
+public struct CdpCommandResponse: Sendable, Equatable {
+    public let targetKind: PrismCefTargetKind
+    public let method: String
+    public let messageID: Int32
+    public let ok: Bool
+    public let payloadJSON: String?
+    public let errorMessage: String?
+
+    public init(
+        targetKind: PrismCefTargetKind,
+        method: String,
+        messageID: Int32,
+        ok: Bool,
+        payloadJSON: String?,
+        errorMessage: String?
+    ) {
+        self.targetKind = targetKind
+        self.method = method
+        self.messageID = messageID
+        self.ok = ok
+        self.payloadJSON = payloadJSON
+        self.errorMessage = errorMessage
+    }
+}
+
+/// Audit record of a single CDP command dispatched through `DualTargetCdpBridge`.
+public struct CdpDispatchRecord: Sendable, Equatable {
+    public let targetID: String
+    public let targetKind: PrismCefTargetKind
+    public let method: String
+    public let paramsJSON: String
+    public let messageID: Int32
+    public let response: CdpCommandResponse?
+    public let timestamp: Date
+
+    public init(
+        targetID: String,
+        targetKind: PrismCefTargetKind,
+        method: String,
+        paramsJSON: String,
+        messageID: Int32,
+        response: CdpCommandResponse?,
+        timestamp: Date = Date()
+    ) {
+        self.targetID = targetID
+        self.targetKind = targetKind
+        self.method = method
+        self.paramsJSON = paramsJSON
+        self.messageID = messageID
+        self.response = response
+        self.timestamp = timestamp
+    }
+}
+
+// MARK: - Zero-AI Domain Policy Evaluator (Synced with contracts/security/zero_ai_domains.toml)
+
+/// Fail-closed evaluator loaded directly from `contracts/security/zero_ai_domains.toml`
+/// and dynamically gated by `PrismCoreService.getSecurityPolicy()`.
+///
+/// Mirrors Rust `crates/prism-guard/src/zero_ai.rs` normalization semantics:
+/// - Strips trailing DNS root dots (e.g. `CHASE.COM.` -> `chase.com`).
+/// - Percent-decodes printable ASCII bytes (defeating `%64ashboard` / `%2Fdashboard`).
+/// - Collapses consecutive `/` and resolves `.` / `..` segments (defeating `/docs/../dashboard` & `//dashboard`).
+/// - Fails closed (`true`) on malformed non-empty, non-`about:blank` URLs.
+public struct ZeroAiPolicyEvaluator: Sendable {
+    private enum PathRule: Sendable {
+        case prefix(String)
+        case segment(String)
+    }
+
+    private struct PatternRule: Sendable {
+        let hostBase: String
+        let includeSubdomains: Bool
+        let pathRule: PathRule?
+
+        func matches(host: String, normalizedPath: String) -> Bool {
+            let hostMatched: Bool
+            if includeSubdomains {
+                hostMatched = host == hostBase || host.hasSuffix(".\(hostBase)")
+            } else {
+                hostMatched = host == hostBase
+            }
+            guard hostMatched else { return false }
+
+            switch pathRule {
+            case nil:
+                return true
+            case let .prefix(prefix):
+                return normalizedPath.hasPrefix(prefix)
+            case let .segment(segment):
+                return normalizedPath == segment || normalizedPath.hasPrefix("\(segment)/")
+            }
+        }
+    }
+
+    private static let embeddedFallbackPatterns: [String] = [
+        "*.chase.com",
+        "*.bankofamerica.com",
+        "*.wellsfargo.com",
+        "*.citibank.com",
+        "*.hsbc.com",
+        "*.cathaybk.com.tw",
+        "*.esunbank.com.tw",
+        "*.ctbcbank.com",
+        "*.fubon.com",
+        "*.paypal.com",
+        "*.stripe.com/dashboard*",
+        "*.1password.com",
+        "*.bitwarden.com",
+        "*.dashlane.com",
+        "*.mychart.org",
+        "*.nhi.gov.tw",
+        "*.irs.gov",
+        "*.etax.nat.gov.tw",
+    ]
+
+    private let rules: [PatternRule]
+
+    public init(zeroAiConfigPath: String) {
+        let parsed = Self.loadPatterns(fromPath: zeroAiConfigPath)
+        let effective = parsed.isEmpty ? Self.embeddedFallbackPatterns : parsed
+        self.rules = effective.compactMap { Self.compileRule($0, rejectBroadWildcard: false) }
+    }
+
+    public func isBlocked(url rawURL: String, policy: SecurityPolicyConfig) -> Bool {
+        guard policy.zeroAiDomainsEnabled else {
+            return false
+        }
+
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "about:blank" else {
+            return false
+        }
+
+        // Fail-closed: any non-empty, non-`about:blank` URL that cannot be parsed into a valid
+        // normalized host/path MUST be treated as blocked so malformed inputs cannot evade guards.
+        guard let parsed = Self.parseAndNormalizeTargetURL(trimmed) else {
+            return true
+        }
+
+        guard rules.contains(where: { $0.matches(host: parsed.host, normalizedPath: parsed.normalizedPath) }) else {
+            return false
+        }
+
+        // Respect user-configured allowlist domains from native Settings -> Security & Expert Mode,
+        // applying the same trailing-dot & broad-wildcard rejection as Rust `prism-guard`.
+        for allowEntry in policy.userAllowlistDomains {
+            if let allowRule = Self.compileRule(allowEntry, rejectBroadWildcard: true),
+               allowRule.matches(host: parsed.host, normalizedPath: parsed.normalizedPath)
+            {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private struct NormalizedTargetURL {
+        let host: String
+        let normalizedPath: String
+    }
+
+    private static func parseAndNormalizeTargetURL(_ trimmed: String) -> NormalizedTargetURL? {
+        // Reject ASCII control characters immediately (fail-closed).
+        if trimmed.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) {
+            return nil
+        }
+
+        let candidate: String
+        if trimmed.contains("://") {
+            candidate = trimmed
+        } else if !trimmed.contains(where: { $0.isWhitespace }) {
+            // Bare domain without scheme (e.g. "chase.com/login")
+            let lower = trimmed.lowercased()
+            if lower.contains(":") {
+                // Non-http/https schemes like `javascript:`, `file:`, `data:` fail-closed.
+                return nil
+            }
+            candidate = "https://\(trimmed)"
+        } else {
+            return nil
+        }
+
+        guard let schemeRange = candidate.range(of: "://") else {
+            return nil
+        }
+        let scheme = candidate[..<schemeRange.lowerBound].lowercased()
+        guard scheme == "http" || scheme == "https" else {
+            return nil
+        }
+
+        let afterScheme = candidate[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = String(afterScheme[..<authorityEnd])
+        guard !authority.isEmpty,
+              !authority.contains("\\"),
+              !authority.contains(where: { $0.isWhitespace })
+        else {
+            return nil
+        }
+
+        guard let components = URLComponents(string: candidate),
+              let rawHost = components.host,
+              !rawHost.isEmpty
+        else {
+            return nil
+        }
+
+        let host = Self.stripTrailingDots(rawHost.lowercased())
+        guard !host.isEmpty, !host.contains(where: { $0.isWhitespace }) else {
+            return nil
+        }
+
+        // Extract raw percent-encoded path from `URLComponents` so we control decoding & dot-segment resolution.
+        let rawPath = components.percentEncodedPath
+        let normalizedPath = Self.normalizePath(rawPath)
+
+        return NormalizedTargetURL(host: host, normalizedPath: normalizedPath)
+    }
+
+    private static func loadPatterns(fromPath path: String) -> [String] {
+        guard !path.isEmpty,
+              let content = try? String(contentsOfFile: path, encoding: .utf8)
+        else {
+            return []
+        }
+
+        var inZeroAiSection = false
+        var collectingArray = false
+        var patterns: [String] = []
+
+        for rawLine in content.components(separatedBy: .newlines) {
+            let withoutComment: String
+            if let hashIdx = rawLine.firstIndex(of: "#") {
+                withoutComment = String(rawLine[..<hashIdx])
+            } else {
+                withoutComment = rawLine
+            }
+            let line = withoutComment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                inZeroAiSection = (line == "[zero_ai_domains]")
+                collectingArray = false
+                continue
+            }
+
+            guard inZeroAiSection else { continue }
+
+            if line.hasPrefix("patterns") && line.contains("[") {
+                collectingArray = true
+            }
+
+            if collectingArray {
+                let extracted = extractQuotedStrings(from: line)
+                patterns.append(contentsOf: extracted)
+                if line.contains("]") {
+                    collectingArray = false
+                }
+            }
+        }
+
+        return patterns
+    }
+
+    private static func extractQuotedStrings(from line: String) -> [String] {
+        var result: [String] = []
+        var insideQuotes = false
+        var current = ""
+        for ch in line {
+            if ch == "\"" {
+                if insideQuotes {
+                    if !current.isEmpty {
+                        result.append(current)
+                    }
+                    current = ""
+                    insideQuotes = false
+                } else {
+                    insideQuotes = true
+                }
+            } else if insideQuotes {
+                current.append(ch)
+            }
+        }
+        return result
+    }
+
+    private static func compileRule(_ raw: String, rejectBroadWildcard: Bool) -> PatternRule? {
+        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+
+        let loweredPrefix = normalized.lowercased()
+        if loweredPrefix.hasPrefix("https://") {
+            normalized = String(normalized.dropFirst("https://".count))
+        } else if loweredPrefix.hasPrefix("http://") {
+            normalized = String(normalized.dropFirst("http://".count))
+        }
+
+        if let qIdx = normalized.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            normalized = String(normalized[..<qIdx])
+        }
+
+        let hostPart: String
+        let pathPart: String?
+        if let slashIdx = normalized.firstIndex(of: "/") {
+            hostPart = String(normalized[..<slashIdx])
+            pathPart = String(normalized[slashIdx...])
+        } else {
+            hostPart = normalized
+            pathPart = nil
+        }
+
+        let hostNoPort = hostPart.split(separator: ":", maxSplits: 1).first.map(String.init) ?? hostPart
+        let includeSubdomains: Bool
+        let baseRaw: String
+        if hostNoPort.hasPrefix("*.") {
+            includeSubdomains = true
+            baseRaw = String(hostNoPort.dropFirst(2))
+        } else if hostNoPort == "*" {
+            return nil
+        } else {
+            includeSubdomains = false
+            baseRaw = hostNoPort
+        }
+
+        let hostBase = stripTrailingDots(baseRaw.lowercased())
+        guard !hostBase.isEmpty, !hostBase.contains("*") else {
+            return nil
+        }
+        if rejectBroadWildcard && !hostBase.contains(".") && hostBase != "localhost" {
+            return nil
+        }
+
+        let pathRule: PathRule?
+        if let p = pathPart, p != "/" && p != "/*" {
+            if p.hasSuffix("*") {
+                let prefixRaw = String(p.dropLast())
+                let keepTrailingSlash = prefixRaw.hasSuffix("/") && prefixRaw.count > 1
+                var norm = normalizePath(prefixRaw)
+                if norm.isEmpty || norm == "/" {
+                    pathRule = nil
+                } else {
+                    if keepTrailingSlash && !norm.hasSuffix("/") {
+                        norm.append("/")
+                    }
+                    pathRule = .prefix(norm)
+                }
+            } else {
+                var norm = normalizePath(p)
+                while norm.count > 1 && norm.hasSuffix("/") {
+                    norm.removeLast()
+                }
+                pathRule = (norm.isEmpty || norm == "/") ? nil : .segment(norm)
+            }
+        } else {
+            pathRule = nil
+        }
+
+        return PatternRule(
+            hostBase: hostBase,
+            includeSubdomains: includeSubdomains,
+            pathRule: pathRule
+        )
+    }
+
+    private static func stripTrailingDots(_ host: String) -> String {
+        var result = host
+        while result.hasSuffix(".") {
+            result.removeLast()
+        }
+        return result
+    }
+
+    /// Percent-decodes printable ASCII bytes (including `%2F` and `%64`), collapses consecutive
+    /// slashes, resolves `.` and `..` segments, and lowercases ASCII characters.
+    private static func normalizePath(_ rawPath: String) -> String {
+        let decoded = percentDecodeAscii(rawPath)
+        var segments: [String] = []
+        for seg in decoded.split(separator: "/", omittingEmptySubsequences: false) {
+            if seg.isEmpty || seg == "." {
+                continue
+            }
+            if seg == ".." {
+                _ = segments.popLast()
+            } else {
+                segments.append(seg.lowercased())
+            }
+        }
+        return "/" + segments.joined(separator: "/")
+    }
+
+    private static func percentDecodeAscii(_ input: String) -> String {
+        let bytes = Array(input.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == UInt8(ascii: "%"),
+               i + 2 < bytes.count,
+               let hi = hexVal(bytes[i + 1]),
+               let lo = hexVal(bytes[i + 2])
+            {
+                let decodedByte = (hi << 4) | lo
+                if (0x20...0x7E).contains(decodedByte) {
+                    out.append(decodedByte)
+                    i += 3
+                    continue
+                }
+            }
+            out.append(bytes[i])
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func hexVal(_ b: UInt8) -> UInt8? {
+        switch b {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"):
+            return b - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"):
+            return b - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"):
+            return b - UInt8(ascii: "A") + 10
+        default:
+            return nil
+        }
+    }
+}
+
+/// Optional rich DOM metadata forwarded to `RedActionSurfaceGuard` during `executeAction`.
+public struct ActionSurfaceMetadata: Sendable, Equatable {
+    public let elementLabel: String?
+    public let inputType: String?
+    public let httpMethod: String?
+    public let sourcePane: TargetKind?
+
+    public init(
+        elementLabel: String? = nil,
+        inputType: String? = nil,
+        httpMethod: String? = nil,
+        sourcePane: TargetKind? = nil
+    ) {
+        self.elementLabel = elementLabel
+        self.inputType = inputType
+        self.httpMethod = httpMethod
+        self.sourcePane = sourcePane
+    }
+}
+
+/// Strict fail-closed default presenter used when no interactive AppKit `NSPanel` presenter is injected.
+private final class FailClosedRedActionPresenter: RedActionConfirmationPresenting, @unchecked Sendable {
+    func presentConfirmation(for prompt: RedActionPrompt) -> Bool {
+        false
+    }
+}
+
+// MARK: - Memory-Safe C Callback Observer Registry (Zero UAF Regardless of Teardown Order)
+
+/// Per-host observer storing synchronous and asynchronous CDP responses safely across threads.
+private final class CdpObserverBox: @unchecked Sendable {
+    private struct State {
+        var syncCaptureActive: Bool = false
+        var syncCaptureMethod: String = ""
+        var capturedSyncResponse: CdpCommandResponse?
+        var deliveredByMessageID: [Int32: CdpCommandResponse] = [:]
+        var waitersByMessageID: [Int32: CheckedContinuation<CdpCommandResponse, Never>] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func beginSyncCapture(method: String) {
+        state.withLock { s in
+            s.syncCaptureActive = true
+            s.syncCaptureMethod = method
+            s.capturedSyncResponse = nil
+        }
+    }
+
+    func finishSyncCapture(messageID: Int32) -> CdpCommandResponse? {
+        state.withLock { s in
+            s.syncCaptureActive = false
+            if let captured = s.capturedSyncResponse {
+                s.capturedSyncResponse = nil
+                if messageID > 0 {
+                    s.deliveredByMessageID.removeValue(forKey: messageID)
+                }
+                return captured
+            }
+            if messageID > 0, let delivered = s.deliveredByMessageID.removeValue(forKey: messageID) {
+                return delivered
+            }
+            return nil
+        }
+    }
+
+    func receive(response: CdpCommandResponse) {
+        let waiterToResume: CheckedContinuation<CdpCommandResponse, Never>? = state.withLock { s in
+            if s.syncCaptureActive && (response.method == s.syncCaptureMethod || response.messageID == -1) {
+                s.capturedSyncResponse = response
+                return nil
+            }
+            if let waiter = s.waitersByMessageID.removeValue(forKey: response.messageID) {
+                return waiter
+            }
+            s.deliveredByMessageID[response.messageID] = response
+            // Cap retained unmatched responses to prevent unbounded growth.
+            if s.deliveredByMessageID.count > 64, let oldestKey = s.deliveredByMessageID.keys.min() {
+                s.deliveredByMessageID.removeValue(forKey: oldestKey)
+            }
+            return nil
+        }
+        waiterToResume?.resume(returning: response)
+    }
+
+    func registerWaiter(
+        messageID: Int32,
+        continuation: CheckedContinuation<CdpCommandResponse, Never>
+    ) {
+        let immediate: CdpCommandResponse? = state.withLock { s in
+            if let existing = s.deliveredByMessageID.removeValue(forKey: messageID) {
+                return existing
+            }
+            s.waitersByMessageID[messageID] = continuation
+            return nil
+        }
+        if let immediate {
+            continuation.resume(returning: immediate)
+        }
+    }
+
+    func expireWaiter(messageID: Int32, fallback: CdpCommandResponse) {
+        let waiter = state.withLock { s in
+            s.waitersByMessageID.removeValue(forKey: messageID)
+        }
+        waiter?.resume(returning: fallback)
+    }
+
+    func cancelAllWaiters() {
+        let waiters: [(Int32, CheckedContinuation<CdpCommandResponse, Never>)] = state.withLock { s in
+            let drained = Array(s.waitersByMessageID)
+            s.waitersByMessageID.removeAll()
+            return drained
+        }
+        for (msgID, continuation) in waiters {
+            continuation.resume(
+                returning: CdpCommandResponse(
+                    targetKind: .mainTab,
+                    method: "Cdp.Cancelled",
+                    messageID: msgID,
+                    ok: false,
+                    payloadJSON: nil,
+                    errorMessage: "CDP observer detached before response arrived"
+                )
+            )
+        }
+    }
+}
+
+/// Process-wide weak-reference registry mapping integer observer tokens to `CdpObserverBox`.
+/// Passing an integer token as `void *context` guarantees zero Use-After-Free regardless of
+/// whether the C `PrismCefHostHandle` or `DualTargetCdpBridge` is destroyed first.
+private final class CdpObserverRegistry: @unchecked Sendable {
+    static let shared = CdpObserverRegistry()
+
+    private struct WeakBox {
+        weak var box: CdpObserverBox?
+    }
+
+    private struct State {
+        var nextToken: UInt = 1
+        var boxes: [UInt: WeakBox] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func register(_ box: CdpObserverBox) -> UInt {
+        state.withLock { s in
+            let token = s.nextToken
+            s.nextToken &+= 1
+            if s.nextToken == 0 {
+                s.nextToken = 1
+            }
+            s.boxes[token] = WeakBox(box: box)
+            return token
+        }
+    }
+
+    func unregister(token: UInt) {
+        state.withLock { s in
+            _ = s.boxes.removeValue(forKey: token)
+        }
+    }
+
+    func box(for token: UInt) -> CdpObserverBox? {
+        state.withLock { s in
+            s.boxes[token]?.box
+        }
+    }
+}
+
+private let prismDualTargetCdpResponseCallback: PrismCdpResponseCallback = {
+    targetKind, methodPtr, rawResponse, rawContext in
+    guard let rawContext else { return }
+    let token = UInt(bitPattern: rawContext)
+    guard let observer = CdpObserverRegistry.shared.box(for: token) else {
+        return
+    }
+    let method = String(cString: methodPtr)
+    let payload = rawResponse.payload_json.map { String(cString: $0) }
+    let error = rawResponse.error_message.map { String(cString: $0) }
+    let response = CdpCommandResponse(
+        targetKind: targetKind,
+        method: method,
+        messageID: rawResponse.message_id,
+        ok: rawResponse.ok,
+        payloadJSON: payload,
+        errorMessage: error
+    )
+    observer.receive(response: response)
+}
+
+// MARK: - Local Main-Tab Revision & Delta Diffing State (Mirrors Rust `PrismEngine` Semantics)
+
+private struct MainTabRevisionState {
+    var currentRev: UInt64 = 1
+    var url: String = ""
+    var snapshotsByRev: [UInt64: [String]] = [:]
+    var lastRenderedContent: String = ""
+}
+
+// MARK: - DualTargetCdpBridge
+
+/// Dual-target CDP coordinator unifying isolated `CefBridge` Hook 3 dispatch (`MainTab` & `SidePanel`)
+/// with the real Rust `PrismCoreService` (`listTargets`, `readPage`, `executeAction`, `runDsl`),
+/// preserving strict `axtree_rev` locking, Delta Diffing, Zero-AI blocking, and SidePanel AI Read gates.
+@MainActor
+public final class DualTargetCdpBridge {
+    public let coreService: PrismCoreService
+    public weak var hostProvider: DualTargetHostProvider?
+
+    private let zeroAiEvaluator: ZeroAiPolicyEvaluator
+    private var surfaceGuard: RedActionSurfaceGuard
+
+    private struct AttachedHostEntry {
+        let token: UInt
+        let observer: CdpObserverBox
+    }
+
+    private var attachedHostsByPointer: [UInt: AttachedHostEntry] = [:]
+    private var mainTabRevisions: [String: MainTabRevisionState] = [:]
+    private var sidePanelLastURL: String = ""
+    private var sidePanelCdpSnapshotsByRev: [UInt64: [String]] = [:]
+
+    /// Ordered telemetry log of every CDP command dispatched via Hook 3.
+    public private(set) var dispatchHistory: [CdpDispatchRecord] = []
+
+    /// Ordered audit trail of source excerpt highlight directives dispatched from `[來源 N]` clicks.
+    public private(set) var highlightEvents: [SourceHighlightEvent] = []
+
+    /// Optional hook fired whenever a source highlight directive is dispatched.
+    public var onHighlightEvent: ((SourceHighlightEvent) -> Void)?
+
+    public init(
+        coreService: PrismCoreService,
+        hostProvider: DualTargetHostProvider? = nil,
+        redActionPresenter: (any RedActionConfirmationPresenting)? = nil
+    ) {
+        self.coreService = coreService
+        self.hostProvider = hostProvider
+        self.zeroAiEvaluator = ZeroAiPolicyEvaluator(zeroAiConfigPath: coreService.zeroAiConfigPath)
+        self.surfaceGuard = RedActionSurfaceGuard(
+            coreService: coreService,
+            presenter: redActionPresenter ?? FailClosedRedActionPresenter()
+        )
+    }
+
+    /// Replaces the Red-tier confirmation presenter used for defense-in-depth surface checks.
+    /// Passing `nil` restores strict fail-closed (`false`) behavior.
+    public func setRedActionPresenter(_ presenter: (any RedActionConfirmationPresenting)?) {
+        self.surfaceGuard = RedActionSurfaceGuard(
+            coreService: coreService,
+            presenter: presenter ?? FailClosedRedActionPresenter()
+        )
+    }
+
+    deinit {
+        for entry in attachedHostsByPointer.values {
+            CdpObserverRegistry.shared.unregister(token: entry.token)
+            entry.observer.cancelAllWaiters()
+        }
+    }
+
+    /// Cleanly detaches a `PrismCefHostHandle` prior to its teardown.
+    public func detachHost(_ handle: OpaquePointer) {
+        let key = UInt(bitPattern: handle)
+        if !prism_cef_host_is_torn_down(handle) {
+            prism_cef_host_register_cdp_response_callback(handle, nil, nil)
+        }
+        if let entry = attachedHostsByPointer.removeValue(forKey: key) {
+            CdpObserverRegistry.shared.unregister(token: entry.token)
+            entry.observer.cancelAllWaiters()
+        }
+    }
+
+    /// Returns whether `url` is currently blocked by Zero-AI policy (live against `coreService`).
+    public func isZeroAiBlocked(url: String) -> Bool {
+        zeroAiEvaluator.isBlocked(url: url, policy: coreService.getSecurityPolicy())
+    }
+
+    /// Resolves and activates the target tab or side panel via `hostProvider`.
+    @discardableResult
+    public func activateTarget(targetID: String) -> Bool {
+        hostProvider?.activateTarget(targetID: targetID) ?? false
+    }
+
+    // MARK: - Target Resolution & `PrismCoreService.listTargets()`
+
+    /// Lists all active targets combining real Rust `PrismCoreService.listTargets()` with live
+    /// macOS window hosts (`TabManager` main tabs + `@sidepanel`), preserving Zero-AI and
+    /// `aiReadEnabled` flags.
+    public func listTargets() throws -> [BrowserTarget] {
+        let rustTargets = try coreService.listTargets()
+        var mergedByID: [String: BrowserTarget] = [:]
+        var orderedIDs: [String] = []
+
+        for target in rustTargets {
+            mergedByID[target.targetId] = target
+            orderedIDs.append(target.targetId)
+        }
+
+        let policy = coreService.getSecurityPolicy()
+
+        if let provider = hostProvider {
+            for tab in provider.allMainTabTargets where !tab.isTornDown {
+                if mergedByID[tab.targetID] == nil {
+                    let target = BrowserTarget(
+                        targetId: tab.targetID,
+                        kind: .mainTab,
+                        url: tab.url,
+                        title: tab.title,
+                        isActive: tab.isActive,
+                        isZeroAiBlocked: zeroAiEvaluator.isBlocked(url: tab.url, policy: policy),
+                        aiReadEnabled: tab.aiReadEnabled
+                    )
+                    mergedByID[tab.targetID] = target
+                    orderedIDs.append(tab.targetID)
+                }
+            }
+
+            if let sidePanel = provider.sidePanelTarget, !sidePanel.isTornDown {
+                if mergedByID[DualTargetConstants.sidePanelTargetID] == nil {
+                    let target = BrowserTarget(
+                        targetId: DualTargetConstants.sidePanelTargetID,
+                        kind: .sidePanel,
+                        url: sidePanel.url,
+                        title: sidePanel.title,
+                        isActive: sidePanel.isActive,
+                        isZeroAiBlocked: zeroAiEvaluator.isBlocked(url: sidePanel.url, policy: policy),
+                        aiReadEnabled: sidePanel.aiReadEnabled
+                    )
+                    mergedByID[DualTargetConstants.sidePanelTargetID] = target
+                    orderedIDs.append(DualTargetConstants.sidePanelTargetID)
+                }
+            }
+        }
+
+        return orderedIDs.compactMap { mergedByID[$0] }
+    }
+
+    /// Resolves a logical target snapshot (`@active_tab`, `@sidepanel`, or explicit `tab-*` ID).
+    public func resolveTargetSnapshot(for targetID: String) -> DualTargetHostSnapshot? {
+        if targetID == DualTargetConstants.sidePanelTargetID {
+            if let sidePanel = hostProvider?.sidePanelTarget, !sidePanel.isTornDown {
+                return sidePanel
+            }
+            if let rustSide = try? coreService.listTargets().first(where: { $0.kind == .sidePanel }) {
+                return DualTargetHostSnapshot(
+                    targetID: DualTargetConstants.sidePanelTargetID,
+                    kind: .sidePanel,
+                    url: rustSide.url,
+                    title: rustSide.title,
+                    isActive: rustSide.isActive,
+                    aiReadEnabled: rustSide.aiReadEnabled,
+                    isTornDown: false
+                )
+            }
+            return nil
+        }
+
+        if targetID == DualTargetConstants.activeTabTargetID {
+            if let active = hostProvider?.activeMainTabTarget, !active.isTornDown {
+                return active
+            }
+            if let rustActive = try? coreService.listTargets().first(where: { $0.kind == .mainTab && $0.isActive }) {
+                return DualTargetHostSnapshot(
+                    targetID: rustActive.targetId,
+                    kind: .mainTab,
+                    url: rustActive.url,
+                    title: rustActive.title,
+                    isActive: true,
+                    aiReadEnabled: rustActive.aiReadEnabled,
+                    isTornDown: false
+                )
+            }
+            return nil
+        }
+
+        if let provider = hostProvider {
+            if let matched = provider.allMainTabTargets.first(where: { $0.targetID == targetID && !$0.isTornDown }) {
+                return matched
+            }
+        }
+
+        if let rustMatch = try? coreService.listTargets().first(where: { $0.targetId == targetID }) {
+            return DualTargetHostSnapshot(
+                targetID: rustMatch.targetId,
+                kind: rustMatch.kind,
+                url: rustMatch.url,
+                title: rustMatch.title,
+                isActive: rustMatch.isActive,
+                aiReadEnabled: rustMatch.aiReadEnabled,
+                isTornDown: false
+            )
+        }
+
+        return nil
+    }
+
+    /// Returns the latest known `axtree_rev` for `targetID` (used for strict revision locking).
+    public func latestAxTreeRev(for targetID: String) -> UInt64? {
+        let canonical = canonicalMainTabKey(for: targetID)
+        return mainTabRevisions[canonical]?.currentRev
+    }
+
+    // MARK: - Hook 3: Dual-Target CDP Commands
+
+    /// Synchronously dispatches a CDP method through `CefBridge` Hook 3 (`prism_cef_host_dispatch_cdp`),
+    /// enforcing strict `MainTab` vs `SidePanel` isolation and security checks.
+    @discardableResult
+    public func dispatchCdpSync(
+        targetID: String,
+        method: String,
+        paramsJSON: String = "{}",
+        enforceAiPolicy: Bool = true
+    ) throws -> CdpDispatchRecord {
+        let (handle, expectedKind, snapshot) = try resolveLiveCefHost(
+            for: targetID,
+            enforceAiPolicy: enforceAiPolicy
+        )
+        return try dispatchCdpOnHandleSync(
+            handle: handle,
+            logicalTargetID: snapshot?.targetID ?? targetID,
+            targetKind: expectedKind,
+            method: method,
+            paramsJSON: paramsJSON
+        )
+    }
+
+    /// Async CDP dispatch that returns immediately for synchronous transports/bridge-host responses
+    /// and awaits asynchronous live CEF responses up to `timeoutSeconds`.
+    public func dispatchCdp(
+        targetID: String,
+        method: String,
+        paramsJSON: String = "{}",
+        timeoutSeconds: TimeInterval = 2.0,
+        enforceAiPolicy: Bool = true
+    ) async throws -> CdpDispatchRecord {
+        let (handle, expectedKind, snapshot) = try resolveLiveCefHost(
+            for: targetID,
+            enforceAiPolicy: enforceAiPolicy
+        )
+        let entry = ensureObserverAttached(to: handle)
+        entry.observer.beginSyncCapture(method: method)
+
+        let messageID: Int32 = method.withCString { methodPtr in
+            paramsJSON.withCString { paramsPtr in
+                prism_cef_host_dispatch_cdp(handle, expectedKind, methodPtr, paramsPtr)
+            }
+        }
+
+        if let syncResponse = entry.observer.finishSyncCapture(messageID: messageID) {
+            let record = CdpDispatchRecord(
+                targetID: snapshot?.targetID ?? targetID,
+                targetKind: expectedKind,
+                method: method,
+                paramsJSON: paramsJSON,
+                messageID: messageID,
+                response: syncResponse
+            )
+            appendDispatchRecord(record)
+            return record
+        }
+
+        if messageID < 0 {
+            let errorResp = CdpCommandResponse(
+                targetKind: expectedKind,
+                method: method,
+                messageID: messageID,
+                ok: false,
+                payloadJSON: nil,
+                errorMessage: "CefBridge rejected CDP dispatch for \(method)"
+            )
+            let record = CdpDispatchRecord(
+                targetID: snapshot?.targetID ?? targetID,
+                targetKind: expectedKind,
+                method: method,
+                paramsJSON: paramsJSON,
+                messageID: messageID,
+                response: errorResp
+            )
+            appendDispatchRecord(record)
+            return record
+        }
+
+        let observer = entry.observer
+        let timeoutNanos = UInt64(max(timeoutSeconds, 0.05) * 1_000_000_000.0)
+        let asyncResponse = await withCheckedContinuation { (continuation: CheckedContinuation<CdpCommandResponse, Never>) in
+            observer.registerWaiter(messageID: messageID, continuation: continuation)
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(nanoseconds: timeoutNanos)
+                observer.expireWaiter(
+                    messageID: messageID,
+                    fallback: CdpCommandResponse(
+                        targetKind: expectedKind,
+                        method: method,
+                        messageID: messageID,
+                        ok: false,
+                        payloadJSON: nil,
+                        errorMessage: "CDP response timed out after \(timeoutSeconds)s for \(method)"
+                    )
+                )
+            }
+        }
+
+        let record = CdpDispatchRecord(
+            targetID: snapshot?.targetID ?? targetID,
+            targetKind: expectedKind,
+            method: method,
+            paramsJSON: paramsJSON,
+            messageID: messageID,
+            response: asyncResponse
+        )
+        appendDispatchRecord(record)
+        return record
+    }
+
+    /// Dispatches `Accessibility.getFullAXTree` to the isolated target (`@active_tab` or `@sidepanel`).
+    @discardableResult
+    public func getFullAXTree(targetID: String, depth: Int? = nil) throws -> CdpDispatchRecord {
+        let params: [String: Any] = depth.map { ["depth": $0] } ?? [:]
+        return try dispatchCdpSync(
+            targetID: targetID,
+            method: "Accessibility.getFullAXTree",
+            paramsJSON: Self.encodeJSON(params)
+        )
+    }
+
+    /// Dispatches `DOMSnapshot.captureSnapshot` to the isolated target (`@active_tab` or `@sidepanel`).
+    @discardableResult
+    public func captureDOMSnapshot(
+        targetID: String,
+        computedStyles: [String] = []
+    ) throws -> CdpDispatchRecord {
+        let params: [String: Any] = ["computedStyles": computedStyles]
+        return try dispatchCdpSync(
+            targetID: targetID,
+            method: "DOMSnapshot.captureSnapshot",
+            paramsJSON: Self.encodeJSON(params)
+        )
+    }
+
+    /// Dispatches `Input.dispatchMouseEvent` to the isolated target (`@active_tab` or `@sidepanel`).
+    @discardableResult
+    public func dispatchMouseEvent(
+        targetID: String,
+        type: CdpMouseEventType,
+        x: Double,
+        y: Double,
+        button: CdpMouseButton = .left,
+        clickCount: Int = 1,
+        deltaX: Double = 0,
+        deltaY: Double = 0
+    ) throws -> CdpDispatchRecord {
+        var params: [String: Any] = [
+            "type": type.rawValue,
+            "x": x,
+            "y": y,
+            "button": button.rawValue,
+            "clickCount": clickCount,
+        ]
+        if type == .mouseWheel {
+            params["deltaX"] = deltaX
+            params["deltaY"] = deltaY
+        }
+        return try dispatchCdpSync(
+            targetID: targetID,
+            method: "Input.dispatchMouseEvent",
+            paramsJSON: Self.encodeJSON(params)
+        )
+    }
+
+    /// Dispatches `Input.insertText` to the isolated target (`@active_tab` or `@sidepanel`).
+    @discardableResult
+    public func insertText(targetID: String, text: String) throws -> CdpDispatchRecord {
+        return try dispatchCdpSync(
+            targetID: targetID,
+            method: "Input.insertText",
+            paramsJSON: Self.encodeJSON(["text": text])
+        )
+    }
+
+    /// Dispatches a source highlight & scroll-into-view directive for a clicked `[來源 N]` citation.
+    ///
+    /// Enforces real-time Zero-AI and SidePanel `Allow AI Read` checks BEFORE touching CDP:
+    /// if the target navigated to a Zero-AI domain or disabled `Allow AI Read` since the report
+    /// was generated, CDP `Runtime.evaluate` is skipped completely (`cdpDispatched == false`).
+    @discardableResult
+    public func highlightSourceExcerpt(
+        targetID: String,
+        excerpt: String,
+        citationIndex: Int,
+        snippetAnchor: String
+    ) -> SourceHighlightEvent {
+        let snapshot = resolveTargetSnapshot(for: targetID)
+        let resolvedKind = snapshot?.kind ?? (targetID == DualTargetConstants.sidePanelTargetID ? .sidePanel : .mainTab)
+        let resolvedTargetID = snapshot?.targetID ?? targetID
+        let resolvedURL = snapshot?.url ?? ""
+
+        var messageID: Int32 = -1
+        var dispatched = false
+        var responseOk = false
+
+        let handle = hostProvider?.cefHostHandle(for: targetID)
+        let liveHostURL = handle.flatMap(Self.readLiveHostURL) ?? ""
+        let effectiveURL = !liveHostURL.isEmpty ? liveHostURL : resolvedURL
+
+        // Live security gate: never inject `Runtime.evaluate` into a Zero-AI page or
+        // a SidePanel whose `Allow AI Read` permission has been turned off.
+        let blockedByZeroAi = isZeroAiBlocked(url: resolvedURL)
+            || (!liveHostURL.isEmpty && isZeroAiBlocked(url: liveHostURL))
+        var blockedBySidePanelPolicy = false
+        if resolvedKind == .sidePanel {
+            if snapshot?.aiReadEnabled == false {
+                blockedBySidePanelPolicy = true
+            } else if let rustSide = try? coreService.listTargets().first(where: { $0.kind == .sidePanel }),
+                      (!rustSide.aiReadEnabled || rustSide.isZeroAiBlocked)
+            {
+                blockedBySidePanelPolicy = true
+            }
+        }
+
+        if !blockedByZeroAi,
+           !blockedBySidePanelPolicy,
+           let handle,
+           !prism_cef_host_is_torn_down(handle)
+        {
+            let safePayloadJSON = Self.encodeJSON([
+                "citationIndex": citationIndex,
+                "excerpt": excerpt,
+                "snippetAnchor": snippetAnchor,
+            ])
+            let expression = """
+            (function(payload){
+              var q = (payload.excerpt || "").trim();
+              if (!q || typeof document === "undefined" || !document.body) { return { highlighted: false }; }
+              if (typeof window.find === "function") { window.find(q.slice(0, 80), false, false, true); }
+              return { highlighted: true, citationIndex: payload.citationIndex, anchor: payload.snippetAnchor };
+            })(\(safePayloadJSON));
+            """
+            let paramsJSON = Self.encodeJSON([
+                "expression": expression,
+                "returnByValue": true,
+            ])
+
+            let cefKind: PrismCefTargetKind = (resolvedKind == .sidePanel) ? .sidePanel : .mainTab
+            if let record = try? dispatchCdpOnHandleSync(
+                handle: handle,
+                logicalTargetID: resolvedTargetID,
+                targetKind: cefKind,
+                method: "Runtime.evaluate",
+                paramsJSON: paramsJSON
+            ) {
+                messageID = record.messageID
+                dispatched = record.messageID > 0
+                responseOk = record.response?.ok ?? false
+            }
+        }
+
+        let event = SourceHighlightEvent(
+            targetID: resolvedTargetID,
+            targetKind: resolvedKind,
+            url: effectiveURL,
+            citationIndex: citationIndex,
+            excerpt: excerpt,
+            snippetAnchor: snippetAnchor,
+            cdpMessageID: messageID,
+            cdpDispatched: dispatched,
+            cdpResponseOk: responseOk
+        )
+        highlightEvents.append(event)
+        if dispatched {
+            _ = hostProvider?.handleHighlightApplied(targetID: resolvedTargetID, event: event)
+        }
+        onHighlightEvent?(event)
+        return event
+    }
+
+    // MARK: - Real `PrismCoreService` Reading, Guarded Execution & DSL
+
+    /// Reads a page in `.reader` or `.axTree` mode with strict Zero-AI enforcement, SidePanel
+    /// `Allow AI Read` gating, monotonic `axtree_rev` tracking, and Delta Diffing.
+    public func readPage(
+        targetID: String,
+        mode: ReadMode,
+        deltaSinceRev: UInt64? = nil,
+        maxTokens: UInt32 = 2048
+    ) throws -> ReadPageResponse {
+        let snapshot = resolveTargetSnapshot(for: targetID)
+
+        // SidePanel ALWAYS routes directly through Rust `PrismCoreService.readPage` first so
+        // `ZeroAiDomain`, `SidePanelAiDisabled`, and cross-pane taint recording are enforced by Rust.
+        if targetID == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel {
+            if let snapshot, !snapshot.aiReadEnabled {
+                throw PrismError.SidePanelAiDisabled(
+                    message: "SidePanel AI Read is disabled in macOS SidePanelController"
+                )
+            }
+            if let snapshot, isZeroAiBlocked(url: snapshot.url) {
+                throw PrismError.ZeroAiDomain(
+                    message: "SidePanel URL \(snapshot.url) is blocked by Zero-AI policy"
+                )
+            }
+
+            let rustResponse = try coreService.readPage(
+                ReadPageRequest(
+                    targetId: DualTargetConstants.sidePanelTargetID,
+                    mode: mode,
+                    deltaSinceRev: deltaSinceRev,
+                    maxTokens: maxTokens
+                )
+            )
+
+            // Also dispatch corresponding Hook 3 CDP capture when a live SidePanel host is attached.
+            let cdpContent = captureOptionalCdpContent(
+                targetID: DualTargetConstants.sidePanelTargetID,
+                mode: mode
+            )
+            let baseContent = selectBestContent(
+                cdpPayload: cdpContent,
+                fallbackMarkdown: hostProvider?.readerMarkdownFallback(for: DualTargetConstants.sidePanelTargetID),
+                rustContent: rustResponse.content,
+                mode: mode
+            )
+
+            var finalContent = baseContent
+            var finalIsDelta = rustResponse.isDelta
+
+            if mode == .axTree, let cdpContent, !cdpContent.isEmpty {
+                let currentURL = snapshot?.url ?? ""
+                if !currentURL.isEmpty && currentURL != sidePanelLastURL {
+                    sidePanelLastURL = currentURL
+                    sidePanelCdpSnapshotsByRev.removeAll()
+                }
+                let currentLines = Self.normalizedSnapshotLines(from: cdpContent)
+                if !rustResponse.isDelta,
+                   let baseRev = deltaSinceRev,
+                   let previousLines = sidePanelCdpSnapshotsByRev[baseRev]
+                {
+                    finalContent = Self.computeDeltaContent(
+                        previousLines: previousLines,
+                        currentLines: currentLines,
+                        baseRev: baseRev,
+                        nextRev: rustResponse.axtreeRev
+                    )
+                    finalIsDelta = true
+                }
+                sidePanelCdpSnapshotsByRev[rustResponse.axtreeRev] = currentLines
+                if sidePanelCdpSnapshotsByRev.count > 32,
+                   let oldest = sidePanelCdpSnapshotsByRev.keys.min()
+                {
+                    sidePanelCdpSnapshotsByRev.removeValue(forKey: oldest)
+                }
+            }
+
+            let boundedContent = Self.truncateContent(finalContent, maxTokens: maxTokens)
+            return ReadPageResponse(
+                targetId: rustResponse.targetId,
+                axtreeRev: rustResponse.axtreeRev,
+                content: boundedContent,
+                estimatedTokens: Self.estimateTokens(for: boundedContent, fallback: rustResponse.estimatedTokens),
+                isDelta: finalIsDelta
+            )
+        }
+
+        // MainTab path: enforce Zero-AI policy BEFORE touching Rust or CDP (0 bytes leaked).
+        if let snapshot, isZeroAiBlocked(url: snapshot.url) {
+            throw PrismError.ZeroAiDomain(
+                message: "MainTab URL \(snapshot.url) is blocked by Zero-AI policy"
+            )
+        }
+
+        // Prefer real Rust `PrismCoreService.readPage` whenever the main tab is registered in core.
+        do {
+            let rustResponse = try coreService.readPage(
+                ReadPageRequest(
+                    targetId: targetID,
+                    mode: mode,
+                    deltaSinceRev: deltaSinceRev,
+                    maxTokens: maxTokens
+                )
+            )
+            recordObservedRevision(for: targetID, rev: rustResponse.axtreeRev, url: snapshot?.url ?? "")
+            return rustResponse
+        } catch let error as PrismError {
+            guard case .TargetNotFound = error else {
+                throw error
+            }
+        }
+
+        // UniFFI v1.0 fallback when main tab exists in Swift `TabManager` / `CefBridge` but has not
+        // yet been registered in Rust `BrowserState`: capture via Hook 3 CDP + local monotonic rev
+        // lock and Delta Diffing.
+        guard let snapshot else {
+            throw PrismError.TargetNotFound(message: "Target \(targetID) not found")
+        }
+        if isZeroAiBlocked(url: snapshot.url) {
+            throw PrismError.ZeroAiDomain(
+                message: "MainTab URL \(snapshot.url) is blocked by Zero-AI policy"
+            )
+        }
+
+        let cdpPayload = captureOptionalCdpContent(targetID: snapshot.targetID, mode: mode)
+        let rawContent: String
+        if let cdpPayload, !cdpPayload.isEmpty {
+            rawContent = cdpPayload
+        } else if let fallback = hostProvider?.readerMarkdownFallback(for: snapshot.targetID), !fallback.isEmpty {
+            rawContent = fallback
+        } else if let fallback = hostProvider?.readerMarkdownFallback(for: targetID), !fallback.isEmpty {
+            rawContent = fallback
+        } else if mode == .reader {
+            rawContent = "# \(snapshot.title)\n\nURL: \(snapshot.url)"
+        } else {
+            rawContent = "[1] document \"\(snapshot.title)\" (\(snapshot.url))"
+        }
+
+        return buildMainTabReadResponse(
+            snapshot: snapshot,
+            rawContent: rawContent,
+            mode: mode,
+            deltaSinceRev: deltaSinceRev,
+            maxTokens: maxTokens
+        )
+    }
+
+    /// Executes an agent action through `PrismCoreService.executeAction` (preserving strict
+    /// `axtree_rev` lock, Red-tier NSPanel callback, and Cross-Origin Taint Tracking) and
+    /// dispatches visual input via Hook 3 CDP when a live host handle is present.
+    ///
+    /// For Swift-hosted main tabs not yet registered in Rust `BrowserState`, enforces the complete
+    /// defense-in-depth gate before ANY CDP dispatch:
+    /// 1. Zero-AI domain block on current and destination URLs (`PrismError.ZeroAiDomain`).
+    /// 2. Monotonic `axtree_rev` revision lock (`PrismError.StaleAxTreeRev`).
+    /// 3. Strict URL scheme validation for `.navigate` (`PrismError.DslStaticCheckFailed`).
+    /// 4. `RedActionSurfaceGuard` evaluation covering sensitive inputs, mutating HTTP methods,
+    ///    anti-obfuscated English/Chinese payment/deletion keywords, and cross-origin / `@sidepanel`
+    ///    cross-pane taint (`PrismError.TaintCrossOrigin` / `PrismError.UserRejectedRedAction`).
+    public func executeAction(
+        _ request: ActionRequest,
+        visualPoint: CGPoint? = nil,
+        surfaceMetadata: ActionSurfaceMetadata? = nil
+    ) throws -> ActionResult {
+        let snapshot = resolveTargetSnapshot(for: request.targetId)
+
+        if request.targetId == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel {
+            if let snapshot, !snapshot.aiReadEnabled {
+                throw PrismError.SidePanelAiDisabled(
+                    message: "SidePanel AI actions are disabled while Allow AI Read is off"
+                )
+            }
+            if let snapshot, isZeroAiBlocked(url: snapshot.url) {
+                throw PrismError.ZeroAiDomain(
+                    message: "SidePanel URL \(snapshot.url) is blocked by Zero-AI policy"
+                )
+            }
+            if let surfaceMetadata {
+                let surfaceTargetUrl = (request.action == .navigate ? request.value : nil)
+                    ?? snapshot?.url
+                    ?? ""
+                _ = try surfaceGuard.authorizeSurfaceAction(
+                    SurfaceActionDescriptor(
+                        targetId: DualTargetConstants.sidePanelTargetID,
+                        targetUrl: surfaceTargetUrl,
+                        targetPane: .sidePanel,
+                        action: request.action,
+                        elementLabel: surfaceMetadata.elementLabel,
+                        inputType: surfaceMetadata.inputType,
+                        httpMethod: surfaceMetadata.httpMethod,
+                        sourceOrigin: request.sourceOrigin,
+                        sourcePane: surfaceMetadata.sourcePane,
+                        value: request.value
+                    )
+                )
+            }
+            let result = try coreService.executeAction(request)
+            dispatchOptionalCdpInput(for: request, visualPoint: visualPoint)
+            return result
+        }
+
+        if let snapshot, isZeroAiBlocked(url: snapshot.url) {
+            throw PrismError.ZeroAiDomain(
+                message: "MainTab URL \(snapshot.url) is blocked by Zero-AI policy"
+            )
+        }
+
+        let validatedNavURL: String?
+        if request.action == .navigate {
+            let dest = try Self.validateNavigationURL(request.value)
+            if dest != "about:blank" && isZeroAiBlocked(url: dest) {
+                throw PrismError.ZeroAiDomain(
+                    message: "Destination URL \(dest) is blocked by Zero-AI policy"
+                )
+            }
+            validatedNavURL = dest
+        } else {
+            validatedNavURL = nil
+        }
+
+        do {
+            let result = try coreService.executeAction(request)
+            recordObservedRevision(
+                for: snapshot?.targetID ?? request.targetId,
+                rev: result.newAxtreeRev,
+                url: validatedNavURL ?? snapshot?.url ?? ""
+            )
+            dispatchOptionalCdpInput(for: request, visualPoint: visualPoint)
+            return result
+        } catch let error as PrismError {
+            guard case .TargetNotFound = error else {
+                throw error
+            }
+        }
+
+        guard let snapshot else {
+            throw PrismError.TargetNotFound(message: "Target \(request.targetId) not found")
+        }
+
+        // Enforce strict monotonic `axtree_rev` lock before any security prompt or CDP dispatch.
+        let key = canonicalMainTabKey(for: snapshot.targetID)
+        var revState = mainTabRevisions[key] ?? MainTabRevisionState(currentRev: 1, url: snapshot.url)
+        if request.axtreeRev != revState.currentRev {
+            throw PrismError.StaleAxTreeRev(
+                message: "Stale axtree_rev \(request.axtreeRev); expected \(revState.currentRev) for \(snapshot.targetID)"
+            )
+        }
+
+        // Enforce Red-tier NSPanel confirmation and cross-origin / cross-pane Taint Tracking via
+        // `RedActionSurfaceGuard` BEFORE dispatching any CDP input (0 bypass, 0 CDP dispatch on reject).
+        let effectiveElementLabel: String?
+        if request.action == .navigate, let dest = validatedNavURL {
+            let navPathLabel = Self.navigationRiskLabel(for: dest)
+            if let explicitLabel = surfaceMetadata?.elementLabel, !explicitLabel.isEmpty {
+                effectiveElementLabel = navPathLabel.map { "\(explicitLabel) \($0)" } ?? explicitLabel
+            } else {
+                effectiveElementLabel = navPathLabel
+            }
+        } else if let explicitLabel = surfaceMetadata?.elementLabel, !explicitLabel.isEmpty {
+            effectiveElementLabel = explicitLabel
+        } else if request.action != .scroll {
+            effectiveElementLabel = request.value
+        } else {
+            effectiveElementLabel = nil
+        }
+
+        let guardTargetURL = validatedNavURL ?? snapshot.url
+        let evaluatedTier = try surfaceGuard.authorizeSurfaceAction(
+            SurfaceActionDescriptor(
+                targetId: snapshot.targetID,
+                targetUrl: guardTargetURL,
+                targetPane: .mainTab,
+                action: request.action,
+                elementLabel: effectiveElementLabel,
+                inputType: surfaceMetadata?.inputType,
+                httpMethod: surfaceMetadata?.httpMethod,
+                sourceOrigin: request.sourceOrigin,
+                sourcePane: surfaceMetadata?.sourcePane,
+                value: request.value
+            )
+        )
+
+        dispatchOptionalCdpInput(for: request, visualPoint: visualPoint)
+
+        revState.currentRev = max(revState.currentRev &+ 1, 1)
+        if let dest = validatedNavURL {
+            revState.url = dest
+            revState.snapshotsByRev.removeAll()
+        }
+        mainTabRevisions[key] = revState
+
+        return ActionResult(
+            executed: true,
+            evaluatedTier: evaluatedTier,
+            newAxtreeRev: revState.currentRev,
+            message: "Dispatched \(request.action) on \(snapshot.targetID) via DualTargetCdpBridge"
+        )
+    }
+
+    /// Executes a Browser Action DSL script directly on Rust `PrismCoreService.runDsl`.
+    public func runDsl(source: String, maxSteps: UInt8) throws -> [ActionResult] {
+        try coreService.runDsl(source: source, maxSteps: maxSteps)
+    }
+
+    // MARK: - Internal Helpers
+
+    private func resolveLiveCefHost(
+        for targetID: String,
+        enforceAiPolicy: Bool
+    ) throws -> (OpaquePointer, PrismCefTargetKind, DualTargetHostSnapshot?) {
+        let snapshot = resolveTargetSnapshot(for: targetID)
+        let isSidePanel = (targetID == DualTargetConstants.sidePanelTargetID) || (snapshot?.kind == .sidePanel)
+
+        if enforceAiPolicy {
+            if isSidePanel, let snapshot, !snapshot.aiReadEnabled {
+                throw PrismError.SidePanelAiDisabled(
+                    message: "SidePanel CDP access denied while Allow AI Read is disabled"
+                )
+            }
+            if let snapshot, isZeroAiBlocked(url: snapshot.url) {
+                throw PrismError.ZeroAiDomain(
+                    message: "CDP access denied for Zero-AI URL \(snapshot.url)"
+                )
+            }
+        }
+
+        guard let handle = hostProvider?.cefHostHandle(for: targetID),
+              !prism_cef_host_is_torn_down(handle)
+        else {
+            throw PrismError.TargetNotFound(
+                message: "No live PrismCefHostHandle available for \(targetID)"
+            )
+        }
+
+        let expectedKind: PrismCefTargetKind = isSidePanel ? .sidePanel : .mainTab
+        return (handle, expectedKind, snapshot)
+    }
+
+    private func ensureObserverAttached(to handle: OpaquePointer) -> AttachedHostEntry {
+        let key = UInt(bitPattern: handle)
+        if let existing = attachedHostsByPointer[key] {
+            return existing
+        }
+        let observer = CdpObserverBox()
+        let token = CdpObserverRegistry.shared.register(observer)
+        let rawCtx = UnsafeMutableRawPointer(bitPattern: token)
+        prism_cef_host_register_cdp_response_callback(
+            handle,
+            prismDualTargetCdpResponseCallback,
+            rawCtx
+        )
+        let entry = AttachedHostEntry(token: token, observer: observer)
+        attachedHostsByPointer[key] = entry
+        return entry
+    }
+
+    private func dispatchCdpOnHandleSync(
+        handle: OpaquePointer,
+        logicalTargetID: String,
+        targetKind: PrismCefTargetKind,
+        method: String,
+        paramsJSON: String
+    ) throws -> CdpDispatchRecord {
+        let entry = ensureObserverAttached(to: handle)
+        entry.observer.beginSyncCapture(method: method)
+
+        let messageID: Int32 = method.withCString { methodPtr in
+            paramsJSON.withCString { paramsPtr in
+                prism_cef_host_dispatch_cdp(handle, targetKind, methodPtr, paramsPtr)
+            }
+        }
+
+        let response = entry.observer.finishSyncCapture(messageID: messageID)
+        let record = CdpDispatchRecord(
+            targetID: logicalTargetID,
+            targetKind: targetKind,
+            method: method,
+            paramsJSON: paramsJSON,
+            messageID: messageID,
+            response: response
+        )
+        appendDispatchRecord(record)
+        return record
+    }
+
+    private func appendDispatchRecord(_ record: CdpDispatchRecord) {
+        dispatchHistory.append(record)
+        if dispatchHistory.count > 256 {
+            dispatchHistory.removeFirst(dispatchHistory.count - 256)
+        }
+    }
+
+    private func captureOptionalCdpContent(targetID: String, mode: ReadMode) -> String? {
+        let record: CdpDispatchRecord?
+        switch mode {
+        case .axTree:
+            record = try? getFullAXTree(targetID: targetID)
+        case .reader:
+            record = try? captureDOMSnapshot(targetID: targetID)
+        }
+        guard let response = record?.response, response.ok, let payload = response.payloadJSON else {
+            return nil
+        }
+        return Self.extractReadableContent(fromCdpPayload: payload, mode: mode)
+    }
+
+    private func dispatchOptionalCdpInput(for request: ActionRequest, visualPoint: CGPoint?) {
+        let point = visualPoint ?? CGPoint(x: 160, y: 120)
+        switch request.action {
+        case .click:
+            _ = try? dispatchMouseEvent(
+                targetID: request.targetId,
+                type: .mousePressed,
+                x: Double(point.x),
+                y: Double(point.y),
+                button: .left,
+                clickCount: 1
+            )
+            _ = try? dispatchMouseEvent(
+                targetID: request.targetId,
+                type: .mouseReleased,
+                x: Double(point.x),
+                y: Double(point.y),
+                button: .left,
+                clickCount: 1
+            )
+        case .type:
+            if let text = request.value {
+                _ = try? insertText(targetID: request.targetId, text: text)
+            }
+        case .scroll:
+            let deltaY: Double = (request.value?.lowercased().contains("up") == true) ? -240.0 : 240.0
+            _ = try? dispatchMouseEvent(
+                targetID: request.targetId,
+                type: .mouseWheel,
+                x: Double(point.x),
+                y: Double(point.y),
+                button: .none,
+                clickCount: 0,
+                deltaX: 0,
+                deltaY: deltaY
+            )
+        case .select, .pressKey, .navigate:
+            break
+        }
+    }
+
+    private func buildMainTabReadResponse(
+        snapshot: DualTargetHostSnapshot,
+        rawContent: String,
+        mode: ReadMode,
+        deltaSinceRev: UInt64?,
+        maxTokens: UInt32
+    ) -> ReadPageResponse {
+        let key = canonicalMainTabKey(for: snapshot.targetID)
+        var revState = mainTabRevisions[key] ?? MainTabRevisionState(currentRev: 1, url: snapshot.url)
+        if revState.url != snapshot.url {
+            revState.url = snapshot.url
+            revState.snapshotsByRev.removeAll()
+        }
+
+        let lines = Self.normalizedSnapshotLines(from: rawContent)
+
+        let nextRev: UInt64
+        let isDelta: Bool
+        let outputContent: String
+
+        if mode == .axTree {
+            nextRev = max(revState.currentRev &+ 1, 1)
+            if let baseRev = deltaSinceRev, let previousLines = revState.snapshotsByRev[baseRev] {
+                outputContent = Self.computeDeltaContent(
+                    previousLines: previousLines,
+                    currentLines: lines,
+                    baseRev: baseRev,
+                    nextRev: nextRev
+                )
+                isDelta = true
+            } else {
+                outputContent = rawContent
+                isDelta = false
+            }
+
+            revState.currentRev = nextRev
+            revState.snapshotsByRev[nextRev] = lines
+            if revState.snapshotsByRev.count > 32, let oldest = revState.snapshotsByRev.keys.min() {
+                revState.snapshotsByRev.removeValue(forKey: oldest)
+            }
+        } else {
+            nextRev = revState.currentRev
+            isDelta = false
+            outputContent = rawContent
+        }
+
+        revState.lastRenderedContent = outputContent
+        mainTabRevisions[key] = revState
+
+        let boundedContent = Self.truncateContent(outputContent, maxTokens: maxTokens)
+        return ReadPageResponse(
+            targetId: snapshot.targetID,
+            axtreeRev: nextRev,
+            content: boundedContent,
+            estimatedTokens: Self.estimateTokens(for: boundedContent, fallback: 1),
+            isDelta: isDelta
+        )
+    }
+
+    private func recordObservedRevision(for targetID: String, rev: UInt64, url: String) {
+        let key = canonicalMainTabKey(for: targetID)
+        var revState = mainTabRevisions[key] ?? MainTabRevisionState(currentRev: rev, url: url)
+        revState.currentRev = max(revState.currentRev, rev)
+        if !url.isEmpty {
+            revState.url = url
+        }
+        mainTabRevisions[key] = revState
+    }
+
+    private func canonicalMainTabKey(for targetID: String) -> String {
+        if targetID == DualTargetConstants.activeTabTargetID,
+           let active = hostProvider?.activeMainTabTarget
+        {
+            return active.targetID
+        }
+        return targetID
+    }
+
+    private func selectBestContent(
+        cdpPayload: String?,
+        fallbackMarkdown: String?,
+        rustContent: String,
+        mode: ReadMode
+    ) -> String {
+        if let cdpPayload, !cdpPayload.isEmpty {
+            return cdpPayload
+        }
+        if mode == .reader, let fallbackMarkdown, !fallbackMarkdown.isEmpty {
+            return fallbackMarkdown
+        }
+        return rustContent
+    }
+
+    private static func extractReadableContent(fromCdpPayload payload: String, mode: ReadMode) -> String? {
+        guard let data = payload.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return payload
+        }
+
+        if mode == .reader {
+            if let markdown = object["markdown"] as? String, !markdown.isEmpty {
+                return markdown
+            }
+            if let text = object["text"] as? String, !text.isEmpty {
+                return text
+            }
+            if let strings = object["strings"] as? [String], !strings.isEmpty {
+                let nonEmpty = strings.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if !nonEmpty.isEmpty {
+                    return nonEmpty.joined(separator: "\n")
+                }
+            }
+            return nil
+        }
+
+        if let nodes = object["nodes"] as? [[String: Any]], !nodes.isEmpty {
+            let formatted = nodes.enumerated().compactMap { idx, node -> String? in
+                let role = (node["role"] as? [String: Any])?["value"] as? String
+                    ?? (node["role"] as? String)
+                    ?? "node"
+                let name = (node["name"] as? [String: Any])?["value"] as? String
+                    ?? (node["name"] as? String)
+                    ?? ""
+                guard !name.isEmpty || role != "none" else { return nil }
+                return "[\(idx + 1)] \(role) \"\(name)\""
+            }
+            if !formatted.isEmpty {
+                return formatted.joined(separator: "\n")
+            }
+        }
+        return payload
+    }
+
+    private static func normalizedSnapshotLines(from text: String) -> [String] {
+        text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func computeDeltaContent(
+        previousLines: [String],
+        currentLines: [String],
+        baseRev: UInt64,
+        nextRev: UInt64
+    ) -> String {
+        let previousSet = Set(previousLines)
+        let currentSet = Set(currentLines)
+        let added = currentLines.filter { !previousSet.contains($0) }.map { "+ \($0)" }
+        let removed = previousLines.filter { !currentSet.contains($0) }.map { "- \($0)" }
+        let diffLines = added + removed
+        return diffLines.isEmpty
+            ? "[DELTA rev \(baseRev)->\(nextRev)] no changes"
+            : "[DELTA rev \(baseRev)->\(nextRev)]\n" + diffLines.joined(separator: "\n")
+    }
+
+    private static func truncateContent(_ text: String, maxTokens: UInt32) -> String {
+        let maxChars = Int(max(maxTokens, 16)) * 4
+        guard text.count > maxChars else { return text }
+        return String(text.prefix(maxChars))
+    }
+
+    private static func estimateTokens(for text: String, fallback: UInt32) -> UInt32 {
+        let count = text.utf8.count
+        guard count > 0 else { return fallback }
+        return UInt32(max(1, (count + 3) / 4))
+    }
+
+    /// Validates navigation destination URLs identically to Rust `validate_navigation_url`
+    /// (`http://`, `https://`, or `about:blank` only; rejects `javascript:`, `file:`, `data:`,
+    /// control characters, authority backslashes, and missing host).
+    private static func validateNavigationURL(_ raw: String?) throws -> String {
+        guard let raw else {
+            throw PrismError.DslStaticCheckFailed(message: "Navigate action requires a destination URL")
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F })
+        else {
+            throw PrismError.DslStaticCheckFailed(message: "Invalid navigation URL")
+        }
+        if trimmed.lowercased() == "about:blank" {
+            return "about:blank"
+        }
+        guard let schemeRange = trimmed.range(of: "://") else {
+            throw PrismError.DslStaticCheckFailed(message: "Navigation URL must specify http:// or https://")
+        }
+        let scheme = trimmed[..<schemeRange.lowerBound].lowercased()
+        guard scheme == "http" || scheme == "https" else {
+            throw PrismError.DslStaticCheckFailed(message: "Disallowed navigation URL scheme: \(scheme)")
+        }
+        let afterScheme = trimmed[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        guard !authority.isEmpty, !authority.contains("\\") else {
+            throw PrismError.DslStaticCheckFailed(message: "Malformed navigation authority")
+        }
+        guard let components = URLComponents(string: trimmed),
+              let host = components.host,
+              !host.isEmpty
+        else {
+            throw PrismError.DslStaticCheckFailed(message: "Navigation URL has no valid host")
+        }
+        return trimmed
+    }
+
+    /// Extracts decoded path and optional query from a validated navigation URL so
+    /// `RedActionSurfaceGuard` catches high-risk payment/deletion routes (e.g. `/checkout`,
+    /// `/confirm-payment`, `/delete-account`, `/wire-funds`) identically to Rust `prism-guard`.
+    private static func navigationRiskLabel(for validatedURL: String) -> String? {
+        guard let components = URLComponents(string: validatedURL) else {
+            return nil
+        }
+        let path = components.path
+        let query = components.query ?? ""
+        if !path.isEmpty && !query.isEmpty {
+            return "\(path)?\(query)"
+        }
+        if !path.isEmpty {
+            return path
+        }
+        return query.isEmpty ? nil : query
+    }
+
+    private static func readLiveHostURL(_ handle: OpaquePointer) -> String? {
+        guard !prism_cef_host_is_torn_down(handle) else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(PRISM_CEF_MAX_URL_LEN))
+        let count = prism_cef_host_copy_current_url(handle, &buffer, buffer.count)
+        guard count > 0 else { return nil }
+        return buffer.withUnsafeBufferPointer { ptr in
+            String(cString: ptr.baseAddress!)
+        }
+    }
+
+    private static func encodeJSON(_ object: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let string = String(data: data, encoding: .utf8)
+        else {
+            return "{}"
+        }
+        return string
+    }
+}

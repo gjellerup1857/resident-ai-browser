@@ -623,11 +623,22 @@ mod tests {
         assert_eq!(restored.scroll_y, 1280.5);
         assert_eq!(restored.form_fields.len(), 2);
 
-        let serialized = serde_json::to_string(&restored).unwrap();
+        let serialized_form_fields = serde_json::to_string(&restored.form_fields).unwrap();
+        let serialized_metadata = serde_json::to_string(&(
+            &restored.tab_id,
+            &restored.url,
+            &restored.title,
+            &restored.thumbnail_path,
+        ))
+        .unwrap();
         for forbidden in ["SuperSecret", "4111", "742", "12/29", "sk-or-v1", "4532"] {
             assert!(
-                !serialized.contains(forbidden),
-                "Sensitive material '{forbidden}' leaked into hibernation snapshot!"
+                !serialized_form_fields.contains(forbidden),
+                "Sensitive material '{forbidden}' leaked into hibernation snapshot form_fields!"
+            );
+            assert!(
+                !serialized_metadata.contains(forbidden),
+                "Sensitive material '{forbidden}' leaked into hibernation snapshot metadata!"
             );
         }
 

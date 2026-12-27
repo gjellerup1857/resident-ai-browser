@@ -4,6 +4,7 @@ import PrismSecurity
 
 public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case aiEngines = "ai_engines"
+    case appearance = "appearance"
     case security = "security"
 
     public var id: String { rawValue }
@@ -12,6 +13,8 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .aiEngines:
             return "AI Engines & Keys"
+        case .appearance:
+            return "外觀與側邊欄"
         case .security:
             return "Security & Expert Mode"
         }
@@ -21,6 +24,8 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .aiEngines:
             return "key.horizontal.fill"
+        case .appearance:
+            return "sidebar.right"
         case .security:
             return "lock.shield.fill"
         }
@@ -86,7 +91,15 @@ public struct ProviderKeyDescriptor: Identifiable, Sendable, Equatable {
 @MainActor
 public final class SettingsViewModel: ObservableObject {
     public static let defaultOllamaEndpoint = "http://127.0.0.1:11434"
+    public static let defaultHibernationIdleMinutes: Int = 15
+    public static let minHibernationIdleMinutes: Int = 1
+    public static let maxHibernationIdleMinutes: Int = 120
+
     private static let ollamaDefaultsKey = "com.projectprism.browser.ollamaEndpoint"
+    private static let sidePanelEnabledDefaultsKey = "com.projectprism.browser.sidePanelEnabled"
+    private static let sidePanelDefaultAiReadDefaultsKey = "com.projectprism.browser.sidePanelDefaultAiRead"
+    private static let hibernationEnabledDefaultsKey = "com.projectprism.browser.tabHibernationEnabled"
+    private static let hibernationIdleMinutesDefaultsKey = "com.projectprism.browser.tabHibernationIdleMinutes"
 
     @Published public var selectedTab: SettingsTab = .aiEngines
 
@@ -96,6 +109,13 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var ollamaEndpoint: String
     @Published public private(set) var keyStatusMessage: String?
     @Published public private(set) var keyErrorMessage: String?
+
+    // Appearance, Native 44px Side Panel Rail & Stateful Tab Hibernation
+    @Published public var isSidePanelEnabled: Bool
+    @Published public var defaultSidePanelAiReadEnabled: Bool
+    @Published public var isTabHibernationEnabled: Bool
+    @Published public var tabHibernationIdleMinutes: Int
+    @Published public private(set) var appearanceStatusMessage: String?
 
     // Security & Expert Mode State
     @Published public private(set) var activePolicy: SecurityPolicyConfig
@@ -135,7 +155,89 @@ public final class SettingsViewModel: ObservableObject {
         let savedOllama = preferencesStore?.string(forKey: Self.ollamaDefaultsKey)
         self.ollamaEndpoint = Self.sanitizeOllamaEndpoint(savedOllama) ?? Self.defaultOllamaEndpoint
 
+        if let store = preferencesStore, store.object(forKey: Self.sidePanelEnabledDefaultsKey) != nil {
+            self.isSidePanelEnabled = store.bool(forKey: Self.sidePanelEnabledDefaultsKey)
+        } else {
+            self.isSidePanelEnabled = true
+        }
+
+        if let store = preferencesStore, store.object(forKey: Self.sidePanelDefaultAiReadDefaultsKey) != nil {
+            self.defaultSidePanelAiReadEnabled = store.bool(forKey: Self.sidePanelDefaultAiReadDefaultsKey)
+        } else {
+            self.defaultSidePanelAiReadEnabled = true
+        }
+
+        if let store = preferencesStore, store.object(forKey: Self.hibernationEnabledDefaultsKey) != nil {
+            self.isTabHibernationEnabled = store.bool(forKey: Self.hibernationEnabledDefaultsKey)
+        } else {
+            self.isTabHibernationEnabled = true
+        }
+
+        if let store = preferencesStore, store.object(forKey: Self.hibernationIdleMinutesDefaultsKey) != nil {
+            let storedMinutes = store.integer(forKey: Self.hibernationIdleMinutesDefaultsKey)
+            self.tabHibernationIdleMinutes = Self.clampIdleMinutes(storedMinutes)
+        } else {
+            self.tabHibernationIdleMinutes = Self.defaultHibernationIdleMinutes
+        }
+
         refreshKeychainStatuses()
+    }
+
+    // MARK: - Appearance, Side Panel & Tab Hibernation Controls
+
+    /// One-click master toggle for the 44px Native Side Panel Rail across all open windows.
+    /// Turning this off immediately broadcasts physical CEF teardown (zero retained RAM).
+    public func setSidePanelEnabled(_ enabled: Bool) {
+        isSidePanelEnabled = enabled
+        preferencesStore?.set(enabled, forKey: Self.sidePanelEnabledDefaultsKey)
+        SidePanelPreferencesBroadcast.postFeatureEnabledChanged(enabled, center: notificationCenter)
+        appearanceStatusMessage = enabled
+            ? "原生 44px 側邊欄已啟用。"
+            : "原生側邊欄已關閉並立即物理釋放獨立 WebContents RAM。"
+    }
+
+    /// Updates the default `Allow AI Read` permission for `@sidepanel` across all open windows.
+    public func setDefaultSidePanelAiReadEnabled(_ enabled: Bool) {
+        defaultSidePanelAiReadEnabled = enabled
+        preferencesStore?.set(enabled, forKey: Self.sidePanelDefaultAiReadDefaultsKey)
+        SidePanelPreferencesBroadcast.postDefaultAiReadChanged(enabled, center: notificationCenter)
+        appearanceStatusMessage = enabled
+            ? "側邊欄 Allow AI Read 預設已開啟。"
+            : "側邊欄 Allow AI Read 預設已關閉（AI 無法讀取側邊欄內容）。"
+    }
+
+    /// Enables or disables automatic idle / memory-pressure stateful tab hibernation.
+    public func setTabHibernationEnabled(_ enabled: Bool) {
+        isTabHibernationEnabled = enabled
+        preferencesStore?.set(enabled, forKey: Self.hibernationEnabledDefaultsKey)
+        postHibernationConfigurationChanged()
+        appearanceStatusMessage = enabled
+            ? "狀態保留分頁休眠已啟用（門檻 \(tabHibernationIdleMinutes) 分鐘與系統記憶體壓力）。"
+            : "自動分頁休眠已暫停（已休眠分頁點擊仍可 < 300ms 喚醒）。"
+    }
+
+    /// Updates the idle hibernation timeout in minutes (default 15 min, clamped to 1...120 min).
+    public func setTabHibernationIdleMinutes(_ minutes: Int) {
+        let clamped = Self.clampIdleMinutes(minutes)
+        tabHibernationIdleMinutes = clamped
+        preferencesStore?.set(clamped, forKey: Self.hibernationIdleMinutesDefaultsKey)
+        postHibernationConfigurationChanged()
+        appearanceStatusMessage = "分頁閒置休眠門檻已設為 \(clamped) 分鐘（\(clamped * 60) 秒）。"
+    }
+
+    private func postHibernationConfigurationChanged() {
+        notificationCenter.post(
+            name: TabHibernationCoordinator.configurationDidChangeNotification,
+            object: nil,
+            userInfo: [
+                TabHibernationCoordinator.enabledUserInfoKey: isTabHibernationEnabled,
+                TabHibernationCoordinator.idleTimeoutSecondsUserInfoKey: TimeInterval(tabHibernationIdleMinutes * 60),
+            ]
+        )
+    }
+
+    private static func clampIdleMinutes(_ raw: Int) -> Int {
+        min(max(raw, minHibernationIdleMinutes), maxHibernationIdleMinutes)
     }
 
     // MARK: - AI Engine Keys (macOS Keychain ONLY)

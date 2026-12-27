@@ -18,6 +18,12 @@ public struct SettingsView: View {
                 }
                 .tag(SettingsTab.aiEngines)
 
+            appearanceTab
+                .tabItem {
+                    Label(SettingsTab.appearance.title, systemImage: SettingsTab.appearance.symbolName)
+                }
+                .tag(SettingsTab.appearance)
+
             securityTab
                 .tabItem {
                     Label(SettingsTab.security.title, systemImage: SettingsTab.security.symbolName)
@@ -123,7 +129,87 @@ public struct SettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Tab 2: Security & Expert Mode (Touch ID / System Password Gate)
+    // MARK: - Tab 2: Appearance, 44px Native Side Panel & Stateful Tab Hibernation
+
+    private var appearanceTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let status = viewModel.appearanceStatusMessage {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+
+                GroupBox("原生 44px 側邊欄（Native Side Panel Rail）") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle(
+                            "啟用原生 44px 貼右側邊欄（支援 6px 貼邊折疊與全螢幕自動隱藏）",
+                            isOn: Binding(
+                                get: { viewModel.isSidePanelEnabled },
+                                set: { viewModel.setSidePanelEnabled($0) }
+                            )
+                        )
+
+                        Text("關閉側邊欄時將立即物理銷毀獨立 CEF WebContents，徹底歸零額外 RAM 佔用。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+
+                        Toggle(
+                            "預設允許 AI 讀取側邊欄（Allow AI Read for @sidepanel）",
+                            isOn: Binding(
+                                get: { viewModel.defaultSidePanelAiReadEnabled },
+                                set: { viewModel.setDefaultSidePanelAiReadEnabled($0) }
+                            )
+                        )
+                        .disabled(!viewModel.isSidePanelEnabled)
+
+                        Text("關閉時，AI Agent 與本機 MCP 呼叫讀取 @sidepanel 將被 Rust 核心拒絕（ERR_SIDEPANEL_AI_DISABLED）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("狀態保留分頁休眠（記憶體壓力 ＋ 閒置自動休眠）") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle(
+                            "啟用自動分頁休眠（監聽 macOS 記憶體壓力與背景閒置）",
+                            isOn: Binding(
+                                get: { viewModel.isTabHibernationEnabled },
+                                set: { viewModel.setTabHibernationEnabled($0) }
+                            )
+                        )
+
+                        HStack {
+                            Text("背景分頁閒置休眠門檻：\(viewModel.tabHibernationIdleMinutes) 分鐘（預設 15 分鐘）")
+                                .font(.subheadline)
+                            Spacer()
+                            Stepper(
+                                "",
+                                value: Binding(
+                                    get: { viewModel.tabHibernationIdleMinutes },
+                                    set: { viewModel.setTabHibernationIdleMinutes($0) }
+                                ),
+                                in: SettingsViewModel.minHibernationIdleMinutes...SettingsViewModel.maxHibernationIdleMinutes
+                            )
+                            .labelsHidden()
+                            .disabled(!viewModel.isTabHibernationEnabled)
+                        }
+
+                        Text("休眠前僅以 0600 權限保存捲動位置、縮圖與非敏感表單草稿（嚴格雙層剔除密碼、信用卡號、CVV 與 API Key），切回分頁於 300ms 內快速喚醒還原。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    // MARK: - Tab 3: Security & Expert Mode (Touch ID / System Password Gate)
 
     private var securityTab: some View {
         ScrollView {
