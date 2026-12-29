@@ -13,6 +13,8 @@ public enum SecretKeyIdentifier: Hashable, Sendable {
     case deepSeekApiKey
     case groqApiKey
     case localMcpBearerToken
+    case cloudflareNamedTunnelToken
+    case prismOfficialRelaySecret
     case customProvider(String)
 
     /// Built-in identifiers presented in macOS Settings -> AI Engine & Keys.
@@ -43,6 +45,10 @@ public enum SecretKeyIdentifier: Hashable, Sendable {
             return "provider.groq.api_key"
         case .localMcpBearerToken:
             return "mcp.local.bearer_token"
+        case .cloudflareNamedTunnelToken:
+            return "mcp.remote.cloudflare_tunnel_token"
+        case .prismOfficialRelaySecret:
+            return "mcp.remote.prism_official_relay_secret"
         case .customProvider(let name):
             let normalized = Self.normalizeCustomProviderName(name)
             return "provider.custom.\(normalized)"
@@ -66,6 +72,10 @@ public enum SecretKeyIdentifier: Hashable, Sendable {
             return "Groq API Key"
         case .localMcpBearerToken:
             return "Local MCP Bearer Token"
+        case .cloudflareNamedTunnelToken:
+            return "Cloudflare Named Tunnel Token"
+        case .prismOfficialRelaySecret:
+            return "Prism Official Relay Device Secret"
         case .customProvider(let name):
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "Custom Provider API Key" : "\(trimmed) API Key"

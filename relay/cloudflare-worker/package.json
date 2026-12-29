@@ -1,0 +1,19 @@
+{
+  "name": "prism-mcp-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "deploy": "cf deploy",
+    "deploy:dry-run": "cf deploy --dry-run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "cf": "^1.4.0",
+    "typescript": "^5.8.2",
+    "vite": "^8.4.6"
+  }
+}

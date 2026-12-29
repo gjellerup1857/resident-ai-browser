@@ -5,10 +5,15 @@ import PackageDescription
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let cefRoot = packageRoot.appendingPathComponent("ThirdParty/CEF")
 let cefFrameworkPath = cefRoot.appendingPathComponent("Chromium Embedded Framework.framework").path
+let cefReleaseFrameworkPath = cefRoot.appendingPathComponent("Release/Chromium Embedded Framework.framework").path
 let cefHeaderPath = cefRoot.appendingPathComponent("include/cef_app.h").path
+let cefWrapperLibPath = cefRoot.appendingPathComponent("build/libcef_dll_wrapper/libcef_dll_wrapper.a").path
 let hasPrebuiltCef =
-    FileManager.default.fileExists(atPath: cefFrameworkPath)
+    (FileManager.default.fileExists(atPath: cefFrameworkPath)
+        || FileManager.default.fileExists(atPath: cefReleaseFrameworkPath))
     && FileManager.default.fileExists(atPath: cefHeaderPath)
+let hasCefWrapperLib = FileManager.default.fileExists(atPath: cefWrapperLibPath)
+let enableLiveCef = hasPrebuiltCef && hasCefWrapperLib
 
 var cefCSettings: [CSetting] = []
 var cefCxxSettings: [CXXSetting] = []
@@ -17,12 +22,30 @@ var cefLinkerSettings: [LinkerSetting] = [
     .linkedFramework("Foundation"),
 ]
 
-if hasPrebuiltCef {
-    cefCSettings.append(.define("PRISM_HAS_CEF", to: "1"))
-    cefCSettings.append(.unsafeFlags(["-I", cefRoot.path]))
-    cefCxxSettings.append(.define("PRISM_HAS_CEF", to: "1"))
-    cefCxxSettings.append(.unsafeFlags(["-I", cefRoot.path]))
-    cefLinkerSettings.append(.unsafeFlags(["-F", cefRoot.path, "-framework", "Chromium Embedded Framework"]))
+if enableLiveCef {
+    cefCSettings.append(contentsOf: [
+        .define("PRISM_HAS_CEF", to: "1"),
+        .define("WRAPPING_CEF_SHARED", to: "1"),
+        .define("CEF_USE_SANDBOX", to: "0"),
+        .unsafeFlags(["-I", cefRoot.path]),
+    ])
+    cefCxxSettings.append(contentsOf: [
+        .define("PRISM_HAS_CEF", to: "1"),
+        .define("WRAPPING_CEF_SHARED", to: "1"),
+        .define("CEF_USE_SANDBOX", to: "0"),
+        .unsafeFlags(["-I", cefRoot.path]),
+    ])
+    // Link only libcef_dll_wrapper.a and system frameworks; Chromium Embedded Framework.framework
+    // is loaded dynamically at runtime via CefScopedLibraryLoader (dlopen) so main app, helpers,
+    // and `swift test` never crash in dyld on missing framework paths.
+    cefLinkerSettings.append(contentsOf: [
+        .unsafeFlags([cefWrapperLibPath]),
+        .linkedFramework("Cocoa"),
+        .linkedFramework("CoreFoundation"),
+        .linkedFramework("QuartzCore"),
+        .linkedFramework("IOKit"),
+        .linkedFramework("Security"),
+    ])
 }
 
 // CommandLineTools-only macOS environments ship Swift Testing in
@@ -166,5 +189,5 @@ let package = Package(
             linkerSettings: testFrameworkSearchLinkerSettings
         ),
     ],
-    cxxLanguageStandard: .cxx17
+    cxxLanguageStandard: .cxx20
 )

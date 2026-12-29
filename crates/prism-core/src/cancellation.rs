@@ -67,6 +67,7 @@ struct ActiveSlot {
 #[derive(Debug, Default)]
 pub struct CancellationController {
     next_run_id: AtomicU64,
+    cancel_epoch: AtomicU64,
     active_runs: Mutex<Vec<ActiveSlot>>,
 }
 
@@ -74,8 +75,28 @@ impl CancellationController {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             next_run_id: AtomicU64::new(1),
+            cancel_epoch: AtomicU64::new(0),
             active_runs: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Monotonically increasing counter incremented on every `cancel_all()` invocation.
+    #[inline]
+    pub fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` if any currently active run has already been cancelled.
+    pub fn has_cancelled_active_run(&self) -> bool {
+        let check = |slots: &Vec<ActiveSlot>| {
+            slots
+                .iter()
+                .any(|slot| slot.cancelled_flag.load(Ordering::SeqCst) || slot.token.is_cancelled())
+        };
+        match self.active_runs.lock() {
+            Ok(guard) => check(&guard),
+            Err(poisoned) => check(&poisoned.into_inner()),
+        }
     }
 
     /// Register a new active agent/DSL execution run.
@@ -106,6 +127,7 @@ impl CancellationController {
 
     /// Abort all active agent/DSL runs immediately (< 1ms typical, < 100ms hard SLA).
     pub fn cancel_all(&self) -> usize {
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
         let slots = match self.active_runs.lock() {
             Ok(guard) => guard
                 .iter()

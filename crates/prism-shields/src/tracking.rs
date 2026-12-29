@@ -1,14 +1,18 @@
 //! Zero-allocation fast-path tracking query parameter stripping.
 //!
-//! Removes known tracking parameters (`utm_*`, `fbclid`, `gclid`, `dclid`, `msclkid`,
-//! `mc_cid`, `mc_eid`, `yclid`, `_hsenc`, `si`, `igshid`, etc.) while preserving
-//! all non-tracking parameters, original encoding, and URL fragments.
+//! Removes known global tracking parameters (`utm_*`, `fbclid`, `gclid`, `dclid`, `msclkid`,
+//! `mc_cid`, `mc_eid`, `yclid`, `_hsenc`, `igshid`, etc.) and domain-scoped tracking parameters
+//! (`si` on YouTube and Spotify domains only, so general sites retain legitimate `?si=` query
+//! params such as search_id / session_index) while preserving all non-tracking parameters,
+//! original encoding, and URL fragments.
 
 use std::borrow::Cow;
 
 use url::Url;
 
-/// Exact lowercase parameter names that are always stripped when Shields is active.
+use crate::youtube::extract_host_fast;
+
+/// Exact lowercase parameter names that are always stripped globally when Shields is active.
 const TRACKING_PARAM_NAMES: &[&str] = &[
     "fbclid",
     "gclid",
@@ -21,7 +25,6 @@ const TRACKING_PARAM_NAMES: &[&str] = &[
     "yclid",
     "_hsenc",
     "_hsmi",
-    "si",
     "igshid",
     "twclid",
     "ttclid",
@@ -33,7 +36,42 @@ const TRACKING_PARAM_NAMES: &[&str] = &[
     "s_cid",
 ];
 
-/// Returns `true` if `key` is a known tracking query parameter (case-insensitive).
+/// Domains (and subdomains) where `?si=` is a known share-tracking identifier (YouTube & Spotify).
+const SI_TRACKING_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "spotify.com",
+];
+
+/// Returns `true` if `host` is a YouTube or Spotify domain where `?si=` is a tracking parameter.
+#[inline]
+#[must_use]
+pub(crate) fn is_si_tracking_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    SI_TRACKING_DOMAINS
+        .iter()
+        .any(|&domain| host_matches_domain(trimmed, domain))
+}
+
+#[inline]
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    if host.len() > domain.len() {
+        let prefix_len = host.len() - domain.len();
+        host.as_bytes()[prefix_len - 1] == b'.' && host[prefix_len..].eq_ignore_ascii_case(domain)
+    } else {
+        false
+    }
+}
+
+/// Returns `true` if `key` is a known **global** tracking query parameter (case-insensitive).
+///
+/// Note: domain-scoped parameters such as YouTube/Spotify `?si=` are evaluated via
+/// [`is_tracking_param_key_for_host`] (and [`strip_tracking_params`]) so general sites do not
+/// lose legitimate `si` query parameters.
 #[inline]
 #[must_use]
 pub fn is_tracking_param_key(key: &str) -> bool {
@@ -50,6 +88,23 @@ pub fn is_tracking_param_key(key: &str) -> bool {
     TRACKING_PARAM_NAMES
         .iter()
         .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns `true` if `key` should be stripped on `host` (global tracking params plus
+/// domain-scoped `?si=` on YouTube and Spotify domains).
+#[inline]
+#[must_use]
+pub fn is_tracking_param_key_for_host(key: &str, host: Option<&str>) -> bool {
+    let strip_si = host.is_some_and(is_si_tracking_host);
+    is_tracking_param_key_with_si(key, strip_si)
+}
+
+#[inline]
+fn is_tracking_param_key_with_si(key: &str, strip_si: bool) -> bool {
+    if is_tracking_param_key(key) {
+        return true;
+    }
+    strip_si && key.eq_ignore_ascii_case("si")
 }
 
 /// Strips known tracking query parameters from an HTTP(S) URL.
@@ -76,6 +131,9 @@ pub fn strip_tracking_params(request_url: &str) -> Option<String> {
         return None;
     }
 
+    // Precompute domain-scoped `?si=` stripping once (zero allocation).
+    let strip_si = extract_host_fast(request_url).is_some_and(is_si_tracking_host);
+
     // Fast path 2: scan raw segments without allocating. Only enter rebuild path if a tracking
     // parameter (or percent-encoded key that may decode to one) is detected.
     let mut needs_rewrite = false;
@@ -86,11 +144,11 @@ pub fn strip_tracking_params(request_url: &str) -> Option<String> {
         let raw_key = segment.split('=').next().unwrap_or("");
         if raw_key.as_bytes().contains(&b'%') {
             let decoded = percent_decode_key(raw_key);
-            if is_tracking_param_key(decoded.as_ref()) {
+            if is_tracking_param_key_with_si(decoded.as_ref(), strip_si) {
                 needs_rewrite = true;
                 break;
             }
-        } else if is_tracking_param_key(raw_key) {
+        } else if is_tracking_param_key_with_si(raw_key, strip_si) {
             needs_rewrite = true;
             break;
         }
@@ -114,9 +172,9 @@ pub fn strip_tracking_params(request_url: &str) -> Option<String> {
         let raw_key = segment.split('=').next().unwrap_or("");
         let is_tracker = if raw_key.as_bytes().contains(&b'%') {
             let decoded = percent_decode_key(raw_key);
-            is_tracking_param_key(decoded.as_ref())
+            is_tracking_param_key_with_si(decoded.as_ref(), strip_si)
         } else {
-            is_tracking_param_key(raw_key)
+            is_tracking_param_key_with_si(raw_key, strip_si)
         };
 
         if is_tracker {
@@ -200,12 +258,95 @@ mod tests {
 
     #[test]
     fn strips_all_required_tracking_params_and_preserves_legitimate_ones() {
-        let url = "https://example.com/article?id=42&utm_source=twitter&utm_medium=social&utm_campaign=launch&fbclid=IwAR123&gclid=Cj0KC&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&yclid=y1&_hsenc=h1&si=share123&igshid=ig9&lang=zh-TW#comments";
+        // Per PRD §6, `?si=` is scoped strictly to YouTube/Spotify domains, so general sites like
+        // `example.com` preserve `?si=` (e.g. search_id / session_index) while global trackers are stripped.
+        let url = "https://example.com/article?id=42&utm_source=twitter&utm_medium=social&utm_campaign=launch&fbclid=IwAR123&gclid=Cj0KC&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&yclid=y1&_hsenc=h1&si=search123&igshid=ig9&lang=zh-TW#comments";
         let cleaned = strip_tracking_params(url).expect("should strip tracking params");
         assert_eq!(
             cleaned,
-            "https://example.com/article?id=42&lang=zh-TW#comments"
+            "https://example.com/article?id=42&si=search123&lang=zh-TW#comments"
         );
+    }
+
+    #[test]
+    fn si_param_is_stripped_only_on_youtube_and_spotify_domains() {
+        assert!(!is_tracking_param_key("si"));
+        assert!(is_tracking_param_key_for_host("si", Some("youtube.com")));
+        assert!(is_tracking_param_key_for_host(
+            "SI",
+            Some("open.spotify.com")
+        ));
+        assert!(!is_tracking_param_key_for_host(
+            "si",
+            Some("shop.example.com")
+        ));
+
+        // YouTube & Spotify domains MUST strip `?si=` (including subdomains, casing, trailing dot, percent-encoding).
+        let must_strip = [
+            (
+                "https://youtube.com/watch?v=dQw4w9WgXcQ&si=yt1",
+                "https://youtube.com/watch?v=dQw4w9WgXcQ",
+            ),
+            (
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=yt2&t=42s",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+            ),
+            (
+                "https://music.youtube.com/watch?v=abc&SI=yt3",
+                "https://music.youtube.com/watch?v=abc",
+            ),
+            (
+                "https://youtu.be/dQw4w9WgXcQ?si=yt4#t=5s",
+                "https://youtu.be/dQw4w9WgXcQ#t=5s",
+            ),
+            (
+                "https://www.youtube-nocookie.com/embed/abc?si=yt5&rel=0",
+                "https://www.youtube-nocookie.com/embed/abc?rel=0",
+            ),
+            (
+                "https://youtube-nocookie.com./embed/abc?%73i=yt6",
+                "https://youtube-nocookie.com./embed/abc",
+            ),
+            (
+                "https://spotify.com/track/123?si=sp1",
+                "https://spotify.com/track/123",
+            ),
+            (
+                "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=sp2&nd=1",
+                "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?nd=1",
+            ),
+            (
+                "https://play.spotify.com:443/playlist/xyz?si=sp3",
+                "https://play.spotify.com:443/playlist/xyz",
+            ),
+        ];
+
+        for (input, expected) in must_strip {
+            assert_eq!(
+                strip_tracking_params(input).as_deref(),
+                Some(expected),
+                "expected `?si=` to be stripped for YouTube/Spotify URL: {input}"
+            );
+        }
+
+        // General domains and lookalike hosts MUST preserve `?si=`.
+        let must_preserve = [
+            "https://shop.example.com/search?q=headphones&si=session_42",
+            "https://example.com/page?si=123",
+            "https://example.com/page?%73i=123",
+            "https://notyoutube.com/watch?v=1&si=keep",
+            "https://youtube.com.evil.example/watch?v=1&si=keep",
+            "https://notspotify.com/track/1?si=keep",
+            "https://spotify.com.attacker.test/track/1?si=keep",
+        ];
+
+        for input in must_preserve {
+            assert_eq!(
+                strip_tracking_params(input),
+                None,
+                "expected `?si=` to be preserved on non-YouTube/Spotify URL: {input}"
+            );
+        }
     }
 
     #[test]

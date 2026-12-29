@@ -18,7 +18,9 @@ pub use error::{
     clamp_max_tokens, validate_max_tokens, DistillerError, DEFAULT_MAX_TOKENS, MAX_MAX_TOKENS,
     MIN_MAX_TOKENS,
 };
-pub use reader::{ReaderDistiller, ReaderOptions, ReaderOutput, SourceCitation};
+pub use reader::{
+    ReaderDistiller, ReaderOptions, ReaderOutput, SourceCitation, MAX_READER_INPUT_BYTES,
+};
 pub use tokens::{estimate_tokens, truncate_to_tokens};
 
 pub fn crate_name() -> &'static str {

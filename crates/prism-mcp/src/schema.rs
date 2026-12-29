@@ -116,15 +116,39 @@ pub fn tool_definitions() -> &'static [McpToolDefinition] {
                 tool.name
             );
 
+            let annotations = core_tool_annotations(&tool.name, &tool.risk_tier);
             defs.push(McpToolDefinition {
                 name: tool.name,
                 description: tool.description,
                 input_schema: tool.input_schema,
                 output_schema: tool.output_schema,
-                annotations: Some(serde_json::json!({ "riskTier": tool.risk_tier })),
+                annotations: Some(annotations),
             });
         }
         defs
+    })
+}
+
+/// Builds MCP 2026 standard tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+/// `openWorldHint`) alongside the contract `riskTier` metadata without modifying read-only
+/// `contracts/mcp/prism-mcp.schema.json`.
+fn core_tool_annotations(tool_name: &str, risk_tier: &str) -> Value {
+    let (read_only, destructive, idempotent, open_world) = match tool_name {
+        "prism_list_targets" => (true, false, true, false),
+        "prism_read_page" => (true, false, true, true),
+        "prism_act" => (false, false, false, true),
+        "prism_sidepanel_control" => (false, false, false, true),
+        "prism_shields_control" => (false, false, true, false),
+        "prism_run_dsl" => (false, true, false, true),
+        _ => (false, true, false, true),
+    };
+
+    serde_json::json!({
+        "riskTier": risk_tier,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world
     })
 }
 

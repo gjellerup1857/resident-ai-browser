@@ -139,9 +139,9 @@ impl SecurityGuard {
         audit_log: Option<AuditLog>,
     ) -> Result<Self, GuardError> {
         config.validate_invariants()?;
-        let zero_ai = ZeroAiMatcher::new(&config.zero_ai_domains.patterns)?;
         let default_policy = config.default_security_policy();
         let active_policy = default_policy.clone();
+        let zero_ai = ZeroAiMatcher::with_policy(&config.zero_ai_domains.patterns, &active_policy)?;
 
         let sensitive_input_types = config
             .red_tier_rules
@@ -291,6 +291,7 @@ impl SecurityGuard {
         now: SystemTime,
     ) -> SecurityPolicyConfig {
         self.active_policy = sanitized.clone();
+        self.zero_ai.update_policy(&self.active_policy);
         if self.is_guard_relaxed() {
             self.relaxed_since = Some(now);
         } else {
@@ -346,6 +347,7 @@ impl SecurityGuard {
         let limit = Duration::from_secs(u64::from(minutes).saturating_mul(60));
         if elapsed >= limit {
             self.active_policy = self.default_policy.clone();
+            self.zero_ai.update_policy(&self.active_policy);
             self.relaxed_since = None;
             let _ = self.write_audit_entry(
                 now,
@@ -382,6 +384,7 @@ impl SecurityGuard {
             return false;
         }
         self.active_policy = self.default_policy.clone();
+        self.zero_ai.update_policy(&self.active_policy);
         self.relaxed_since = None;
         let _ = self.write_audit_entry(
             now,
@@ -398,6 +401,7 @@ impl SecurityGuard {
     /// Immediately restores safe default policy regardless of timer or window state.
     pub fn revert_to_safe_defaults(&mut self) {
         self.active_policy = self.default_policy.clone();
+        self.zero_ai.update_policy(&self.active_policy);
         self.relaxed_since = None;
     }
 

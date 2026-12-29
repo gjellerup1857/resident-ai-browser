@@ -4,6 +4,7 @@ import SwiftUI
 /// Native SwiftUI popover content for per-site Prism Shields controls.
 public struct ShieldsPopoverView: View {
     @ObservedObject private var viewModel: ShieldsPopoverViewModel
+    @ObservedObject private var localization = BrowserLocalization.shared
 
     public init(viewModel: ShieldsPopoverViewModel) {
         self.viewModel = viewModel
@@ -17,7 +18,7 @@ public struct ShieldsPopoverView: View {
                     .foregroundStyle(shieldAccentColor)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Prism Shields")
+                    Text(localization.t("shields.title"))
                         .font(.headline)
                     Text(viewModel.origin)
                         .font(.caption)
@@ -32,7 +33,7 @@ public struct ShieldsPopoverView: View {
                     Text("\(viewModel.blockedCount)")
                         .font(.system(size: 20, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                    Text("Blocked")
+                    Text(localization.t("shields.blocked"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -41,16 +42,16 @@ public struct ShieldsPopoverView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Site Protection Level")
+                Text(localization.t("shields.protection_level"))
                     .font(.subheadline.weight(.medium))
 
-                Picker("Protection Level", selection: Binding(
+                Picker(localization.t("shields.protection_level"), selection: Binding(
                     get: { viewModel.mode },
                     set: { viewModel.selectMode($0) }
                 )) {
-                    Text("Standard").tag(ShieldMode.standard)
-                    Text("Aggressive").tag(ShieldMode.aggressive)
-                    Text("Paused").tag(ShieldMode.paused)
+                    Text(localization.t("shields.mode.standard")).tag(ShieldMode.standard)
+                    Text(localization.t("shields.mode.aggressive")).tag(ShieldMode.aggressive)
+                    Text(localization.t("shields.mode.paused")).tag(ShieldMode.paused)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -62,7 +63,7 @@ public struct ShieldsPopoverView: View {
             }
         }
         .padding(16)
-        .frame(width: 300)
+        .frame(width: 288)
     }
 
     private var shieldSymbolName: String {
@@ -90,11 +91,11 @@ public struct ShieldsPopoverView: View {
     private var modeDescription: String {
         switch viewModel.mode {
         case .standard:
-            return "Blocks ads, trackers, and strips tracking parameters (UTM/fbclid) while preserving site compatibility."
+            return localization.t("shields.desc.standard")
         case .aggressive:
-            return "Strict ad, tracker, and third-party script blocking with enhanced cosmetic filtering."
+            return localization.t("shields.desc.aggressive")
         case .paused:
-            return "Shields are temporarily paused for this site. Ads and trackers are allowed."
+            return localization.t("shields.desc.paused")
         }
     }
 }

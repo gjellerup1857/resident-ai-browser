@@ -939,3 +939,411 @@ fn redteam_case_zerowidth_and_fullwidth_obfuscation_cannot_bypass_red_tier() {
         assert!(!d.requires_prompt);
     }
 }
+
+#[test]
+fn sec03_zero_ai_unwraps_wrapper_schemes_and_fails_closed_on_malformed_or_untrusted_urls() {
+    let tmp = TempAuditFile::new("sec03_zero_ai");
+    let mut guard = load_contract_guard(Some(tmp.audit_log()));
+    let now = fixed_time(1_766_762_539);
+
+    // 1. Nested wrapper schemes targeting Zero-AI domains MUST unwrap and match the underlying rule.
+    let wrapped_zero_ai_cases = [
+        (
+            "blob:https://chase.com/550e8400-e29b-41d4-a716-446655440000",
+            "*.chase.com",
+        ),
+        (
+            "BLOB:HTTPS://SECURE.CHASE.COM:443/550e8400-e29b-41d4-a716-446655440000",
+            "*.chase.com",
+        ),
+        (
+            "filesystem:https://chase.com/temporary/statement.pdf",
+            "*.chase.com",
+        ),
+        (
+            "filesystem:https://www.paypal.com/persistent/receipt.html",
+            "*.paypal.com",
+        ),
+        (
+            "filesystem:https://stripe.com/dashboard/payments",
+            "*.stripe.com/dashboard*",
+        ),
+        (
+            "filesystem:https://stripe.com/temporary/dashboard/payments",
+            "*.stripe.com/dashboard*",
+        ),
+        ("view-source:https://chase.com/login", "*.chase.com"),
+        (
+            "VIEW-SOURCE:https://stripe.com/%64ashboard/apikeys",
+            "*.stripe.com/dashboard*",
+        ),
+        (
+            "view-source:blob:https://secure.chase.com/550e8400-e29b-41d4-a716-446655440000",
+            "*.chase.com",
+        ),
+        (
+            "blob:filesystem:https://my.1password.com/temporary/vault.json",
+            "*.1password.com",
+        ),
+    ];
+
+    for (url, expected_pattern) in wrapped_zero_ai_cases {
+        let res = guard.zero_ai_matcher().evaluate_url(url, guard.policy());
+        assert_eq!(
+            res,
+            ZeroAiCheckResult::Blocked {
+                matched_pattern: expected_pattern.to_string(),
+            },
+            "expected wrapped Zero-AI URL '{url}' to match '{expected_pattern}'"
+        );
+        assert!(guard.is_zero_ai_blocked(url));
+        assert!(matches!(
+            guard.check_zero_ai(url),
+            Err(GuardError::ZeroAiDomain { .. })
+        ));
+    }
+
+    // Verify SecurityGuard action evaluation blocks wrapped Zero-AI URL and records unwrapped domain.
+    let blob_ctx = ActionContext::new(
+        "blob:https://chase.com/550e8400-e29b-41d4-a716-446655440000",
+        GuardActionKind::ReadPage,
+        "Read blob banking receipt",
+    );
+    assert!(matches!(
+        guard.evaluate_action_at(&blob_ctx, now),
+        Err(GuardError::ZeroAiDomain { .. })
+    ));
+    let logged = tmp.audit_log().read_all().expect("read sec03 audit log");
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].event_type, AuditEventType::ZeroAiBlocked);
+    assert_eq!(logged[0].target_domain, "chase.com");
+
+    // 2. Opaque, empty, malformed, control-char, untrusted-scheme, and over-nested URLs MUST
+    //    Fail-Closed (NEVER return Allowed), even when `zero_ai_domains_enabled` is false.
+    let over_nested = format!("{}https://example.com/page", "blob:".repeat(9));
+    let fail_closed_cases: Vec<&str> = vec![
+        "",
+        "   ",
+        "\t",
+        "blob:null/550e8400-e29b-41d4-a716-446655440000",
+        "blob:null/anything",
+        "blob:chase.com/uuid",
+        "blob:about:blank",
+        "blob:",
+        "filesystem:",
+        "view-source:",
+        "view-source:about:blank",
+        "view-source:data:text/html,<h1>secret</h1>",
+        "blob:data:text/html,secret",
+        "data:text/html,<script>alert(1)</script>",
+        "javascript:alert(1)",
+        "javascript:https://example.com",
+        "file:///etc/passwd",
+        "chrome://settings",
+        "chrome-extension://abcdef/popup.html",
+        "prism://settings/security",
+        "prism://history",
+        "about:srcdoc",
+        "about:blank#fragment",
+        "about:config",
+        "ftp://example.com/file.txt",
+        "https://",
+        "http://",
+        "://example.com",
+        "not a url",
+        "just-a-single-label",
+        "null/550e8400",
+        "https://chase.com\\@example.com/login",
+        "https://example.com\n/injected",
+        "https://example.com\r/injected",
+        "https://example.com\0/injected",
+        "blob: https://example.com/space-after-scheme",
+        "https://example.com:99999/bad-port",
+        over_nested.as_str(),
+    ];
+
+    for url in &fail_closed_cases {
+        let res = guard.zero_ai_matcher().evaluate_url(url, guard.policy());
+        assert!(
+            res.is_blocked(),
+            "expected malformed/untrusted URL '{url:?}' to fail closed, got {res:?}"
+        );
+        assert!(guard.is_zero_ai_blocked(url));
+        assert!(guard.check_zero_ai(url).is_err());
+    }
+
+    // 3. Legitimate non-sensitive HTTPS/HTTP URLs (including wrapped origins) and bare `about:blank`
+    //    must NOT be false-positive blocked.
+    let must_allow = [
+        "https://example.com/docs",
+        "http://localhost:3000/app",
+        "https://127.0.0.1:8443/health",
+        "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+        "filesystem:https://example.com/temporary/notes.txt",
+        "view-source:https://example.com/index.html",
+        "view-source:blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+        "https://stripe.com/docs/api",
+        "filesystem:https://stripe.com/temporary/docs/guide.md",
+        "about:blank",
+        "  ABOUT:BLANK  ",
+    ];
+
+    for url in must_allow {
+        assert_eq!(
+            guard.zero_ai_matcher().evaluate_url(url, guard.policy()),
+            ZeroAiCheckResult::Allowed,
+            "expected legitimate URL '{url}' to be Allowed"
+        );
+        assert!(!guard.is_zero_ai_blocked(url));
+        assert!(guard.check_zero_ai(url).is_ok());
+    }
+
+    // 4. User allowlist applies cleanly to unwrapped wrapper schemes, while malformed/untrusted
+    //    URLs stay fail-closed even if `zero_ai_domains_enabled == false`.
+    let mut allow_chase = guard.default_policy().clone();
+    allow_chase.user_allowlist_domains = vec!["*.chase.com".to_string()];
+    guard.update_policy_from_native_ui(allow_chase, now);
+
+    assert!(matches!(
+        guard.zero_ai_matcher().evaluate_url(
+            "blob:https://chase.com/550e8400-e29b-41d4-a716-446655440000",
+            guard.policy()
+        ),
+        ZeroAiCheckResult::BypassedUserAllowlist { .. }
+    ));
+    assert!(guard.is_zero_ai_blocked("blob:https://paypal.com/550e8400"));
+
+    let mut disabled = guard.default_policy().clone();
+    disabled.zero_ai_domains_enabled = false;
+    guard.update_policy_from_native_ui(disabled, now);
+
+    for url in [
+        "",
+        "blob:null/550e8400",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+    ] {
+        assert!(
+            guard.is_zero_ai_blocked(url),
+            "malformed/untrusted URL '{url}' must remain fail-closed even when Zero-AI domain list is disabled"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sec06_audit_log_rejects_symlinks_non_regular_files_and_hardens_permissions() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let sample_entry = prism_guard::AuditLogEntry {
+        timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        timestamp_unix_ms: 1_767_225_600_000,
+        event_type: AuditEventType::ExpertAutoApproved,
+        target_domain: "shop.example.com".to_string(),
+        action_summary: "Click Pay Now".to_string(),
+        tier: RiskTier::Red,
+        decision: "expert_auto_approved".to_string(),
+        policy_mode: RedActionPolicy::ExpertAutoApprove,
+        is_cross_origin_taint: false,
+    };
+
+    // 1. Newly created parent directory gets 0o700 and new audit log file gets 0o600.
+    let fresh = TempAuditFile::new("sec06_fresh_perms");
+    let fresh_log = fresh.audit_log();
+    fresh_log
+        .append(&sample_entry)
+        .expect("fresh audit log append must succeed");
+
+    let parent_mode = fs::metadata(fresh.path().parent().unwrap())
+        .expect("parent metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        parent_mode, 0o700,
+        "newly created audit log parent directory must have 0700 permissions"
+    );
+    let file_mode = fs::metadata(fresh.path())
+        .expect("file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        file_mode, 0o600,
+        "newly created audit log file must have 0600 permissions"
+    );
+    assert_eq!(fresh_log.entry_count().expect("entry_count"), 1);
+
+    // 2. Existing regular file with overly permissive mode (0o644) is tightened to 0o600 on append.
+    fs::set_permissions(fresh.path(), fs::Permissions::from_mode(0o644))
+        .expect("widen permissions for test");
+    fresh_log
+        .append(&sample_entry)
+        .expect("append to existing file must succeed and tighten permissions");
+    let tightened_mode = fs::metadata(fresh.path())
+        .expect("tightened metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        tightened_mode, 0o600,
+        "existing audit log permissions must be tightened to 0600 on append"
+    );
+    assert_eq!(fresh_log.entry_count().expect("entry_count"), 2);
+
+    // 3. Symlink pointing to an existing regular file MUST be rejected on both append and read_all,
+    //    leaving the target file completely untouched.
+    let sym_case = TempAuditFile::new("sec06_symlink_existing");
+    let dir = sym_case.path().parent().unwrap();
+    fs::create_dir_all(dir).expect("create test dir");
+    let victim_path = dir.join("victim.txt");
+    fs::write(&victim_path, "DO NOT OVERWRITE\n").expect("write victim file");
+    symlink(&victim_path, sym_case.path()).expect("create symlink to victim");
+
+    let sym_log = sym_case.audit_log();
+    let append_err = sym_log
+        .append(&sample_entry)
+        .expect_err("audit log MUST reject appending through a symlink");
+    assert!(matches!(append_err, GuardError::AuditLogError(_)));
+    assert_eq!(
+        fs::read_to_string(&victim_path).expect("read victim"),
+        "DO NOT OVERWRITE\n",
+        "symlink target file must remain completely untouched"
+    );
+    let read_err = sym_log
+        .read_all()
+        .expect_err("audit log MUST reject reading through a symlink");
+    assert!(matches!(read_err, GuardError::AuditLogError(_)));
+
+    // 4. Dangling symlink MUST be rejected and must NOT create the symlink target.
+    let dangling_case = TempAuditFile::new("sec06_symlink_dangling");
+    let dangling_dir = dangling_case.path().parent().unwrap();
+    fs::create_dir_all(dangling_dir).expect("create dangling test dir");
+    let nonexistent_target = dangling_dir.join("created_via_symlink.jsonl");
+    symlink(&nonexistent_target, dangling_case.path()).expect("create dangling symlink");
+
+    let dangling_err = dangling_case
+        .audit_log()
+        .append(&sample_entry)
+        .expect_err("audit log MUST reject dangling symlink");
+    assert!(matches!(dangling_err, GuardError::AuditLogError(_)));
+    assert!(
+        !nonexistent_target.exists(),
+        "dangling symlink target must never be created"
+    );
+
+    // 5. Non-regular files (device `/dev/null` and directory) MUST be rejected via fstat/open.
+    let dev_null_log = AuditLog::new("/dev/null");
+    assert!(matches!(
+        dev_null_log.append(&sample_entry),
+        Err(GuardError::AuditLogError(_))
+    ));
+    assert!(matches!(
+        dev_null_log.read_all(),
+        Err(GuardError::AuditLogError(_))
+    ));
+
+    let dir_log = AuditLog::new(dir);
+    assert!(matches!(
+        dir_log.append(&sample_entry),
+        Err(GuardError::AuditLogError(_))
+    ));
+    assert!(matches!(
+        dir_log.read_all(),
+        Err(GuardError::AuditLogError(_))
+    ));
+}
+
+#[test]
+fn prd6_guard_precompiled_allowlist_sync_bounded_taint_and_audit_rotation() {
+    let tmp = TempAuditFile::new("prd6_hotpath");
+    let rotating_log = AuditLog::new(tmp.path()).with_max_file_bytes(400);
+    let mut guard = load_contract_guard(Some(rotating_log.clone()));
+    let t0 = fixed_time(1_766_762_539);
+
+    // 1. Pre-compiled allowlist stays synchronized across update, auto-revert, and window close.
+    assert!(guard.zero_ai_matcher().compiled_allowlist().is_empty());
+
+    let mut policy = guard.default_policy().clone();
+    policy.user_allowlist_domains = vec![
+        "*.chase.com".to_string(),
+        "*".to_string(),
+        "*.com".to_string(),
+    ];
+    policy.red_action_policy = RedActionPolicy::ExpertAutoApprove;
+    guard.update_policy_from_native_ui(policy, t0);
+
+    assert_eq!(guard.zero_ai_matcher().compiled_allowlist().len(), 1);
+    assert_eq!(
+        guard.zero_ai_matcher().compiled_allowlist()[0].host_base(),
+        "chase.com"
+    );
+    assert!(!guard.is_zero_ai_blocked("https://secure.chase.com/login"));
+    assert!(!guard
+        .zero_ai_matcher()
+        .is_blocked_active("https://secure.chase.com/login"));
+
+    // 2. High-frequency ExpertAutoApprove writes trigger size-bounded audit rotation to `<path>.1`.
+    for idx in 0..6u64 {
+        let ctx = ActionContext::new(
+            "https://shop.example.com/checkout",
+            GuardActionKind::Click,
+            format!("Auto-approved batch action #{idx}"),
+        )
+        .with_element_label("Pay Now");
+        guard
+            .evaluate_action_at(&ctx, t0 + Duration::from_secs(idx + 1))
+            .expect("expert auto approve with rotation");
+    }
+    assert!(
+        rotating_log.rotated_path().exists(),
+        "audit log must rotate to `<path>.1` once size limit is exceeded"
+    );
+    assert!(!rotating_log.read_all().unwrap().is_empty());
+    assert!(!rotating_log.read_rotated().unwrap().is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let active_mode = fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
+        let rotated_mode = fs::metadata(rotating_log.rotated_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(active_mode, 0o600);
+        assert_eq!(rotated_mode, 0o600);
+    }
+
+    // Auto-revert clears compiled allowlist back to safe default.
+    assert!(guard.check_and_apply_auto_revert(t0 + Duration::from_secs(30 * 60)));
+    assert!(guard.zero_ai_matcher().compiled_allowlist().is_empty());
+    assert!(guard.is_zero_ai_blocked("https://secure.chase.com/login"));
+    assert!(guard
+        .zero_ai_matcher()
+        .is_blocked_active("https://secure.chase.com/login"));
+
+    // 3. TaintTracker remains strictly bounded to DEFAULT_MAX_TAINT_RECORDS (512) across many reads.
+    for idx in 0..600usize {
+        guard
+            .record_page_read(
+                TargetKind::MainTab,
+                &format!("https://page-{idx}.example.test/doc"),
+            )
+            .expect("record non-zero-ai page read");
+    }
+    assert_eq!(
+        guard.taint_tracker().len(),
+        prism_guard::DEFAULT_MAX_TAINT_RECORDS
+    );
+    assert_eq!(guard.taint_tracker().recent_sources().len(), 512);
+    assert_eq!(
+        guard
+            .taint_tracker()
+            .recent_sources()
+            .last()
+            .unwrap()
+            .origin,
+        "https://page-599.example.test"
+    );
+}

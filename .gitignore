@@ -1,8 +1,11 @@
-# Build artifacts (Rust & Swift)
+# Build artifacts (Rust, Swift & Cloudflare Worker Relay)
 /target/
 /macos/.build/
 /macos/.swiftpm/
 /macos/build/
+node_modules/
+.cloudflare/
+.wrangler/
 
 # Reproducible native binaries & downloaded CEF distribution
 # Rebuild XCFramework via: ./macos/scripts/build-xcframework.sh

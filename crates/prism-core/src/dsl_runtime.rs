@@ -85,16 +85,18 @@ struct EngineDslRuntime<'a> {
     current_target: String,
     current_rev: Option<u64>,
     results: Vec<ActionResult>,
+    is_remote: bool,
 }
 
 impl<'a> EngineDslRuntime<'a> {
-    fn new(engine: &'a PrismEngine, run_handle: ActiveRunHandle) -> Self {
+    fn new(engine: &'a PrismEngine, run_handle: ActiveRunHandle, is_remote: bool) -> Self {
         Self {
             engine,
             run_handle,
             current_target: ACTIVE_TAB_ALIAS.to_string(),
             current_rev: None,
             results: Vec::new(),
+            is_remote,
         }
     }
 
@@ -170,16 +172,17 @@ impl DslRuntime for EngineDslRuntime<'_> {
             ActCommand::Navigate { url } => (ActionKind::Navigate, None, Some(url.clone())),
         };
 
+        let req = ActionRequest {
+            target_id: self.current_target.clone(),
+            axtree_rev: rev,
+            action,
+            node_id,
+            value,
+            source_origin: None,
+        };
         let result = self
             .engine
-            .execute_action(ActionRequest {
-                target_id: self.current_target.clone(),
-                axtree_rev: rev,
-                action,
-                node_id,
-                value,
-                source_origin: None,
-            })
+            .execute_action_with_source(&req, self.is_remote)
             .map_err(|e| map_prism_err_to_dsl_exec(e, &self.current_target))?;
 
         self.current_rev = Some(result.new_axtree_rev);
@@ -209,11 +212,24 @@ pub fn run_dsl_on_engine(
     caller_max_steps: u8,
     policy_ceiling: u8,
 ) -> Result<Vec<ActionResult>, PrismError> {
+    run_dsl_on_engine_with_source(engine, dsl_source, caller_max_steps, policy_ceiling, false)
+}
+
+/// Parse, statically verify, and execute a Browser Action DSL script within `PrismEngine`,
+/// propagating `is_remote` to every underlying guarded action so remote callers cannot bypass
+/// strict Red-tier human approval via DSL.
+pub fn run_dsl_on_engine_with_source(
+    engine: &PrismEngine,
+    dsl_source: &str,
+    caller_max_steps: u8,
+    policy_ceiling: u8,
+    is_remote: bool,
+) -> Result<Vec<ActionResult>, PrismError> {
     let config = VerifyConfig::expert_mode(caller_max_steps, policy_ceiling);
     let plan = parse_and_verify(dsl_source, &config).map_err(map_dsl_error)?;
 
     let run_guard = engine.cancellation_controller().begin_run();
-    let mut runtime = EngineDslRuntime::new(engine, run_guard.handle().clone());
+    let mut runtime = EngineDslRuntime::new(engine, run_guard.handle().clone(), is_remote);
 
     execute_plan(&plan, &mut runtime).map_err(map_dsl_exec_error)?;
     Ok(runtime.results)

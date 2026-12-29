@@ -11,7 +11,7 @@ pub use engine::ShieldsEngine;
 pub use rules::{
     COOKIE_CONSENT_HIDE_SELECTORS, DEFAULT_AGGRESSIVE_EXTRA_RULES, DEFAULT_STANDARD_RULES,
 };
-pub use tracking::{is_tracking_param_key, strip_tracking_params};
+pub use tracking::{is_tracking_param_key, is_tracking_param_key_for_host, strip_tracking_params};
 pub use types::{
     normalize_origin, CosmeticResources, ShieldDecision, ShieldMode, ShieldsError,
     YouTubeLiveContext,
@@ -131,6 +131,8 @@ mod tests {
     #[test]
     fn strips_tracking_params_and_returns_redirect_url_when_allowed() {
         let engine = ShieldsEngine::new();
+        // Per PRD §6, `?si=` is scoped strictly to YouTube/Spotify domains, so general commerce
+        // sites like `shop.example.com` preserve `?si=` while global tracking params are stripped.
         let req = "https://shop.example.com/item?sku=42&utm_source=newsletter&utm_medium=email&fbclid=fb1&gclid=g1&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&yclid=y1&_hsenc=h1&si=s1&igshid=ig1&color=blue#specs";
 
         let decision =
@@ -138,8 +140,40 @@ mod tests {
         assert!(!decision.block);
         assert_eq!(
             decision.redirect_url.as_deref(),
-            Some("https://shop.example.com/item?sku=42&color=blue#specs")
+            Some("https://shop.example.com/item?sku=42&si=s1&color=blue#specs")
         );
+
+        // YouTube & Spotify requests MUST strip `?si=`.
+        let yt_decision = engine.evaluate_network_request(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=shareToken99",
+            "https://www.youtube.com/",
+            "document",
+        );
+        assert!(!yt_decision.block);
+        assert_eq!(
+            yt_decision.redirect_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+
+        let spotify_decision = engine.evaluate_network_request(
+            "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=spotifyShare1",
+            "https://open.spotify.com/",
+            "document",
+        );
+        assert!(!spotify_decision.block);
+        assert_eq!(
+            spotify_decision.redirect_url.as_deref(),
+            Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+        );
+
+        // General site carrying only `?si=` MUST NOT trigger a redirect.
+        let general_si_only = engine.evaluate_network_request(
+            "https://shop.example.com/search?si=search_idx_7",
+            "https://shop.example.com/",
+            "document",
+        );
+        assert!(!general_si_only.block);
+        assert!(general_si_only.redirect_url.is_none());
     }
 
     #[test]
@@ -384,13 +418,54 @@ mod tests {
                 .block
         );
 
+        // Production default (`debug_rules = false`) blocks accurately without retaining raw rule strings.
         engine.load_rules(["||custom-tracker-999.example.org^"]);
         let blocked =
             engine.evaluate_network_request(custom_ad, "https://site.example.com/", "script");
         assert!(blocked.block);
+        assert_eq!(blocked.matched_rule.as_deref(), Some("adblock:matched"));
+
+        // Explicit debug mode (`debug_rules = true`) retains exact raw filter rule text.
+        engine.load_filter_list("||custom-tracker-999.example.org^", true, true);
+        let debug_blocked =
+            engine.evaluate_network_request(custom_ad, "https://site.example.com/", "script");
+        assert!(debug_blocked.block);
         assert_eq!(
-            blocked.matched_rule.as_deref(),
+            debug_blocked.matched_rule.as_deref(),
             Some("||custom-tracker-999.example.org^")
+        );
+    }
+
+    #[test]
+    fn production_default_disables_debug_rules_while_explicit_debug_retains_raw_rule() {
+        let prod_engine = ShieldsEngine::new();
+        let ad_url = "https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-123";
+        let prod_decision = prod_engine.evaluate_network_request(
+            ad_url,
+            "https://news.example.com/story",
+            "script",
+        );
+        assert!(prod_decision.block);
+        assert_eq!(
+            prod_decision.matched_rule.as_deref(),
+            Some("adblock:matched"),
+            "ShieldsEngine::new() must default to debug_rules = false"
+        );
+
+        let debug_engine = ShieldsEngine::from_filter_list("", true, true);
+        let debug_decision = debug_engine.evaluate_network_request(
+            ad_url,
+            "https://news.example.com/story",
+            "script",
+        );
+        assert!(debug_decision.block);
+        assert!(
+            debug_decision
+                .matched_rule
+                .as_deref()
+                .is_some_and(|r| r != "adblock:matched" && r.contains("doubleclick.net")),
+            "explicit debug_rules = true must retain original filter rule string, got {:?}",
+            debug_decision.matched_rule
         );
     }
 

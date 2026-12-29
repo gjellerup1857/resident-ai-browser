@@ -144,18 +144,18 @@ impl PrismBackend for PrismEngine {
     }
 
     fn act(&self, input: ActInput) -> Result<ActOutput, McpBackendError> {
-        let result = PrismEngine::execute_action(
-            self,
-            ActionRequest {
-                target_id: input.target_id,
-                axtree_rev: input.axtree_rev,
-                action: from_mcp_action_kind(input.action),
-                node_id: input.node_id,
-                value: input.value,
-                source_origin: input.source_origin,
-            },
-        )
-        .map_err(map_prism_error_to_mcp)?;
+        let req = ActionRequest {
+            target_id: input.target_id,
+            axtree_rev: input.axtree_rev,
+            action: from_mcp_action_kind(input.action),
+            node_id: input.node_id,
+            value: input.value,
+            source_origin: input.source_origin,
+        };
+        let is_remote =
+            PrismEngine::is_remote_strict_red_tier(self) || prism_mcp::is_current_request_remote();
+        let result = PrismEngine::execute_action_with_source(self, &req, is_remote)
+            .map_err(map_prism_error_to_mcp)?;
 
         Ok(to_mcp_act_output(result))
     }
@@ -164,11 +164,27 @@ impl PrismBackend for PrismEngine {
         &self,
         input: SidePanelControlInput,
     ) -> Result<SidePanelControlOutput, McpBackendError> {
-        let result = PrismEngine::control_sidepanel(
+        // SEC-01 (AGENTS.md §3.2.1): Human UI-only security/privacy control boundary.
+        // Fail-closed: MCP callers MUST NEVER enable Side Panel AI reading (`ai_read_enabled=true`)
+        // or omit `ai_read_enabled` on `toggle_ai_read` (which could flip `false` -> `true`).
+        // Only privilege-downgrading `toggle_ai_read(ai_read_enabled=false)` is allowed via MCP.
+        if input.ai_read_enabled == Some(true)
+            || (input.action == SidePanelAction::ToggleAiRead
+                && input.ai_read_enabled != Some(false))
+        {
+            return Err(McpBackendError::sidepanel_ai_disabled(
+                "Enabling Side Panel AI read permission is restricted to native human UI (ERR_SIDEPANEL_AI_DISABLED)",
+            ));
+        }
+
+        let is_remote =
+            PrismEngine::is_remote_strict_red_tier(self) || prism_mcp::is_current_request_remote();
+        let result = PrismEngine::control_sidepanel_from_mcp_with_source(
             self,
             from_mcp_sidepanel_action(input.action),
             input.url,
             input.ai_read_enabled,
+            is_remote,
         )
         .map_err(map_prism_error_to_mcp)?;
 
@@ -206,11 +222,14 @@ impl PrismBackend for PrismEngine {
     fn run_dsl(&self, input: RunDslInput) -> Result<RunDslOutput, McpBackendError> {
         // Hard cap MCP DSL execution at the contract ceiling (15 steps) even if Expert Mode is enabled.
         let bounded_steps = input.max_steps.clamp(1, prism_mcp::MAX_DSL_MAX_STEPS);
-        let results: Vec<ActOutput> = PrismEngine::run_dsl(self, input.dsl_source, bounded_steps)
-            .map_err(map_prism_error_to_mcp)?
-            .into_iter()
-            .map(to_mcp_act_output)
-            .collect();
+        let is_remote =
+            PrismEngine::is_remote_strict_red_tier(self) || prism_mcp::is_current_request_remote();
+        let results: Vec<ActOutput> =
+            PrismEngine::run_dsl_with_source(self, input.dsl_source, bounded_steps, is_remote)
+                .map_err(map_prism_error_to_mcp)?
+                .into_iter()
+                .map(to_mcp_act_output)
+                .collect();
 
         Ok(RunDslOutput {
             steps_executed: results.len(),

@@ -108,6 +108,10 @@ public protocol DualTargetHostProvider: AnyObject {
     /// Optional UI notification invoked after a citation highlight directive is dispatched.
     @discardableResult
     func handleHighlightApplied(targetID: String, event: SourceHighlightEvent) -> Bool
+
+    /// Navigates the real browser target (`@active_tab`, `@sidepanel`, `@new_tab`, or `tab-<uuid>`) to `url`.
+    @discardableResult
+    func navigateTarget(targetID: String, url: String) -> Bool
 }
 
 public extension DualTargetHostProvider {
@@ -126,6 +130,11 @@ public extension DualTargetHostProvider {
     func handleHighlightApplied(targetID: String, event: SourceHighlightEvent) -> Bool {
         false
     }
+
+    @discardableResult
+    func navigateTarget(targetID: String, url: String) -> Bool {
+        false
+    }
 }
 
 /// Lightweight closure-based adapter implementing `DualTargetHostProvider` so window controllers
@@ -139,6 +148,7 @@ public final class ClosureDualTargetHostProvider: DualTargetHostProvider {
     private let targetActivator: @MainActor (String) -> Bool
     private let readerFallbackProvider: @MainActor (String) -> String?
     private let highlightHandler: @MainActor (String, SourceHighlightEvent) -> Bool
+    private let targetNavigator: @MainActor (String, String) -> Bool
 
     public init(
         activeMainTab: @escaping @MainActor () -> DualTargetHostSnapshot?,
@@ -147,7 +157,8 @@ public final class ClosureDualTargetHostProvider: DualTargetHostProvider {
         cefHostHandle: @escaping @MainActor (String) -> OpaquePointer?,
         activateTarget: @escaping @MainActor (String) -> Bool,
         readerMarkdownFallback: (@MainActor (String) -> String?)? = nil,
-        onHighlightApplied: (@MainActor (String, SourceHighlightEvent) -> Bool)? = nil
+        onHighlightApplied: (@MainActor (String, SourceHighlightEvent) -> Bool)? = nil,
+        navigateTarget: (@MainActor (String, String) -> Bool)? = nil
     ) {
         self.activeMainTabProvider = activeMainTab
         self.sidePanelProvider = sidePanel
@@ -161,6 +172,7 @@ public final class ClosureDualTargetHostProvider: DualTargetHostProvider {
         self.targetActivator = activateTarget
         self.readerFallbackProvider = readerMarkdownFallback ?? { _ in nil }
         self.highlightHandler = onHighlightApplied ?? { _, _ in false }
+        self.targetNavigator = navigateTarget ?? { _, _ in false }
     }
 
     public var activeMainTabTarget: DualTargetHostSnapshot? {
@@ -191,6 +203,11 @@ public final class ClosureDualTargetHostProvider: DualTargetHostProvider {
     @discardableResult
     public func handleHighlightApplied(targetID: String, event: SourceHighlightEvent) -> Bool {
         highlightHandler(targetID, event)
+    }
+
+    @discardableResult
+    public func navigateTarget(targetID: String, url: String) -> Bool {
+        targetNavigator(targetID, url)
     }
 }
 
@@ -338,19 +355,22 @@ public struct ZeroAiPolicyEvaluator: Sendable {
     }
 
     public func isBlocked(url rawURL: String, policy: SecurityPolicyConfig) -> Bool {
-        guard policy.zeroAiDomainsEnabled else {
-            return false
-        }
-
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.lowercased() != "about:blank" else {
+        let lower = trimmed.lowercased()
+
+        // Explicit safe empty start pages (aligned 1:1 with Rust `prism-guard` `SafeInternalPage`).
+        if lower == "about:blank" || lower == "prism://newtab" || lower == "prism://newtab/" {
             return false
         }
 
-        // Fail-closed: any non-empty, non-`about:blank` URL that cannot be parsed into a valid
-        // normalized host/path MUST be treated as blocked so malformed inputs cannot evade guards.
+        // Sensitive internal pages (`prism://settings/*`, `prism://passwords`, `prism://history`,
+        // etc.) and malformed/untrusted schemes remain fail-closed even when domain blocking is off.
         guard let parsed = Self.parseAndNormalizeTargetURL(trimmed) else {
             return true
+        }
+
+        guard policy.zeroAiDomainsEnabled else {
+            return false
         }
 
         guard rules.contains(where: { $0.matches(host: parsed.host, normalizedPath: parsed.normalizedPath) }) else {
@@ -1619,9 +1639,23 @@ public final class DualTargetCdpBridge {
         )
     }
 
-    /// Executes a Browser Action DSL script directly on Rust `PrismCoreService.runDsl`.
+    /// Executes a Browser Action DSL script on Rust `PrismCoreService.runDsl` (which always runs
+    /// full EBNF parsing and static safety verification first), and seamlessly executes statically
+    /// verified statements against live macOS `TabManager` / `SidePanelController` targets when the
+    /// headless Rust target map does not host live UI tabs.
     public func runDsl(source: String, maxSteps: UInt8) throws -> [ActionResult] {
-        try coreService.runDsl(source: source, maxSteps: maxSteps)
+        do {
+            let results = try coreService.runDsl(source: source, maxSteps: maxSteps)
+            if results.contains(where: \.executed) {
+                forwardExecutedDslNavigationsToLiveHost(from: source)
+            }
+            return results
+        } catch let error as PrismError {
+            guard case .TargetNotFound = error else {
+                throw error
+            }
+        }
+        return try executeStaticallyVerifiedLiveDsl(source: source, maxSteps: maxSteps)
     }
 
     // MARK: - Internal Helpers
@@ -1762,7 +1796,13 @@ public final class DualTargetCdpBridge {
                 deltaX: 0,
                 deltaY: deltaY
             )
-        case .select, .pressKey, .navigate:
+        case .navigate:
+            if let rawURL = request.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawURL.isEmpty
+            {
+                _ = hostProvider?.navigateTarget(targetID: request.targetId, url: rawURL)
+            }
+        case .select, .pressKey:
             break
         }
     }
@@ -2000,6 +2040,267 @@ public final class DualTargetCdpBridge {
         return buffer.withUnsafeBufferPointer { ptr in
             String(cString: ptr.baseAddress!)
         }
+    }
+
+    private enum LiveDslStep {
+        case useTarget(String)
+        case read(ReadMode)
+        case act(kind: ActionKind, nodeID: UInt32?, value: String?)
+        case waitMs(UInt64)
+    }
+
+    private func forwardExecutedDslNavigationsToLiveHost(from source: String) {
+        guard let steps = try? Self.parseVerifiedDslSteps(from: source) else { return }
+        var currentTarget = DualTargetConstants.activeTabTargetID
+        for step in steps {
+            switch step {
+            case .useTarget(let target):
+                currentTarget = target
+            case .act(let kind, _, let value) where kind == .navigate:
+                guard let rawURL = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawURL.isEmpty
+                else { continue }
+                if rawURL.lowercased() != "about:blank", isZeroAiBlocked(url: rawURL) {
+                    continue
+                }
+                if currentTarget == DualTargetConstants.sidePanelTargetID,
+                   let sp = hostProvider?.sidePanelTarget,
+                   !sp.aiReadEnabled
+                {
+                    continue
+                }
+                _ = hostProvider?.navigateTarget(targetID: currentTarget, url: rawURL)
+            default:
+                break
+            }
+        }
+    }
+
+    private func executeStaticallyVerifiedLiveDsl(
+        source: String,
+        maxSteps: UInt8
+    ) throws -> [ActionResult] {
+        let steps = try Self.parseVerifiedDslSteps(from: source)
+        let policyCeiling = Int(coreService.getSecurityPolicy().maxAgentSteps)
+        let effectiveMaxSteps = max(1, min(Int(maxSteps), policyCeiling))
+
+        var currentTarget = DualTargetConstants.activeTabTargetID
+        var currentRev: UInt64?
+        var results: [ActionResult] = []
+        var executedStepCount = 0
+
+        for step in steps {
+            switch step {
+            case .useTarget(let targetRef):
+                guard let snapshot = resolveTargetSnapshot(for: targetRef) else {
+                    throw PrismError.TargetNotFound(message: "Live target \(targetRef) not found")
+                }
+                currentTarget = (targetRef == DualTargetConstants.sidePanelTargetID)
+                    ? DualTargetConstants.sidePanelTargetID
+                    : snapshot.targetID
+                currentRev = latestAxTreeRev(for: currentTarget) ?? 1
+
+            case .read(let mode):
+                executedStepCount += 1
+                if executedStepCount > effectiveMaxSteps {
+                    throw PrismError.StepBudgetExceeded(message: "DSL step budget exceeded (\(effectiveMaxSteps))")
+                }
+                let response = try readPage(
+                    targetID: currentTarget,
+                    mode: mode,
+                    deltaSinceRev: nil,
+                    maxTokens: 2048
+                )
+                currentRev = response.axtreeRev
+
+            case .act(let kind, let nodeID, let value):
+                executedStepCount += 1
+                if executedStepCount > effectiveMaxSteps {
+                    throw PrismError.StepBudgetExceeded(message: "DSL step budget exceeded (\(effectiveMaxSteps))")
+                }
+                guard let snapshot = resolveTargetSnapshot(for: currentTarget) else {
+                    throw PrismError.TargetNotFound(message: "Live target \(currentTarget) not found")
+                }
+                let resolvedTargetID = (currentTarget == DualTargetConstants.sidePanelTargetID)
+                    ? DualTargetConstants.sidePanelTargetID
+                    : snapshot.targetID
+                let rev = currentRev ?? latestAxTreeRev(for: resolvedTargetID) ?? 1
+                let result = try executeAction(
+                    ActionRequest(
+                        targetId: resolvedTargetID,
+                        axtreeRev: rev,
+                        action: kind,
+                        nodeId: nodeID,
+                        value: value,
+                        sourceOrigin: nil
+                    )
+                )
+                currentRev = result.newAxtreeRev
+                results.append(result)
+
+            case .waitMs(let durationMs):
+                executedStepCount += 1
+                if executedStepCount > effectiveMaxSteps {
+                    throw PrismError.StepBudgetExceeded(message: "DSL step budget exceeded (\(effectiveMaxSteps))")
+                }
+                // Keep MainActor responsive while honoring short pacing waits.
+                let boundedMs = min(durationMs, 50)
+                if boundedMs > 0 {
+                    Thread.sleep(forTimeInterval: Double(boundedMs) / 1000.0)
+                }
+            }
+        }
+
+        return results
+    }
+
+    private static func parseVerifiedDslSteps(from source: String) throws -> [LiveDslStep] {
+        // Strip EBNF `(* ... *)` and `// ...` comments ONLY outside double-quoted strings
+        // so URLs like `https://example.com` are never truncated at `//`.
+        var cleaned = stripCommentsOutsideQuotes(source)
+
+        // Remove leading `policy { ... }` header block.
+        if let policyRegex = try? NSRegularExpression(pattern: #"\bpolicy\s*\{[\s\S]*?\}"#, options: [.caseInsensitive]) {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            if let match = policyRegex.firstMatch(in: cleaned, options: [], range: range),
+               let swiftRange = Range(match.range, in: cleaned)
+            {
+                cleaned.removeSubrange(swiftRange)
+            }
+        }
+
+        // Expand bounded `repeat N { ... }` blocks (1..=5 already verified by Rust `prism-dsl`).
+        if let repeatRegex = try? NSRegularExpression(pattern: #"\brepeat\s+(\d+)\s*\{([^{}]*)\}"#, options: [.caseInsensitive]) {
+            var guardIterations = 0
+            while guardIterations < 32 {
+                guardIterations += 1
+                let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+                guard let match = repeatRegex.firstMatch(in: cleaned, options: [], range: range),
+                      let fullRange = Range(match.range, in: cleaned),
+                      let countRange = Range(match.range(at: 1), in: cleaned),
+                      let bodyRange = Range(match.range(at: 2), in: cleaned),
+                      let repeatCount = Int(cleaned[countRange]),
+                      (1...5).contains(repeatCount)
+                else {
+                    break
+                }
+                let body = String(cleaned[bodyRange])
+                let expanded = Array(repeating: body, count: repeatCount).joined(separator: "\n")
+                cleaned.replaceSubrange(fullRange, with: expanded)
+            }
+        }
+
+        var steps: [LiveDslStep] = []
+        for rawStmt in splitStatementsOutsideQuotes(cleaned) {
+            let stmt = rawStmt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if stmt.isEmpty { continue }
+
+            if let match = firstMatch(#"^use\s+(?:(@active_tab|@sidepanel)|"([^"\r\n]+)")$"#, in: stmt) {
+                let target = match[1].isEmpty ? match[2] : match[1].lowercased()
+                steps.append(.useTarget(target))
+            } else if let match = firstMatch(#"^read\s+(reader|axtree)$"#, in: stmt) {
+                steps.append(.read(match[1].lowercased() == "reader" ? .reader : .axTree))
+            } else if let match = firstMatch(#"^navigate\s+"([^"\r\n]+)"$"#, in: stmt) {
+                steps.append(.act(kind: .navigate, nodeID: nil, value: match[1]))
+            } else if let match = firstMatch(#"^click\s+#(\d+)$"#, in: stmt), let nodeID = UInt32(match[1]) {
+                steps.append(.act(kind: .click, nodeID: nodeID, value: nil))
+            } else if let match = firstMatch(#"^type\s+#(\d+)\s+"([^"\r\n]*)"$"#, in: stmt), let nodeID = UInt32(match[1]) {
+                steps.append(.act(kind: .type, nodeID: nodeID, value: match[2]))
+            } else if let match = firstMatch(#"^select\s+#(\d+)\s+"([^"\r\n]*)"$"#, in: stmt), let nodeID = UInt32(match[1]) {
+                steps.append(.act(kind: .select, nodeID: nodeID, value: match[2]))
+            } else if let match = firstMatch(#"^scroll\s+(up|down)\s+(\d+)$"#, in: stmt) {
+                steps.append(.act(kind: .scroll, nodeID: nil, value: "\(match[1].lowercased()):\(match[2])"))
+            } else if let match = firstMatch(#"^press\s+"([^"\r\n]+)"$"#, in: stmt) {
+                steps.append(.act(kind: .pressKey, nodeID: nil, value: match[1]))
+            } else if let match = firstMatch(#"^wait\s+(\d+)\s*ms$"#, in: stmt), let ms = UInt64(match[1]) {
+                steps.append(.waitMs(ms))
+            } else {
+                throw PrismError.DslStaticCheckFailed(message: "Unsupported DSL statement in live executor: \(stmt)")
+            }
+        }
+        return steps
+    }
+
+    private static func stripCommentsOutsideQuotes(_ input: String) -> String {
+        let chars = Array(input)
+        var out = String()
+        out.reserveCapacity(chars.count)
+        var i = 0
+        var inQuotes = false
+        while i < chars.count {
+            let ch = chars[i]
+            if inQuotes {
+                out.append(ch)
+                if ch == "\"" {
+                    inQuotes = false
+                }
+                i += 1
+                continue
+            }
+            if ch == "\"" {
+                inQuotes = true
+                out.append(ch)
+                i += 1
+            } else if ch == "(" && i + 1 < chars.count && chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == ")") {
+                    i += 1
+                }
+                i = min(i + 2, chars.count)
+                out.append(" ")
+            } else if ch == "/" && i + 1 < chars.count && chars[i + 1] == "/" {
+                i += 2
+                while i < chars.count && chars[i] != "\n" && chars[i] != "\r" {
+                    i += 1
+                }
+                out.append(" ")
+            } else {
+                out.append(ch)
+                i += 1
+            }
+        }
+        return out
+    }
+
+    private static func splitStatementsOutsideQuotes(_ input: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in input {
+            if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+            } else if ch == ";" && !inQuotes {
+                result.append(current)
+                current.removeAll(keepingCapacity: true)
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+
+    private static func firstMatch(_ pattern: String, in input: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(input.startIndex..<input.endIndex, in: input)
+        guard let match = regex.firstMatch(in: input, options: [], range: range) else {
+            return nil
+        }
+        var groups: [String] = []
+        for idx in 0..<match.numberOfRanges {
+            let r = match.range(at: idx)
+            if r.location != NSNotFound, let swiftRange = Range(r, in: input) {
+                groups.append(String(input[swiftRange]))
+            } else {
+                groups.append("")
+            }
+        }
+        return groups
     }
 
     private static func encodeJSON(_ object: [String: Any]) -> String {

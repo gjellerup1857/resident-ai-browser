@@ -3,8 +3,10 @@ import AppKit
 // ============================================================================
 // Project Prism for macOS — Pure Native AppKit 44px Side Panel Rail View
 // ============================================================================
-// Pure Swift 6 + AppKit (`NSView` + `NSVisualEffectView` `.sidebar`).
-// Zero SwiftUI in main browser chrome, zero `WKWebView`, zero Electron.
+// Pure Swift 6 + AppKit (`NSView` + `NSVisualEffectView` `.sidebar` scoped strictly
+// to the 44px icon rail). Zero SwiftUI in browser chrome, zero `WKWebView`, zero Electron.
+// The opaque CEF webpage container and custom native panel slot sit OUTSIDE any
+// `NSVisualEffectView` ancestor with `isOpaque == true` and `allowsVibrancy == false`.
 
 @MainActor
 public protocol SidePanelRailViewDelegate: AnyObject {
@@ -20,58 +22,96 @@ public protocol SidePanelRailViewDelegate: AnyObject {
     func sidePanelRailViewDidRequestReload(_ view: SidePanelRailView)
     func sidePanelRailViewDidRequestClose(_ view: SidePanelRailView)
     func sidePanelRailViewDidTriggerEmergencyCancel(_ view: SidePanelRailView)
+    func sidePanelRailViewDidClickOraAI(_ view: SidePanelRailView)
+    func sidePanelRailViewDidClickAddActiveTab(_ view: SidePanelRailView)
+    func sidePanelRailView(_ view: SidePanelRailView, didRequestRemovePinnedApp app: SidePanelPinnedApp)
+    func sidePanelRailViewDidDismissErrorBanner(_ view: SidePanelRailView)
 }
 
-/// Pure native AppKit view rendering the right-docked 44px Side Panel Rail,
-/// 6px edge-collapse handle, compact URL + `Allow AI Read` header, and the isolated
-/// CEF `NSView` web content host slot.
+public extension SidePanelRailViewDelegate {
+    func sidePanelRailViewDidClickOraAI(_ view: SidePanelRailView) {}
+    func sidePanelRailViewDidClickAddActiveTab(_ view: SidePanelRailView) {}
+    func sidePanelRailView(_ view: SidePanelRailView, didRequestRemovePinnedApp app: SidePanelPinnedApp) {}
+    func sidePanelRailViewDidDismissErrorBanner(_ view: SidePanelRailView) {}
+}
+
+/// Pure native AppKit view rendering the right-docked 44px Side Panel Rail and full-height
+/// opaque content pane (hosting either the isolated CEF `@sidepanel` view or the native Ora AI view).
+///
+/// Layout invariants:
+/// - Hidden / collapsed states occupy strictly `0pt` width with zero residual edge strip or border line.
+/// - No top URL/header bar inside the content pane; webpage or Ora AI content starts flush at the top edge.
+/// - Bottom of the 44px rail hosts `+` directly above `>` / `<`, and `X` at the very bottom.
 @MainActor
-public final class SidePanelRailView: NSView, NSTextFieldDelegate {
+public final class SidePanelRailView: NSView {
     public weak var delegate: SidePanelRailViewDelegate?
+    public let faviconCache: FaviconCache
 
     private let backgroundEffect = NSVisualEffectView()
     private let leadingBorder = NSBox()
 
-    // 1. 6px right-edge collapsed handle
-    private let collapsedEdgeView = CollapsedEdgeHandleView()
-
-    // 2. 44px right-docked permanent icon rail
+    // 1. 44px right-docked permanent icon rail
     private let railBarView = NSView()
     private let railLeadingSeparator = NSBox()
-    private let expandToggleButton = NSButton()
-    private let collapseToEdgeButton = NSButton()
+    private let oraAIButton = NSButton()
+    private let railTopSeparator = NSBox()
+    private let pinnedAppsScrollView = NSScrollView()
+    private let pinnedAppsDocumentView = FlippedClipDocumentView()
     private let pinnedAppsStack = NSStackView()
     private let railAiReadIndicator = NSButton()
+    private let railBottomSeparator = NSBox()
+    private let addActiveTabButton = NSButton()
+    private let expandToggleButton = NSButton()
     private let railCloseButton = NSButton()
 
-    // 3. Resizable independent web content pane (280...640pt)
-    private let contentPaneView = NSView()
+    // 2. Resizable opaque content pane (280...640pt), strictly outside NSVisualEffectView
+    private let contentPaneView = OpaqueSidePanelSurfaceView(
+        darkRed: 0x1B / 255.0,
+        darkGreen: 0x1C / 255.0,
+        darkBlue: 0x20 / 255.0
+    )
     private let resizeHandleView = SidePanelResizeHandleView()
-    private let headerBarView = NSView()
-    private let backButton = NSButton()
-    private let forwardButton = NSButton()
-    private let reloadButton = NSButton()
-    private let addressContainer = NSView()
-    private let addressField = SidePanelAddressTextField()
-    private let blockedCountLabel = NSTextField(labelWithString: "")
-    private let aiReadToggleButton = NSButton()
-    private let headerCloseButton = NSButton()
-    private let headerBottomSeparator = NSBox()
     private let errorBannerView = NSView()
     private let errorBannerLabel = NSTextField(labelWithString: "")
+    private let errorDismissButton = NSButton()
 
-    /// Dedicated native container hosting the independent CEF `PrismCefHostView` (`NSView`).
-    public let webContentHostSlot = NSView()
+    /// Dedicated opaque native container hosting the independent CEF `PrismCefHostView` (`NSView`).
+    public let webContentHostSlot: NSView = OpaqueSidePanelSurfaceView(
+        darkRed: 0x20 / 255.0,
+        darkGreen: 0x21 / 255.0,
+        darkBlue: 0x24 / 255.0
+    )
+
+    /// Dedicated opaque native container reserved for custom AppKit / SwiftUI sidebar views (e.g. Ora AI).
+    public let customPanelHostSlot: NSView = OpaqueSidePanelSurfaceView(
+        darkRed: 0x1B / 255.0,
+        darkGreen: 0x1C / 255.0,
+        darkBlue: 0x20 / 255.0
+    )
+    private let customPanelPlaceholderLabel = NSTextField(labelWithString: "Ora AI")
 
     private var totalWidthConstraint: NSLayoutConstraint!
+    private var backgroundEffectWidthConstraint: NSLayoutConstraint!
     private var contentPaneWidthConstraint: NSLayoutConstraint!
     private var errorBannerHeightConstraint: NSLayoutConstraint!
+    private var positionConstraints: [NSLayoutConstraint] = []
+    private var paneInternalHorizontalConstraints: [NSLayoutConstraint] = []
+    private var railSeparatorHorizontalConstraints: [NSLayoutConstraint] = []
 
-    private var pinnedAppButtonsByID: [String: NSButton] = [:]
+    /// Current docking side (`.right` default or `.left`).
+    public private(set) var sidePosition: SidePanelPosition = .right
+
+    private var pinnedAppButtonsByID: [String: SidePanelPinnedAppButton] = [:]
     private var renderedPinnedApps: [SidePanelPinnedApp] = []
     private var currentState = SidePanelState()
     private var dragStartContentWidth: CGFloat = SidePanelMetrics.defaultContentWidth
     private weak var hostedWebView: NSView?
+    private weak var hostedCustomPanelView: NSView?
+
+    private var currentExpandSymbolName: String = "chevron.left"
+    private let currentCloseSymbolName: String = "xmark"
+    private let currentAddSymbolName: String = "plus"
+    private let currentOraAISymbolName: String = "sparkles"
 
     // MARK: - Inspectable Read-Only Properties
 
@@ -79,8 +119,14 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         totalWidthConstraint.constant
     }
 
+    /// Always `false`: the legacy 6px edge handle strip has been removed.
     public var isCollapsedEdgeVisible: Bool {
-        !isHidden && !collapsedEdgeView.isHidden
+        false
+    }
+
+    /// Always `false`: the legacy top URL/header bar has been removed so content starts at the top.
+    public var isHeaderBarVisible: Bool {
+        false
     }
 
     public var isRailVisible: Bool {
@@ -91,16 +137,24 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         !isHidden && !contentPaneView.isHidden
     }
 
+    public var isLeadingBorderVisible: Bool {
+        !isHidden && !leadingBorder.isHidden
+    }
+
+    public var isCustomPanelVisible: Bool {
+        isContentPaneVisible && !customPanelHostSlot.isHidden
+    }
+
     public var addressText: String {
-        addressField.stringValue
+        currentState.currentUrl ?? ""
     }
 
     public var isAiReadToggleOn: Bool {
-        aiReadToggleButton.state == .on
+        currentState.isAiReadEnabled
     }
 
     public var aiReadButtonTitle: String {
-        aiReadToggleButton.title
+        currentState.isAiReadEnabled ? "AI Read: ON" : "AI Read: OFF"
     }
 
     public var displayedBlockedCount: Int {
@@ -115,13 +169,63 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         hostedWebView
     }
 
+    public var mountedCustomPanelView: NSView? {
+        hostedCustomPanelView
+    }
+
     public var renderedPinnedAppCount: Int {
         renderedPinnedApps.count
     }
 
+    public var isTopSeparatorVisible: Bool {
+        !isHidden && !railBarView.isHidden && !railTopSeparator.isHidden
+    }
+
+    public var expandToggleSymbolName: String {
+        currentExpandSymbolName
+    }
+
+    public var closeButtonSymbolName: String {
+        currentCloseSymbolName
+    }
+
+    public var addButtonSymbolName: String {
+        currentAddSymbolName
+    }
+
+    public var oraAIButtonSymbolName: String {
+        currentOraAISymbolName
+    }
+
+    /// Frame of the `+` button in `railBarView` coordinates (for layout verification).
+    public var addButtonFrameInRail: CGRect {
+        addActiveTabButton.frame
+    }
+
+    /// Frame of the `>` / `<` button in `railBarView` coordinates (for layout verification).
+    public var expandToggleButtonFrameInRail: CGRect {
+        expandToggleButton.frame
+    }
+
+    /// Frame of the bottom `X` button in `railBarView` coordinates (for layout verification).
+    public var closeButtonFrameInRail: CGRect {
+        railCloseButton.frame
+    }
+
+    /// Frame of the Ora AI button in `railBarView` coordinates (for layout verification).
+    public var oraAIButtonFrameInRail: CGRect {
+        oraAIButton.frame
+    }
+
+    /// Frame of `webContentHostSlot` in `contentPaneView` coordinates (for full-bleed top verification).
+    public var webContentSlotFrameInPane: CGRect {
+        webContentHostSlot.frame
+    }
+
     // MARK: - Init
 
-    public override init(frame frameRect: NSRect) {
+    public init(frame frameRect: NSRect = .zero, faviconCache: FaviconCache = .shared) {
+        self.faviconCache = faviconCache
         super.init(frame: frameRect)
         setupHierarchy()
         apply(SidePanelState(), animated: false)
@@ -132,18 +236,23 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         fatalError("init(coder:) is not supported")
     }
 
-    // MARK: - View Hierarchy Setup (Pure AppKit + NSVisualEffectView .sidebar)
+    // MARK: - View Hierarchy Setup (Pure AppKit + Scoped .sidebar NSVisualEffectView)
 
     private func setupHierarchy() {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.masksToBounds = true
+        setContentHuggingPriority(.init(1), for: .vertical)
+        setContentCompressionResistancePriority(.init(1), for: .vertical)
         setAccessibilityIdentifier("prism.sidePanel.root")
 
         totalWidthConstraint = widthAnchor.constraint(equalToConstant: 0)
         totalWidthConstraint.priority = .required
         totalWidthConstraint.isActive = true
 
+        // Scope `backgroundEffect` strictly to the 44px right icon rail so `contentPaneView`
+        // (and its embedded CEF WebContents or Ora AI panel) sits outside any
+        // `NSVisualEffectView` ancestor with zero behind-window vibrancy bleed.
         backgroundEffect.material = .sidebar
         backgroundEffect.blendingMode = .behindWindow
         backgroundEffect.state = .followsWindowActiveState
@@ -152,20 +261,17 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         backgroundEffect.translatesAutoresizingMaskIntoConstraints = false
         addSubview(backgroundEffect)
 
-        leadingBorder.boxType = .separator
-        leadingBorder.translatesAutoresizingMaskIntoConstraints = false
-        backgroundEffect.addSubview(leadingBorder)
-
-        setupCollapsedEdgeView()
         setupRailBarView()
         setupContentPaneView()
 
-        // Using trailing-anchored fixed widths prevents AutoLayout constraint conflicts
-        // whenever `totalWidthConstraint` animates between 0, 6, 44, and 44 + contentWidth.
-        let collapsedWidth = collapsedEdgeView.widthAnchor.constraint(
-            equalToConstant: SidePanelMetrics.collapsedEdgeWidth
+        leadingBorder.boxType = .separator
+        leadingBorder.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(leadingBorder)
+
+        backgroundEffectWidthConstraint = backgroundEffect.widthAnchor.constraint(
+            equalToConstant: SidePanelMetrics.disabledWidth
         )
-        collapsedWidth.priority = .defaultHigh
+        backgroundEffectWidthConstraint.priority = .defaultHigh
 
         let railWidth = railBarView.widthAnchor.constraint(
             equalToConstant: SidePanelMetrics.railWidth
@@ -178,49 +284,96 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         contentPaneWidthConstraint.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            backgroundEffect.leadingAnchor.constraint(equalTo: leadingAnchor),
-            backgroundEffect.trailingAnchor.constraint(equalTo: trailingAnchor),
             backgroundEffect.topAnchor.constraint(equalTo: topAnchor),
             backgroundEffect.bottomAnchor.constraint(equalTo: bottomAnchor),
+            backgroundEffectWidthConstraint,
 
-            leadingBorder.leadingAnchor.constraint(equalTo: backgroundEffect.leadingAnchor),
-            leadingBorder.topAnchor.constraint(equalTo: backgroundEffect.topAnchor),
-            leadingBorder.bottomAnchor.constraint(equalTo: backgroundEffect.bottomAnchor),
+            leadingBorder.topAnchor.constraint(equalTo: topAnchor),
+            leadingBorder.bottomAnchor.constraint(equalTo: bottomAnchor),
             leadingBorder.widthAnchor.constraint(equalToConstant: 1),
 
-            // 6px right-edge collapsed handle
-            collapsedEdgeView.trailingAnchor.constraint(equalTo: backgroundEffect.trailingAnchor),
-            collapsedEdgeView.topAnchor.constraint(equalTo: backgroundEffect.topAnchor),
-            collapsedEdgeView.bottomAnchor.constraint(equalTo: backgroundEffect.bottomAnchor),
-            collapsedWidth,
-
-            // 44px right-docked permanent rail
-            railBarView.trailingAnchor.constraint(equalTo: backgroundEffect.trailingAnchor),
+            // 44px permanent rail
             railBarView.topAnchor.constraint(equalTo: backgroundEffect.topAnchor),
             railBarView.bottomAnchor.constraint(equalTo: backgroundEffect.bottomAnchor),
             railWidth,
 
-            // Resizable content pane immediately to the left of the 44px rail
-            contentPaneView.trailingAnchor.constraint(equalTo: railBarView.leadingAnchor),
-            contentPaneView.topAnchor.constraint(equalTo: backgroundEffect.topAnchor),
-            contentPaneView.bottomAnchor.constraint(equalTo: backgroundEffect.bottomAnchor),
+            // Resizable opaque content pane adjacent to the 44px rail
+            contentPaneView.topAnchor.constraint(equalTo: topAnchor),
+            contentPaneView.bottomAnchor.constraint(equalTo: bottomAnchor),
             contentPaneWidthConstraint,
         ])
+        applyPositionConstraints()
     }
 
-    private func setupCollapsedEdgeView() {
-        collapsedEdgeView.translatesAutoresizingMaskIntoConstraints = false
-        collapsedEdgeView.toolTip = "Click to expand Side Panel"
-        collapsedEdgeView.setAccessibilityIdentifier("prism.sidePanel.collapsedEdgeHandle")
-        collapsedEdgeView.onActivate = { [weak self] in
-            guard let self else { return }
-            self.delegate?.sidePanelRailViewDidClickCollapsedEdge(self)
+    /// Mirrors the 44px rail, opaque content pane, resize handle, and expand chevron for `.right` vs `.left` docking.
+    public func setPosition(_ position: SidePanelPosition) {
+        guard sidePosition != position else { return }
+        sidePosition = position
+        applyPositionConstraints()
+        let isExpanded = currentState.isVisuallyVisible
+            && currentState.effectiveTotalWidth > 0
+            && currentState.effectiveRenderedMode == .expanded
+        updateExpandToggleAppearance(isExpanded: isExpanded)
+        needsLayout = true
+    }
+
+    private func applyPositionConstraints() {
+        NSLayoutConstraint.deactivate(positionConstraints)
+        NSLayoutConstraint.deactivate(paneInternalHorizontalConstraints)
+        NSLayoutConstraint.deactivate(railSeparatorHorizontalConstraints)
+
+        switch sidePosition {
+        case .right:
+            positionConstraints = [
+                backgroundEffect.trailingAnchor.constraint(equalTo: trailingAnchor),
+                railBarView.trailingAnchor.constraint(equalTo: backgroundEffect.trailingAnchor),
+                contentPaneView.trailingAnchor.constraint(equalTo: backgroundEffect.leadingAnchor),
+                leadingBorder.leadingAnchor.constraint(equalTo: leadingAnchor),
+            ]
+            railSeparatorHorizontalConstraints = [
+                railLeadingSeparator.leadingAnchor.constraint(equalTo: railBarView.leadingAnchor),
+            ]
+            paneInternalHorizontalConstraints = [
+                resizeHandleView.leadingAnchor.constraint(equalTo: contentPaneView.leadingAnchor),
+                errorBannerView.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
+                errorBannerView.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
+                webContentHostSlot.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
+                webContentHostSlot.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
+                customPanelHostSlot.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
+                customPanelHostSlot.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
+            ]
+        case .left:
+            positionConstraints = [
+                backgroundEffect.leadingAnchor.constraint(equalTo: leadingAnchor),
+                railBarView.leadingAnchor.constraint(equalTo: backgroundEffect.leadingAnchor),
+                contentPaneView.leadingAnchor.constraint(equalTo: backgroundEffect.trailingAnchor),
+                leadingBorder.trailingAnchor.constraint(equalTo: trailingAnchor),
+            ]
+            railSeparatorHorizontalConstraints = [
+                railLeadingSeparator.trailingAnchor.constraint(equalTo: railBarView.trailingAnchor),
+            ]
+            paneInternalHorizontalConstraints = [
+                resizeHandleView.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
+                errorBannerView.leadingAnchor.constraint(equalTo: contentPaneView.leadingAnchor),
+                errorBannerView.trailingAnchor.constraint(equalTo: resizeHandleView.leadingAnchor),
+                webContentHostSlot.leadingAnchor.constraint(equalTo: contentPaneView.leadingAnchor),
+                webContentHostSlot.trailingAnchor.constraint(equalTo: resizeHandleView.leadingAnchor),
+                customPanelHostSlot.leadingAnchor.constraint(equalTo: contentPaneView.leadingAnchor),
+                customPanelHostSlot.trailingAnchor.constraint(equalTo: resizeHandleView.leadingAnchor),
+            ]
         }
-        backgroundEffect.addSubview(collapsedEdgeView)
+
+        NSLayoutConstraint.activate(positionConstraints)
+        NSLayoutConstraint.activate(railSeparatorHorizontalConstraints)
+        NSLayoutConstraint.activate(paneInternalHorizontalConstraints)
     }
 
     private func setupRailBarView() {
         railBarView.translatesAutoresizingMaskIntoConstraints = false
+        railBarView.wantsLayer = true
+        railBarView.layer?.masksToBounds = true
+        railBarView.setContentHuggingPriority(.init(1), for: .vertical)
+        railBarView.setContentCompressionResistancePriority(.init(1), for: .vertical)
         railBarView.setAccessibilityIdentifier("prism.sidePanel.rail44")
         backgroundEffect.addSubview(railBarView)
 
@@ -228,77 +381,149 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         railLeadingSeparator.translatesAutoresizingMaskIntoConstraints = false
         railBarView.addSubview(railLeadingSeparator)
 
+        // Top: Ora AI dedicated entry button
+        configureRailIconButton(
+            oraAIButton,
+            symbol: currentOraAISymbolName,
+            pointSize: 15,
+            tooltip: "Ora AI",
+            accessibilityID: "prism.sidePanel.oraAIButton",
+            action: #selector(handleOraAIClicked)
+        )
+
+        railTopSeparator.boxType = .separator
+        railTopSeparator.translatesAutoresizingMaskIntoConstraints = false
+
+        // Middle: scrollable pinned apps list
+        pinnedAppsScrollView.drawsBackground = false
+        pinnedAppsScrollView.borderType = .noBorder
+        pinnedAppsScrollView.hasVerticalScroller = false
+        pinnedAppsScrollView.hasHorizontalScroller = false
+        pinnedAppsScrollView.autohidesScrollers = true
+        pinnedAppsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        pinnedAppsScrollView.setContentHuggingPriority(.init(1), for: .vertical)
+        pinnedAppsScrollView.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        pinnedAppsScrollView.setAccessibilityIdentifier("prism.sidePanel.pinnedAppsScroll")
+
+        pinnedAppsDocumentView.translatesAutoresizingMaskIntoConstraints = false
+        pinnedAppsStack.orientation = .vertical
+        pinnedAppsStack.alignment = .centerX
+        pinnedAppsStack.distribution = .gravityAreas
+        pinnedAppsStack.spacing = 6
+        pinnedAppsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        pinnedAppsDocumentView.addSubview(pinnedAppsStack)
+        pinnedAppsScrollView.documentView = pinnedAppsDocumentView
+
+        // Bottom controls (top-to-bottom):
+        //   [AI Read eye toggle]
+        //   --- separator ---
+        //   [+]  (directly above > / <)
+        //   [> / <]
+        //   [X]  (very bottom)
+        configureRailIconButton(
+            railAiReadIndicator,
+            symbol: "eye",
+            pointSize: 13,
+            tooltip: "允許 AI 讀取側邊欄",
+            accessibilityID: "prism.sidePanel.railAiReadButton",
+            action: #selector(handleAiReadToggleClicked)
+        )
+
+        railBottomSeparator.boxType = .separator
+        railBottomSeparator.translatesAutoresizingMaskIntoConstraints = false
+
+        configureRailIconButton(
+            addActiveTabButton,
+            symbol: currentAddSymbolName,
+            pointSize: 14,
+            tooltip: "將目前分頁加入側邊欄",
+            accessibilityID: "prism.sidePanel.addActiveTabButton",
+            action: #selector(handleAddActiveTabClicked)
+        )
+
         configureRailIconButton(
             expandToggleButton,
-            symbol: "sidebar.right",
-            tooltip: "Expand or Collapse Side Panel Content",
+            symbol: currentExpandSymbolName,
+            pointSize: 13,
+            tooltip: "展開側邊欄",
             accessibilityID: "prism.sidePanel.expandToggle",
             action: #selector(handleExpandToggleClicked)
         )
 
         configureRailIconButton(
-            collapseToEdgeButton,
-            symbol: "chevron.right.to.line",
-            tooltip: "Collapse Side Panel to 6px Edge",
-            accessibilityID: "prism.sidePanel.collapseEdgeButton",
-            action: #selector(handleCollapseToEdgeClicked)
-        )
-
-        pinnedAppsStack.orientation = .vertical
-        pinnedAppsStack.alignment = .centerX
-        pinnedAppsStack.distribution = .gravityAreas
-        pinnedAppsStack.spacing = 8
-        pinnedAppsStack.translatesAutoresizingMaskIntoConstraints = false
-
-        configureRailIconButton(
-            railAiReadIndicator,
-            symbol: "sparkles",
-            tooltip: "Toggle Allow AI Read for @sidepanel",
-            accessibilityID: "prism.sidePanel.railAiReadButton",
-            action: #selector(handleAiReadToggleClicked)
-        )
-
-        configureRailIconButton(
             railCloseButton,
-            symbol: "power",
-            tooltip: "Close Side Panel & Release Memory",
+            symbol: currentCloseSymbolName,
+            pointSize: 13,
+            tooltip: "關閉側邊欄",
             accessibilityID: "prism.sidePanel.railCloseButton",
             action: #selector(handleCloseClicked)
         )
 
-        railBarView.addSubview(expandToggleButton)
-        railBarView.addSubview(collapseToEdgeButton)
-        railBarView.addSubview(pinnedAppsStack)
+        railBarView.addSubview(oraAIButton)
+        railBarView.addSubview(railTopSeparator)
+        railBarView.addSubview(pinnedAppsScrollView)
         railBarView.addSubview(railAiReadIndicator)
+        railBarView.addSubview(railBottomSeparator)
+        railBarView.addSubview(addActiveTabButton)
+        railBarView.addSubview(expandToggleButton)
         railBarView.addSubview(railCloseButton)
 
         NSLayoutConstraint.activate([
-            railLeadingSeparator.leadingAnchor.constraint(equalTo: railBarView.leadingAnchor),
             railLeadingSeparator.topAnchor.constraint(equalTo: railBarView.topAnchor),
             railLeadingSeparator.bottomAnchor.constraint(equalTo: railBarView.bottomAnchor),
             railLeadingSeparator.widthAnchor.constraint(equalToConstant: 1),
 
-            expandToggleButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
-            expandToggleButton.topAnchor.constraint(equalTo: railBarView.topAnchor, constant: 10),
-            expandToggleButton.widthAnchor.constraint(equalToConstant: 30),
-            expandToggleButton.heightAnchor.constraint(equalToConstant: 30),
+            // Top: Ora AI
+            oraAIButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
+            oraAIButton.topAnchor.constraint(equalTo: railBarView.topAnchor, constant: 10),
+            oraAIButton.widthAnchor.constraint(equalToConstant: 32),
+            oraAIButton.heightAnchor.constraint(equalToConstant: 32),
 
-            collapseToEdgeButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
-            collapseToEdgeButton.topAnchor.constraint(equalTo: expandToggleButton.bottomAnchor, constant: 6),
-            collapseToEdgeButton.widthAnchor.constraint(equalToConstant: 30),
-            collapseToEdgeButton.heightAnchor.constraint(equalToConstant: 26),
+            railTopSeparator.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
+            railTopSeparator.topAnchor.constraint(equalTo: oraAIButton.bottomAnchor, constant: 8),
+            railTopSeparator.widthAnchor.constraint(equalToConstant: 20),
+            railTopSeparator.heightAnchor.constraint(equalToConstant: 1),
 
-            pinnedAppsStack.leadingAnchor.constraint(equalTo: railBarView.leadingAnchor, constant: 4),
-            pinnedAppsStack.trailingAnchor.constraint(equalTo: railBarView.trailingAnchor, constant: -4),
-            pinnedAppsStack.topAnchor.constraint(equalTo: collapseToEdgeButton.bottomAnchor, constant: 12),
+            // Middle: pinned websites
+            pinnedAppsScrollView.leadingAnchor.constraint(equalTo: railBarView.leadingAnchor, constant: 4),
+            pinnedAppsScrollView.trailingAnchor.constraint(equalTo: railBarView.trailingAnchor, constant: -4),
+            pinnedAppsScrollView.topAnchor.constraint(equalTo: railTopSeparator.bottomAnchor, constant: 8),
+            pinnedAppsScrollView.bottomAnchor.constraint(equalTo: railAiReadIndicator.topAnchor, constant: -8),
 
+            pinnedAppsDocumentView.leadingAnchor.constraint(equalTo: pinnedAppsScrollView.contentView.leadingAnchor),
+            pinnedAppsDocumentView.topAnchor.constraint(equalTo: pinnedAppsScrollView.contentView.topAnchor),
+            pinnedAppsDocumentView.widthAnchor.constraint(equalTo: pinnedAppsScrollView.contentView.widthAnchor),
+
+            pinnedAppsStack.leadingAnchor.constraint(equalTo: pinnedAppsDocumentView.leadingAnchor),
+            pinnedAppsStack.trailingAnchor.constraint(equalTo: pinnedAppsDocumentView.trailingAnchor),
+            pinnedAppsStack.topAnchor.constraint(equalTo: pinnedAppsDocumentView.topAnchor),
+            pinnedAppsStack.bottomAnchor.constraint(equalTo: pinnedAppsDocumentView.bottomAnchor),
+
+            // Bottom stack anchored cleanly from the bottom edge upward:
+            // X (bottom) <- >/< <- + <- separator <- AI Read
             railCloseButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
             railCloseButton.bottomAnchor.constraint(equalTo: railBarView.bottomAnchor, constant: -10),
             railCloseButton.widthAnchor.constraint(equalToConstant: 30),
             railCloseButton.heightAnchor.constraint(equalToConstant: 28),
 
+            expandToggleButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
+            expandToggleButton.bottomAnchor.constraint(equalTo: railCloseButton.topAnchor, constant: -6),
+            expandToggleButton.widthAnchor.constraint(equalToConstant: 30),
+            expandToggleButton.heightAnchor.constraint(equalToConstant: 28),
+
+            addActiveTabButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
+            addActiveTabButton.bottomAnchor.constraint(equalTo: expandToggleButton.topAnchor, constant: -6),
+            addActiveTabButton.widthAnchor.constraint(equalToConstant: 30),
+            addActiveTabButton.heightAnchor.constraint(equalToConstant: 28),
+
+            railBottomSeparator.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
+            railBottomSeparator.bottomAnchor.constraint(equalTo: addActiveTabButton.topAnchor, constant: -8),
+            railBottomSeparator.widthAnchor.constraint(equalToConstant: 20),
+            railBottomSeparator.heightAnchor.constraint(equalToConstant: 1),
+
             railAiReadIndicator.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
-            railAiReadIndicator.bottomAnchor.constraint(equalTo: railCloseButton.topAnchor, constant: -8),
+            railAiReadIndicator.bottomAnchor.constraint(equalTo: railBottomSeparator.topAnchor, constant: -8),
             railAiReadIndicator.widthAnchor.constraint(equalToConstant: 30),
             railAiReadIndicator.heightAnchor.constraint(equalToConstant: 28),
         ])
@@ -306,28 +531,30 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
 
     private func setupContentPaneView() {
         contentPaneView.translatesAutoresizingMaskIntoConstraints = false
+        contentPaneView.wantsLayer = true
+        contentPaneView.layer?.masksToBounds = true
+        contentPaneView.setContentHuggingPriority(.init(1), for: .vertical)
+        contentPaneView.setContentHuggingPriority(.init(1), for: .horizontal)
+        contentPaneView.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        contentPaneView.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         contentPaneView.setAccessibilityIdentifier("prism.sidePanel.contentPane")
-        backgroundEffect.addSubview(contentPaneView)
+        addSubview(contentPaneView)
 
         resizeHandleView.translatesAutoresizingMaskIntoConstraints = false
-        resizeHandleView.toolTip = "Drag to resize Side Panel (280–640pt)"
+        resizeHandleView.toolTip = "拖曳調整側邊欄寬度"
         resizeHandleView.onDragBegan = { [weak self] in
             guard let self else { return }
             self.dragStartContentWidth = self.currentState.contentWidth
         }
         resizeHandleView.onDragDeltaX = { [weak self] deltaX in
             guard let self else { return }
-            // Dragging left (negative deltaX) widens the right-docked content pane.
-            let proposed = SidePanelMetrics.clampedContentWidth(self.dragStartContentWidth - deltaX)
+            // Right-docked pane widens when dragging left (-deltaX); left-docked widens when dragging right (+deltaX).
+            let signedDelta = (self.sidePosition == .right) ? -deltaX : deltaX
+            let proposed = SidePanelMetrics.clampedContentWidth(self.dragStartContentWidth + signedDelta)
             self.delegate?.sidePanelRailView(self, didResizeContentWidth: proposed)
         }
 
-        headerBarView.translatesAutoresizingMaskIntoConstraints = false
-        setupCompactHeaderBar()
-
-        headerBottomSeparator.boxType = .separator
-        headerBottomSeparator.translatesAutoresizingMaskIntoConstraints = false
-
+        // Security error banner (hidden, 0pt height unless Zero-AI / Taint blocks a navigation).
         errorBannerView.wantsLayer = true
         errorBannerView.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.14).cgColor
         errorBannerView.isHidden = true
@@ -338,176 +565,84 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         errorBannerLabel.textColor = .systemRed
         errorBannerLabel.lineBreakMode = .byTruncatingTail
         errorBannerLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        errorDismissButton.isBordered = false
+        errorDismissButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "關閉提示")
+        errorDismissButton.symbolConfiguration = .init(pointSize: 10, weight: .regular)
+        errorDismissButton.contentTintColor = .systemRed
+        errorDismissButton.target = self
+        errorDismissButton.action = #selector(handleDismissErrorBannerClicked)
+        errorDismissButton.translatesAutoresizingMaskIntoConstraints = false
+        errorDismissButton.setAccessibilityIdentifier("prism.sidePanel.errorDismissButton")
+
         errorBannerView.addSubview(errorBannerLabel)
+        errorBannerView.addSubview(errorDismissButton)
 
         webContentHostSlot.translatesAutoresizingMaskIntoConstraints = false
         webContentHostSlot.wantsLayer = true
+        webContentHostSlot.layer?.masksToBounds = true
+        webContentHostSlot.setContentHuggingPriority(.init(1), for: .vertical)
+        webContentHostSlot.setContentHuggingPriority(.init(1), for: .horizontal)
+        webContentHostSlot.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        webContentHostSlot.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         webContentHostSlot.setAccessibilityIdentifier("prism.sidePanel.webContentHostSlot")
 
+        customPanelHostSlot.translatesAutoresizingMaskIntoConstraints = false
+        customPanelHostSlot.wantsLayer = true
+        customPanelHostSlot.layer?.masksToBounds = true
+        customPanelHostSlot.setContentHuggingPriority(.init(1), for: .vertical)
+        customPanelHostSlot.setContentHuggingPriority(.init(1), for: .horizontal)
+        customPanelHostSlot.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        customPanelHostSlot.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        customPanelHostSlot.isHidden = true
+        customPanelHostSlot.setAccessibilityIdentifier("prism.sidePanel.customPanelHostSlot")
+
+        customPanelPlaceholderLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        customPanelPlaceholderLabel.textColor = .secondaryLabelColor
+        customPanelPlaceholderLabel.alignment = .center
+        customPanelPlaceholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        customPanelHostSlot.addSubview(customPanelPlaceholderLabel)
+
         contentPaneView.addSubview(resizeHandleView)
-        contentPaneView.addSubview(headerBarView)
-        contentPaneView.addSubview(headerBottomSeparator)
         contentPaneView.addSubview(errorBannerView)
         contentPaneView.addSubview(webContentHostSlot)
+        contentPaneView.addSubview(customPanelHostSlot)
 
         errorBannerHeightConstraint = errorBannerView.heightAnchor.constraint(equalToConstant: 0)
 
         NSLayoutConstraint.activate([
-            resizeHandleView.leadingAnchor.constraint(equalTo: contentPaneView.leadingAnchor),
             resizeHandleView.topAnchor.constraint(equalTo: contentPaneView.topAnchor),
             resizeHandleView.bottomAnchor.constraint(equalTo: contentPaneView.bottomAnchor),
             resizeHandleView.widthAnchor.constraint(equalToConstant: 5),
 
-            headerBarView.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
-            headerBarView.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
-            headerBarView.topAnchor.constraint(equalTo: contentPaneView.topAnchor),
-            headerBarView.heightAnchor.constraint(equalToConstant: 38),
-
-            headerBottomSeparator.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
-            headerBottomSeparator.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
-            headerBottomSeparator.topAnchor.constraint(equalTo: headerBarView.bottomAnchor),
-            headerBottomSeparator.heightAnchor.constraint(equalToConstant: 1),
-
-            errorBannerView.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
-            errorBannerView.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
-            errorBannerView.topAnchor.constraint(equalTo: headerBottomSeparator.bottomAnchor),
+            // No top header bar: error banner (0pt when idle) & content slots start flush at contentPaneView.topAnchor.
+            errorBannerView.topAnchor.constraint(equalTo: contentPaneView.topAnchor),
             errorBannerHeightConstraint,
 
             errorBannerLabel.leadingAnchor.constraint(equalTo: errorBannerView.leadingAnchor, constant: 8),
-            errorBannerLabel.trailingAnchor.constraint(equalTo: errorBannerView.trailingAnchor, constant: -8),
+            errorBannerLabel.trailingAnchor.constraint(equalTo: errorDismissButton.leadingAnchor, constant: -6),
             errorBannerLabel.centerYAnchor.constraint(equalTo: errorBannerView.centerYAnchor),
 
-            webContentHostSlot.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
-            webContentHostSlot.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
+            errorDismissButton.trailingAnchor.constraint(equalTo: errorBannerView.trailingAnchor, constant: -6),
+            errorDismissButton.centerYAnchor.constraint(equalTo: errorBannerView.centerYAnchor),
+            errorDismissButton.widthAnchor.constraint(equalToConstant: 18),
+            errorDismissButton.heightAnchor.constraint(equalToConstant: 18),
+
             webContentHostSlot.topAnchor.constraint(equalTo: errorBannerView.bottomAnchor),
             webContentHostSlot.bottomAnchor.constraint(equalTo: contentPaneView.bottomAnchor),
-        ])
-    }
 
-    private func setupCompactHeaderBar() {
-        configureCompactButton(
-            backButton,
-            symbol: "chevron.left",
-            tooltip: "Side Panel Back",
-            accessibilityID: "prism.sidePanel.backButton",
-            action: #selector(handleBackClicked)
-        )
-        configureCompactButton(
-            forwardButton,
-            symbol: "chevron.right",
-            tooltip: "Side Panel Forward",
-            accessibilityID: "prism.sidePanel.forwardButton",
-            action: #selector(handleForwardClicked)
-        )
-        configureCompactButton(
-            reloadButton,
-            symbol: "arrow.clockwise",
-            tooltip: "Reload Side Panel",
-            accessibilityID: "prism.sidePanel.reloadButton",
-            action: #selector(handleReloadClicked)
-        )
+            customPanelHostSlot.topAnchor.constraint(equalTo: errorBannerView.bottomAnchor),
+            customPanelHostSlot.bottomAnchor.constraint(equalTo: contentPaneView.bottomAnchor),
 
-        addressContainer.wantsLayer = true
-        addressContainer.layer?.cornerRadius = 6
-        addressContainer.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.75).cgColor
-        addressContainer.layer?.borderWidth = 0.75
-        addressContainer.layer?.borderColor = NSColor.separatorColor.cgColor
-        addressContainer.translatesAutoresizingMaskIntoConstraints = false
-
-        addressField.isBordered = false
-        addressField.drawsBackground = false
-        addressField.focusRingType = .none
-        addressField.font = .systemFont(ofSize: 11.5)
-        addressField.placeholderString = "Side panel URL"
-        addressField.lineBreakMode = .byTruncatingTail
-        addressField.usesSingleLineMode = true
-        addressField.delegate = self
-        addressField.translatesAutoresizingMaskIntoConstraints = false
-        addressField.setAccessibilityIdentifier("prism.sidePanel.addressField")
-        addressField.onEscapePressed = { [weak self] in
-            guard let self else { return }
-            self.delegate?.sidePanelRailViewDidTriggerEmergencyCancel(self)
-        }
-
-        blockedCountLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
-        blockedCountLabel.textColor = .secondaryLabelColor
-        blockedCountLabel.isHidden = true
-        blockedCountLabel.translatesAutoresizingMaskIntoConstraints = false
-        blockedCountLabel.setAccessibilityIdentifier("prism.sidePanel.blockedCount")
-
-        addressContainer.addSubview(addressField)
-        addressContainer.addSubview(blockedCountLabel)
-
-        aiReadToggleButton.wantsLayer = true
-        aiReadToggleButton.isBordered = false
-        aiReadToggleButton.setButtonType(.toggle)
-        aiReadToggleButton.imagePosition = .imageLeading
-        aiReadToggleButton.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        aiReadToggleButton.layer?.cornerRadius = 6
-        aiReadToggleButton.target = self
-        aiReadToggleButton.action = #selector(handleAiReadToggleClicked)
-        aiReadToggleButton.toolTip = "Allow AI Read for @sidepanel"
-        aiReadToggleButton.translatesAutoresizingMaskIntoConstraints = false
-        aiReadToggleButton.setAccessibilityIdentifier("prism.sidePanel.allowAiReadToggle")
-
-        configureCompactButton(
-            headerCloseButton,
-            symbol: "xmark",
-            tooltip: "Close Side Panel & Free RAM",
-            accessibilityID: "prism.sidePanel.closeButton",
-            action: #selector(handleCloseClicked)
-        )
-
-        headerBarView.addSubview(backButton)
-        headerBarView.addSubview(forwardButton)
-        headerBarView.addSubview(reloadButton)
-        headerBarView.addSubview(addressContainer)
-        headerBarView.addSubview(aiReadToggleButton)
-        headerBarView.addSubview(headerCloseButton)
-
-        NSLayoutConstraint.activate([
-            backButton.leadingAnchor.constraint(equalTo: headerBarView.leadingAnchor, constant: 4),
-            backButton.centerYAnchor.constraint(equalTo: headerBarView.centerYAnchor),
-            backButton.widthAnchor.constraint(equalToConstant: 20),
-            backButton.heightAnchor.constraint(equalToConstant: 22),
-
-            forwardButton.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: 1),
-            forwardButton.centerYAnchor.constraint(equalTo: headerBarView.centerYAnchor),
-            forwardButton.widthAnchor.constraint(equalToConstant: 20),
-            forwardButton.heightAnchor.constraint(equalToConstant: 22),
-
-            reloadButton.leadingAnchor.constraint(equalTo: forwardButton.trailingAnchor, constant: 1),
-            reloadButton.centerYAnchor.constraint(equalTo: headerBarView.centerYAnchor),
-            reloadButton.widthAnchor.constraint(equalToConstant: 20),
-            reloadButton.heightAnchor.constraint(equalToConstant: 22),
-
-            addressContainer.leadingAnchor.constraint(equalTo: reloadButton.trailingAnchor, constant: 4),
-            addressContainer.centerYAnchor.constraint(equalTo: headerBarView.centerYAnchor),
-            addressContainer.heightAnchor.constraint(equalToConstant: 24),
-            addressContainer.trailingAnchor.constraint(equalTo: aiReadToggleButton.leadingAnchor, constant: -6),
-
-            addressField.leadingAnchor.constraint(equalTo: addressContainer.leadingAnchor, constant: 6),
-            addressField.centerYAnchor.constraint(equalTo: addressContainer.centerYAnchor),
-            addressField.trailingAnchor.constraint(equalTo: blockedCountLabel.leadingAnchor, constant: -4),
-
-            blockedCountLabel.trailingAnchor.constraint(equalTo: addressContainer.trailingAnchor, constant: -5),
-            blockedCountLabel.centerYAnchor.constraint(equalTo: addressContainer.centerYAnchor),
-
-            aiReadToggleButton.trailingAnchor.constraint(equalTo: headerCloseButton.leadingAnchor, constant: -4),
-            aiReadToggleButton.centerYAnchor.constraint(equalTo: headerBarView.centerYAnchor),
-            aiReadToggleButton.heightAnchor.constraint(equalToConstant: 22),
-            aiReadToggleButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 78),
-
-            headerCloseButton.trailingAnchor.constraint(equalTo: headerBarView.trailingAnchor, constant: -6),
-            headerCloseButton.centerYAnchor.constraint(equalTo: headerBarView.centerYAnchor),
-            headerCloseButton.widthAnchor.constraint(equalToConstant: 20),
-            headerCloseButton.heightAnchor.constraint(equalToConstant: 22),
+            customPanelPlaceholderLabel.centerXAnchor.constraint(equalTo: customPanelHostSlot.centerXAnchor),
+            customPanelPlaceholderLabel.centerYAnchor.constraint(equalTo: customPanelHostSlot.centerYAnchor),
         ])
     }
 
     private func configureRailIconButton(
         _ button: NSButton,
         symbol: String,
+        pointSize: CGFloat = 13,
         tooltip: String,
         accessibilityID: String,
         action: Selector
@@ -516,7 +651,7 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         button.wantsLayer = true
         button.layer?.cornerRadius = 7
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
-        button.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+        button.symbolConfiguration = .init(pointSize: pointSize, weight: .regular)
         button.contentTintColor = .secondaryLabelColor
         button.toolTip = tooltip
         button.target = self
@@ -525,44 +660,40 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         button.setAccessibilityIdentifier(accessibilityID)
     }
 
-    private func configureCompactButton(
-        _ button: NSButton,
-        symbol: String,
-        tooltip: String,
-        accessibilityID: String,
-        action: Selector
-    ) {
-        button.isBordered = false
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
-        button.symbolConfiguration = .init(pointSize: 11, weight: .medium)
-        button.contentTintColor = .secondaryLabelColor
-        button.toolTip = tooltip
-        button.target = self
-        button.action = action
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.setAccessibilityIdentifier(accessibilityID)
-    }
-
-    // MARK: - State Application & WebContent Mounting
+    // MARK: - State Application & Content Slot Mounting
 
     public func apply(_ state: SidePanelState, animated: Bool) {
         currentState = state
 
         let renderedMode = state.effectiveRenderedMode
         let targetWidth = state.effectiveTotalWidth
+        let hasVisibleChrome = state.isVisuallyVisible && targetWidth > 0
         let clampedContentWidth = SidePanelMetrics.clampedContentWidth(state.contentWidth)
+        let targetEffectWidth: CGFloat = hasVisibleChrome
+            ? SidePanelMetrics.railWidth
+            : SidePanelMetrics.disabledWidth
+
+        let isExpanded = hasVisibleChrome && renderedMode == .expanded
+        let showingCustomPanel = isExpanded && state.activeContentKind == .oraAI
 
         let applyLayout: @MainActor () -> Void = {
             self.totalWidthConstraint.constant = targetWidth
-            self.contentPaneWidthConstraint.constant = clampedContentWidth
-            self.isHidden = !state.isVisuallyVisible
-            self.collapsedEdgeView.isHidden = (renderedMode != .collapsedEdge)
-            self.railBarView.isHidden = !(renderedMode == .railOnly || renderedMode == .expanded)
-            self.contentPaneView.isHidden = (renderedMode != .expanded)
-            self.leadingBorder.isHidden = !state.isVisuallyVisible
+            self.backgroundEffectWidthConstraint.constant = targetEffectWidth
+            self.contentPaneWidthConstraint.constant = isExpanded ? clampedContentWidth : 0
+            self.isHidden = !hasVisibleChrome
+            self.railBarView.isHidden = !hasVisibleChrome
+            self.contentPaneView.isHidden = !isExpanded
+            self.leadingBorder.isHidden = !hasVisibleChrome
+            self.railLeadingSeparator.isHidden = !isExpanded
+            self.webContentHostSlot.isHidden = showingCustomPanel
+            self.customPanelHostSlot.isHidden = !showingCustomPanel
         }
 
+        // Skip implicit superview layout animation while hosted inside a floating child window
+        // (`SidePanelOverlayWindow`), whose frame is resized synchronously by `WebContentContainerView`.
+        let isHostedInChildOverlayWindow = (window?.parent != nil)
         let shouldAnimate = animated
+            && !isHostedInChildOverlayWindow
             && (window?.isVisible == true)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
@@ -573,37 +704,21 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
             }
         } else {
             applyLayout()
+            self.needsLayout = true
+            self.needsDisplay = true
         }
 
-        // Sync navigation controls & compact URL field
-        backButton.isEnabled = state.canGoBack
-        forwardButton.isEnabled = state.canGoForward
-        reloadButton.image = NSImage(
-            systemSymbolName: state.isLoading ? "xmark" : "arrow.clockwise",
-            accessibilityDescription: state.isLoading ? "Stop" : "Reload"
-        )
-        if window?.firstResponder !== addressField.currentEditor() {
-            addressField.stringValue = state.currentUrl ?? ""
-        }
-
-        if state.blockedRequestCount > 0 {
-            blockedCountLabel.stringValue = "🛡\(state.blockedRequestCount)"
-            blockedCountLabel.isHidden = false
-        } else {
-            blockedCountLabel.stringValue = ""
-            blockedCountLabel.isHidden = true
-        }
-
+        updateExpandToggleAppearance(isExpanded: isExpanded)
+        updateOraAIAppearance(isSelected: showingCustomPanel)
         updateAiReadAppearance(enabled: state.isAiReadEnabled)
         updateErrorBanner(message: state.lastNavigationErrorMessage)
-        syncPinnedAppButtons(apps: state.pinnedApps, activeAppID: state.activePinnedAppID)
-
-        expandToggleButton.contentTintColor = (renderedMode == .expanded)
-            ? .controlAccentColor
-            : .secondaryLabelColor
+        syncPinnedAppButtons(
+            apps: state.pinnedApps,
+            activeAppID: showingCustomPanel ? nil : state.activePinnedAppID
+        )
     }
 
-    /// Mounts or clears the independent CEF `NSView` inside the side panel content slot.
+    /// Mounts or clears the independent CEF `NSView` inside the opaque web content slot.
     public func mountWebContentView(_ view: NSView?) {
         if let existing = hostedWebView, existing !== view {
             existing.removeFromSuperview()
@@ -633,15 +748,65 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         hostedWebView = view
     }
 
+    /// Mounts or clears a custom native AppKit / SwiftUI `NSView` (e.g. `OraAISidebarView`)
+    /// inside `customPanelHostSlot` without disturbing the mounted CEF webpage view.
+    public func setCustomPanelView(_ view: NSView?) {
+        if let existing = hostedCustomPanelView, existing !== view {
+            existing.removeFromSuperview()
+            hostedCustomPanelView = nil
+        }
+
+        for subview in customPanelHostSlot.subviews where subview !== view && subview !== customPanelPlaceholderLabel {
+            subview.removeFromSuperview()
+        }
+
+        guard let view else {
+            hostedCustomPanelView = nil
+            customPanelPlaceholderLabel.isHidden = false
+            return
+        }
+
+        customPanelPlaceholderLabel.isHidden = true
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.setContentHuggingPriority(.init(1), for: .vertical)
+        view.setContentHuggingPriority(.init(1), for: .horizontal)
+        view.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        view.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        if view.superview !== customPanelHostSlot {
+            customPanelHostSlot.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: customPanelHostSlot.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: customPanelHostSlot.trailingAnchor),
+                view.topAnchor.constraint(equalTo: customPanelHostSlot.topAnchor),
+                view.bottomAnchor.constraint(equalTo: customPanelHostSlot.bottomAnchor),
+            ])
+        }
+        hostedCustomPanelView = view
+    }
+
+    /// Kept for source compatibility; with the top address bar removed, focuses the side panel container.
     public func focusAddressField() {
-        window?.makeFirstResponder(addressField)
-        addressField.selectText(nil)
+        window?.makeFirstResponder(self)
+    }
+
+    // MARK: - Esc Hardware Takeover
+
+    public override func cancelOperation(_ sender: Any?) {
+        delegate?.sidePanelRailViewDidTriggerEmergencyCancel(self)
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            delegate?.sidePanelRailViewDidTriggerEmergencyCancel(self)
+            return
+        }
+        super.keyDown(with: event)
     }
 
     // MARK: - Programmatic Interaction Helpers (AppKit UI & Automated Tests)
 
     public func simulateCollapsedEdgeClick() {
-        collapsedEdgeView.activate()
+        delegate?.sidePanelRailViewDidClickCollapsedEdge(self)
     }
 
     public func simulateAiReadToggleClick() {
@@ -649,43 +814,81 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
     }
 
     public func simulateAddressSubmit(_ rawInput: String) {
-        addressField.stringValue = rawInput
         delegate?.sidePanelRailView(self, didSubmitAddressInput: rawInput)
+    }
+
+    public func simulateExpandToggleClick() {
+        handleExpandToggleClicked()
+    }
+
+    public func simulateCloseButtonClick() {
+        handleCloseClicked()
+    }
+
+    public func simulateAddActiveTabClick() {
+        handleAddActiveTabClicked()
+    }
+
+    public func simulateOraAIButtonClick() {
+        handleOraAIClicked()
+    }
+
+    public func simulatePinnedAppClick(id: String) {
+        guard let app = renderedPinnedApps.first(where: { $0.id == id }) else { return }
+        delegate?.sidePanelRailView(self, didSelectPinnedApp: app)
+    }
+
+    public func simulateRemovePinnedApp(id: String) {
+        guard let app = renderedPinnedApps.first(where: { $0.id == id }), !app.isBuiltIn else { return }
+        delegate?.sidePanelRailView(self, didRequestRemovePinnedApp: app)
+    }
+
+    /// Test helper returning the context menu attached to a pinned app button (nil for built-in apps).
+    public func contextMenuForPinnedApp(id: String) -> NSMenu? {
+        pinnedAppButtonsByID[id]?.buildContextMenu()
     }
 
     // MARK: - Private Appearance Sync
 
+    private func updateExpandToggleAppearance(isExpanded: Bool) {
+        let symbol: String
+        switch sidePosition {
+        case .right:
+            symbol = isExpanded ? "chevron.right" : "chevron.left"
+        case .left:
+            symbol = isExpanded ? "chevron.left" : "chevron.right"
+        }
+        let tooltip = isExpanded ? "收合側邊欄" : "展開側邊欄"
+        currentExpandSymbolName = symbol
+        expandToggleButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        expandToggleButton.symbolConfiguration = .init(pointSize: 13, weight: .regular)
+        expandToggleButton.toolTip = tooltip
+        expandToggleButton.contentTintColor = .secondaryLabelColor
+    }
+
+    private func updateOraAIAppearance(isSelected: Bool) {
+        oraAIButton.contentTintColor = isSelected ? .controlAccentColor : .secondaryLabelColor
+        oraAIButton.layer?.backgroundColor = isSelected
+            ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+            : NSColor.clear.cgColor
+        oraAIButton.layer?.borderWidth = isSelected ? 0.75 : 0
+        oraAIButton.layer?.borderColor = isSelected
+            ? NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+            : NSColor.clear.cgColor
+    }
+
     private func updateAiReadAppearance(enabled: Bool) {
-        aiReadToggleButton.state = enabled ? .on : .off
-        let label = enabled ? "AI Read: ON" : "AI Read: OFF"
-        let symbol = enabled ? "sparkles" : "eye.slash"
-        let tint: NSColor = enabled ? .systemGreen : .secondaryLabelColor
-        let bg: NSColor = enabled
-            ? NSColor.systemGreen.withAlphaComponent(0.18)
-            : NSColor.quaternaryLabelColor.withAlphaComponent(0.25)
+        let symbol = enabled ? "eye" : "eye.slash"
+        let tooltip = enabled ? "允許 AI 讀取側邊欄" : "禁止 AI 讀取側邊欄"
+        let tint: NSColor = enabled ? .secondaryLabelColor : .tertiaryLabelColor
 
-        aiReadToggleButton.title = label
-        aiReadToggleButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-        aiReadToggleButton.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
-        aiReadToggleButton.contentTintColor = tint
-        aiReadToggleButton.imageHugsTitle = true
-        aiReadToggleButton.attributedTitle = NSAttributedString(
-            string: label,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
-                .foregroundColor: tint,
-            ]
-        )
-        aiReadToggleButton.layer?.backgroundColor = bg.cgColor
-        aiReadToggleButton.layer?.borderWidth = 0.75
-        aiReadToggleButton.layer?.borderColor = enabled
-            ? NSColor.systemGreen.withAlphaComponent(0.55).cgColor
-            : NSColor.separatorColor.cgColor
-        aiReadToggleButton.setAccessibilityValue(enabled ? "on" : "off")
-
-        railAiReadIndicator.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        railAiReadIndicator.state = enabled ? .on : .off
+        railAiReadIndicator.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        railAiReadIndicator.symbolConfiguration = .init(pointSize: 13, weight: .regular)
         railAiReadIndicator.contentTintColor = tint
-        railAiReadIndicator.layer?.backgroundColor = bg.cgColor
+        railAiReadIndicator.toolTip = tooltip
+        railAiReadIndicator.layer?.backgroundColor = NSColor.clear.cgColor
+        railAiReadIndicator.setAccessibilityValue(enabled ? "on" : "off")
     }
 
     private func updateErrorBanner(message: String?) {
@@ -702,6 +905,7 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
     }
 
     private func syncPinnedAppButtons(apps: [SidePanelPinnedApp], activeAppID: String?) {
+        railTopSeparator.isHidden = apps.isEmpty
         if renderedPinnedApps != apps {
             for view in pinnedAppsStack.arrangedSubviews {
                 pinnedAppsStack.removeArrangedSubview(view)
@@ -710,19 +914,24 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
             pinnedAppButtonsByID.removeAll()
 
             for (index, app) in apps.enumerated() {
-                let button = NSButton()
+                let button = SidePanelPinnedAppButton(app: app)
                 button.isBordered = false
                 button.wantsLayer = true
                 button.layer?.cornerRadius = 8
-                button.image = NSImage(systemSymbolName: app.symbolName, accessibilityDescription: app.title)
-                    ?? NSImage(systemSymbolName: "globe", accessibilityDescription: app.title)
-                button.symbolConfiguration = .init(pointSize: 14, weight: .medium)
-                button.toolTip = "\(app.title) (\(app.url))"
+                button.imageScaling = .scaleProportionallyDown
+                button.toolTip = app.title
                 button.tag = index
                 button.target = self
                 button.action = #selector(handlePinnedAppClicked(_:))
                 button.translatesAutoresizingMaskIntoConstraints = false
                 button.setAccessibilityIdentifier("prism.sidePanel.pinnedApp.\(app.id)")
+                button.onRequestRemove = { [weak self] removedApp in
+                    guard let self else { return }
+                    self.delegate?.sidePanelRailView(self, didRequestRemovePinnedApp: removedApp)
+                }
+
+                applyFallbackSymbol(to: button, app: app)
+                loadFaviconIfNeeded(for: app, into: button)
 
                 NSLayoutConstraint.activate([
                     button.widthAnchor.constraint(equalToConstant: 32),
@@ -749,50 +958,77 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
         }
     }
 
-    // MARK: - NSTextFieldDelegate
+    private func applyFallbackSymbol(to button: SidePanelPinnedAppButton, app: SidePanelPinnedApp) {
+        let base = NSImage(systemSymbolName: app.symbolName, accessibilityDescription: app.title)
+            ?? NSImage(systemSymbolName: "globe", accessibilityDescription: app.title)
+        button.image = base
+        button.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+    }
 
-    public func control(
-        _ control: NSControl,
-        textView: NSTextView,
-        doCommandBy commandSelector: Selector
-    ) -> Bool {
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            delegate?.sidePanelRailView(self, didSubmitAddressInput: addressField.stringValue)
-            return true
+    private func loadFaviconIfNeeded(for app: SidePanelPinnedApp, into button: SidePanelPinnedAppButton) {
+        let candidateURL = resolvedFaviconURL(for: app)
+        guard let candidateURL else { return }
+
+        if let cached = faviconCache.cachedImage(for: candidateURL) {
+            button.symbolConfiguration = nil
+            button.image = Self.sizedFavicon(cached)
+            return
         }
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            delegate?.sidePanelRailViewDidTriggerEmergencyCancel(self)
-            return false
+
+        let appID = app.id
+        faviconCache.loadImage(for: candidateURL) { [weak self, weak button] image in
+            guard let self, let button, let image else { return }
+            guard self.pinnedAppButtonsByID[appID] === button else { return }
+            button.symbolConfiguration = nil
+            button.image = Self.sizedFavicon(image)
         }
-        return false
+    }
+
+    private func resolvedFaviconURL(for app: SidePanelPinnedApp) -> String? {
+        if let explicit = app.faviconURL, !explicit.isEmpty {
+            return explicit
+        }
+        guard !app.isBuiltIn,
+              let parsed = URL(string: app.url),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host, !host.isEmpty
+        else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.port = parsed.port
+        components.path = "/favicon.ico"
+        return components.string
+    }
+
+    private static func sizedFavicon(_ image: NSImage) -> NSImage {
+        let copy = (image.copy() as? NSImage) ?? image
+        copy.size = NSSize(width: 16, height: 16)
+        copy.isTemplate = false
+        return copy
     }
 
     // MARK: - Button Actions
 
-    @objc private func handleExpandToggleClicked() {
-        delegate?.sidePanelRailViewDidToggleExpand(self)
+    @objc private func handleOraAIClicked() {
+        delegate?.sidePanelRailViewDidClickOraAI(self)
     }
 
-    @objc private func handleCollapseToEdgeClicked() {
-        delegate?.sidePanelRailViewDidToggleCollapse(self)
+    @objc private func handleAddActiveTabClicked() {
+        delegate?.sidePanelRailViewDidClickAddActiveTab(self)
+    }
+
+    @objc private func handleExpandToggleClicked() {
+        delegate?.sidePanelRailViewDidToggleExpand(self)
     }
 
     @objc private func handlePinnedAppClicked(_ sender: NSButton) {
         let index = sender.tag
         guard renderedPinnedApps.indices.contains(index) else { return }
         delegate?.sidePanelRailView(self, didSelectPinnedApp: renderedPinnedApps[index])
-    }
-
-    @objc private func handleBackClicked() {
-        delegate?.sidePanelRailViewDidRequestBack(self)
-    }
-
-    @objc private func handleForwardClicked() {
-        delegate?.sidePanelRailViewDidRequestForward(self)
-    }
-
-    @objc private func handleReloadClicked() {
-        delegate?.sidePanelRailViewDidRequestReload(self)
     }
 
     @objc private func handleAiReadToggleClicked() {
@@ -802,33 +1038,31 @@ public final class SidePanelRailView: NSView, NSTextFieldDelegate {
     @objc private func handleCloseClicked() {
         delegate?.sidePanelRailViewDidRequestClose(self)
     }
+
+    @objc private func handleDismissErrorBannerClicked() {
+        delegate?.sidePanelRailViewDidDismissErrorBanner(self)
+    }
 }
 
 // MARK: - Private Pure AppKit Helper Views
 
-/// 6px right-edge interactive strip that expands the Side Panel when clicked.
+/// Flipped document view so `pinnedAppsStack` stays top-aligned inside `NSScrollView`.
 @MainActor
-private final class CollapsedEdgeHandleView: NSView {
-    var onActivate: (() -> Void)?
-    private let gripIndicator = NSView()
+private final class FlippedClipDocumentView: NSView {
+    override var isFlipped: Bool {
+        true
+    }
+}
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
+/// Pinned website icon button supporting a right-click context menu for removing custom entries.
+@MainActor
+private final class SidePanelPinnedAppButton: NSButton {
+    let app: SidePanelPinnedApp
+    var onRequestRemove: ((SidePanelPinnedApp) -> Void)?
 
-        gripIndicator.wantsLayer = true
-        gripIndicator.layer?.cornerRadius = 1.5
-        gripIndicator.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.65).cgColor
-        gripIndicator.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(gripIndicator)
-
-        NSLayoutConstraint.activate([
-            gripIndicator.centerXAnchor.constraint(equalTo: centerXAnchor),
-            gripIndicator.centerYAnchor.constraint(equalTo: centerYAnchor),
-            gripIndicator.widthAnchor.constraint(equalToConstant: 2.5),
-            gripIndicator.heightAnchor.constraint(equalToConstant: 36),
-        ])
+    init(app: SidePanelPinnedApp) {
+        self.app = app
+        super.init(frame: .zero)
     }
 
     @available(*, unavailable)
@@ -836,12 +1070,25 @@ private final class CollapsedEdgeHandleView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    override func mouseDown(with event: NSEvent) {
-        activate()
+    override func menu(for event: NSEvent) -> NSMenu? {
+        buildContextMenu()
     }
 
-    func activate() {
-        onActivate?()
+    func buildContextMenu() -> NSMenu? {
+        guard !app.isBuiltIn else { return nil }
+        let menu = NSMenu(title: app.title)
+        let removeItem = NSMenuItem(
+            title: "從側邊欄移除",
+            action: #selector(handleRemoveMenuItemClicked),
+            keyEquivalent: ""
+        )
+        removeItem.target = self
+        menu.addItem(removeItem)
+        return menu
+    }
+
+    @objc private func handleRemoveMenuItemClicked() {
+        onRequestRemove?(app)
     }
 }
 
@@ -883,12 +1130,64 @@ private final class SidePanelResizeHandleView: NSView {
     }
 }
 
+/// Strictly opaque backing surface for the Side Panel content pane and its CEF / Ora AI slots
+/// so macOS behind-window `.sidebar` vibrancy never penetrates embedded content.
 @MainActor
-private final class SidePanelAddressTextField: NSTextField {
-    var onEscapePressed: (() -> Void)?
+private final class OpaqueSidePanelSurfaceView: NSView {
+    private let darkRed: CGFloat
+    private let darkGreen: CGFloat
+    private let darkBlue: CGFloat
 
-    override func cancelOperation(_ sender: Any?) {
-        onEscapePressed?()
-        super.cancelOperation(sender)
+    override var isOpaque: Bool {
+        true
+    }
+
+    override var allowsVibrancy: Bool {
+        false
+    }
+
+    override var wantsUpdateLayer: Bool {
+        true
+    }
+
+    init(darkRed: CGFloat, darkGreen: CGFloat, darkBlue: CGFloat, frame frameRect: NSRect = .zero) {
+        self.darkRed = darkRed
+        self.darkGreen = darkGreen
+        self.darkBlue = darkBlue
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = true
+        applyOpaqueSurfaceColor()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func updateLayer() {
+        applyOpaqueSurfaceColor()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyOpaqueSurfaceColor()
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyOpaqueSurfaceColor()
+        needsDisplay = true
+    }
+
+    private func applyOpaqueSurfaceColor() {
+        guard let layer else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let surfaceColor = isDark
+            ? NSColor(srgbRed: darkRed, green: darkGreen, blue: darkBlue, alpha: 1.0)
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        layer.isOpaque = true
+        layer.backgroundColor = surfaceColor.cgColor
     }
 }

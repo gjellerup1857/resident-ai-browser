@@ -14,11 +14,17 @@ pub use circuit_breaker::{
     TripReason,
 };
 pub use provider::{
-    AuthHeader, ParsedProviderResponse, PreparedHttpRequest, ProviderAdapter,
-    ANTHROPIC_API_VERSION, DEFAULT_ANTHROPIC_MAX_TOKENS,
+    is_ip_forbidden_for_remote, is_ip_strict_loopback, validate_endpoint_url, AuthHeader,
+    ParsedProviderResponse, PreparedHttpRequest, ProviderAdapter, ANTHROPIC_API_VERSION,
+    DEFAULT_ANTHROPIC_MAX_TOKENS,
 };
-pub use router::{is_free_pool_provider, ModelRouter, DEFAULT_OPENROUTER_FREE_MODELS};
-pub use secret::{InMemorySecretStore, RedactedSecret, SecretStore, SecretStoreError};
+pub use router::{
+    is_free_pool_provider, ModelRouter, DEFAULT_OPENROUTER_FREE_MODELS, MAX_LLM_RESPONSE_BYTES,
+};
+pub use secret::{
+    zeroize_bytes, zeroize_vec, InMemorySecretStore, RedactedSecret, SecretStore, SecretStoreError,
+    ZeroizingString,
+};
 pub use types::{
     AttemptFailureKind, ChatMessage, ChatRequest, ChatResponse, ChatRole, EndpointAttemptError,
     ModelEndpoint, ProviderKind, RouterConfig, RouterError, TokenUsage,
@@ -312,5 +318,80 @@ mod tests {
         .unwrap();
         assert_eq!(ollama_parsed.content, "Local reply");
         assert_eq!(ollama_parsed.usage.unwrap().total_tokens, 12);
+    }
+
+    #[test]
+    fn router_config_serde_cannot_enable_test_loopback_escape_hatch() {
+        let json = r#"{
+            "zdr_only": false,
+            "ttft_timeout_ms": 4000,
+            "request_timeout_ms": 60000,
+            "circuit_cooldown_ms": 30000,
+            "circuit_failure_threshold": 1,
+            "openrouter_referer": "https://projectprism.app",
+            "openrouter_title": "Project Prism",
+            "bypass_proxy": true,
+            "allow_insecure_local_endpoints_for_test": true
+        }"#;
+        let parsed: RouterConfig = serde_json::from_str(json).expect("deserialize RouterConfig");
+        assert!(
+            !parsed.allow_insecure_local_endpoints_for_test,
+            "allow_insecure_local_endpoints_for_test must never be deserializable from config"
+        );
+        assert_eq!(parsed.max_response_bytes, MAX_LLM_RESPONSE_BYTES);
+        assert_eq!(
+            parsed.effective_max_response_bytes(),
+            MAX_LLM_RESPONSE_BYTES
+        );
+
+        // External config cannot raise response limit above MAX_LLM_RESPONSE_BYTES or set 0.
+        let oversized_cfg: RouterConfig =
+            serde_json::from_str(r#"{"zdr_only":false,"ttft_timeout_ms":4000,"request_timeout_ms":60000,"circuit_cooldown_ms":30000,"circuit_failure_threshold":1,"openrouter_referer":"","openrouter_title":"","bypass_proxy":false,"max_response_bytes":536870912}"#)
+                .expect("deserialize oversized max_response_bytes");
+        assert_eq!(
+            oversized_cfg.effective_max_response_bytes(),
+            MAX_LLM_RESPONSE_BYTES
+        );
+
+        let zero_cfg = RouterConfig::default().with_max_response_bytes(0);
+        assert_eq!(
+            zero_cfg.effective_max_response_bytes(),
+            MAX_LLM_RESPONSE_BYTES
+        );
+        let custom_cfg = RouterConfig::default().with_max_response_bytes(8192);
+        assert_eq!(custom_cfg.effective_max_response_bytes(), 8192);
+    }
+
+    #[test]
+    fn model_router_default_config_blocks_ssrf_and_plaintext_http() {
+        let secrets: std::sync::Arc<dyn SecretStore> =
+            std::sync::Arc::new(InMemorySecretStore::new());
+        let bad_endpoints = [
+            ModelEndpoint::new(ProviderKind::OpenAi, "gpt-4o-mini")
+                .with_base_url("http://api.openai.com/v1"),
+            ModelEndpoint::new(ProviderKind::Anthropic, "claude-3-5-sonnet-latest")
+                .with_base_url("https://169.254.169.254/latest/meta-data"),
+            ModelEndpoint::openrouter_free("model:free")
+                .with_base_url("https://[::ffff:169.254.169.254]/v1"),
+            ModelEndpoint::new(ProviderKind::Ollama, "llama3.2")
+                .with_base_url("http://169.254.169.254:11434"),
+        ];
+
+        for ep in bad_endpoints {
+            let err = ModelRouter::new(
+                vec![ep],
+                std::sync::Arc::clone(&secrets),
+                RouterConfig::default(),
+            )
+            .expect_err("default ModelRouter must reject unsafe endpoint URL");
+            assert!(matches!(err, RouterError::InvalidEndpointUrl { .. }));
+        }
+
+        // Valid Ollama loopback + valid HTTPS remote provider succeed under default config.
+        let good = vec![
+            ModelEndpoint::ollama("llama3.2").with_base_url("http://127.0.0.1:11434"),
+            ModelEndpoint::new(ProviderKind::Anthropic, "claude-3-5-sonnet-latest"),
+        ];
+        assert!(ModelRouter::new(good, secrets, RouterConfig::default()).is_ok());
     }
 }

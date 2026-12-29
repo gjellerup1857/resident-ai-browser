@@ -9,6 +9,7 @@ members = [
     "crates/prism-dsl",
     "crates/prism-mcp",
     "tests/cdp-harness",
+    "tests/perf-bench",
 ]
 
 [workspace.package]

@@ -97,9 +97,11 @@ public struct ResearchComparisonRow: Identifiable, Sendable, Equatable {
 public enum ResearchReportKind: String, Sendable, Equatable {
     case singlePageSummary
     case crossPaneComparison
+    case singlePageQA
+    case crossTabQA
 }
 
-/// Complete AI Reader / Cross-Pane Deep Research deliverable rendered in `AiResearchPopoverView`.
+/// Complete AI Reader / Cross-Pane / Cross-Tab Deep Research deliverable rendered in `AiResearchPopoverView`.
 public struct ResearchReport: Sendable, Equatable {
     public let kind: ResearchReportKind
     public let title: String
@@ -257,6 +259,28 @@ public enum ResearchCitationParser {
         return unique
     }
 
+    /// Selects the sentence from `markdown` with highest token overlap against `query`.
+    public static func bestMatchingExcerpt(in markdown: String, for query: String) -> String? {
+        let sentences = extractKeySentences(from: markdown)
+        guard !sentences.isEmpty else { return nil }
+        let tokens = queryTokens(for: query)
+        guard !tokens.isEmpty else { return sentences.first }
+
+        var bestSentence = sentences[0]
+        var bestScore = -1
+        for sentence in sentences {
+            let lower = sentence.lowercased()
+            let score = tokens.reduce(0) { acc, token in
+                acc + (lower.contains(token) ? 1 : 0)
+            }
+            if score > bestScore {
+                bestScore = score
+                bestSentence = sentence
+            }
+        }
+        return bestSentence
+    }
+
     public static func makeSnippetAnchor(for excerpt: String) -> String {
         let normalized = excerpt
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -289,26 +313,51 @@ public enum ResearchCitationParser {
         }
         return nil
     }
+
+    private static func queryTokens(for query: String) -> [String] {
+        let lower = query.lowercased()
+        var tokens = lower
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 }
+        let cjk = Array(lower).filter { ch in
+            guard let scalar = ch.unicodeScalars.first else { return false }
+            return (0x4E00...0x9FFF).contains(scalar.value)
+        }
+        if cjk.count >= 2 {
+            for i in 0..<(cjk.count - 1) {
+                tokens.append(String([cjk[i], cjk[i + 1]]))
+            }
+        }
+        return Array(Set(tokens))
+    }
 }
 
 // MARK: - AiReaderResearchController
 
 /// Drives single-page Semantic Reader distillation, `@active_tab` + `@sidepanel` cross-pane deep
-/// comparison tables, Zero-AI / `Allow AI Read` enforcement, and clickable `[來源 N]` citation
-/// jumps with source-excerpt highlighting.
+/// comparison tables, single-page & multi-tab AI Q&A with real `OraAIClient`, Zero-AI /
+/// `Allow AI Read` enforcement, and clickable `[來源 N]` citation jumps with excerpt highlighting.
 @MainActor
 public final class AiReaderResearchController: ObservableObject {
     public let bridge: DualTargetCdpBridge
+    private let llmDispatcher: IntelligenceLLMDispatcher
 
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var currentReport: ResearchReport?
     @Published public private(set) var activeCitation: ResearchCitation?
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var lastPrismError: PrismError?
+    @Published public private(set) var lastQuestion: String = ""
+    @Published public private(set) var skippedZeroAiURLs: [String] = []
     @Published public private(set) var navigationHistory: [CitationNavigationEvent] = []
 
-    public init(bridge: DualTargetCdpBridge) {
+    public init(
+        bridge: DualTargetCdpBridge,
+        aiClient: OraAIClient = OraAIClient(),
+        configStore: OraAIConfigStore = .shared
+    ) {
         self.bridge = bridge
+        self.llmDispatcher = IntelligenceLLMDispatcher(client: aiClient, configStore: configStore)
     }
 
     /// Runs Semantic Reader distillation on a single page (defaults to `@active_tab`),
@@ -321,6 +370,7 @@ public final class AiReaderResearchController: ObservableObject {
         isLoading = true
         lastErrorMessage = nil
         lastPrismError = nil
+        skippedZeroAiURLs = []
         defer { isLoading = false }
 
         do {
@@ -385,6 +435,7 @@ public final class AiReaderResearchController: ObservableObject {
         isLoading = true
         lastErrorMessage = nil
         lastPrismError = nil
+        skippedZeroAiURLs = []
         defer { isLoading = false }
 
         do {
@@ -510,6 +561,120 @@ public final class AiReaderResearchController: ObservableObject {
         }
     }
 
+    /// Runs single-page grounded Q&A via real `OraAIClient`, producing clickable `[來源 N]` citations
+    /// bound to exact excerpts on the page. Strictly enforces Zero-AI & SidePanel `Allow AI Read`.
+    @discardableResult
+    public func askSinglePage(
+        question rawQuestion: String,
+        targetID: String = DualTargetConstants.activeTabTargetID,
+        maxTokens: UInt32 = 2048,
+        useLLM: Bool = true
+    ) async throws -> ResearchReport {
+        let question = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else {
+            let err = IntelligenceError.emptyInput("請輸入問題。")
+            lastErrorMessage = err.localizedDescription
+            throw err
+        }
+
+        isLoading = true
+        lastErrorMessage = nil
+        lastPrismError = nil
+        lastQuestion = question
+        skippedZeroAiURLs = []
+        defer { isLoading = false }
+
+        do {
+            let source = try readSourcePage(targetID: targetID, maxTokens: maxTokens)
+            return try await buildGroundedQAReport(
+                kind: .singlePageQA,
+                question: question,
+                sources: [source],
+                useLLM: useLLM
+            )
+        } catch let error as PrismError {
+            recordBlockedError(error)
+            throw error
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            currentReport = nil
+            throw error
+        }
+    }
+
+    /// Runs multi-tab grounded Q&A across all open non-Zero-AI main tabs (plus `@sidepanel` when
+    /// `Allow AI Read` is enabled), annotating each claim with clickable `[來源 N]` markers that
+    /// jump directly to the owning tab and highlight the source excerpt.
+    @discardableResult
+    public func askAcrossTabs(
+        question rawQuestion: String,
+        includeSidePanel: Bool = true,
+        maxTokensPerTab: UInt32 = 1536,
+        useLLM: Bool = true
+    ) async throws -> ResearchReport {
+        let question = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else {
+            let err = IntelligenceError.emptyInput("請輸入跨分頁問題。")
+            lastErrorMessage = err.localizedDescription
+            throw err
+        }
+
+        isLoading = true
+        lastErrorMessage = nil
+        lastPrismError = nil
+        lastQuestion = question
+        skippedZeroAiURLs = []
+        defer { isLoading = false }
+
+        var candidateTargets: [DualTargetHostSnapshot] = bridge.hostProvider?.allMainTabTargets
+            .filter { !$0.isTornDown } ?? []
+        if includeSidePanel,
+           let side = bridge.hostProvider?.sidePanelTarget,
+           !side.isTornDown,
+           side.aiReadEnabled
+        {
+            candidateTargets.append(side)
+        }
+
+        var readableSources: [ResearchSourcePage] = []
+        var blockedURLs: [String] = []
+
+        for target in candidateTargets {
+            if bridge.isZeroAiBlocked(url: target.url) {
+                blockedURLs.append(target.url)
+                continue
+            }
+            if let page = try? readSourcePage(targetID: target.targetID, maxTokens: maxTokensPerTab) {
+                readableSources.append(page)
+            }
+        }
+        skippedZeroAiURLs = blockedURLs
+
+        if readableSources.isEmpty {
+            let err: PrismError = blockedURLs.isEmpty
+                ? .TargetNotFound(message: "沒有可供問答的開啟分頁")
+                : .ZeroAiDomain(message: "所有候選分頁均受 Zero-AI 保護，已拒絕讀取")
+            recordBlockedError(err)
+            throw err
+        }
+
+        do {
+            return try await buildGroundedQAReport(
+                kind: .crossTabQA,
+                question: question,
+                sources: readableSources,
+                useLLM: useLLM
+            )
+        } catch let error as PrismError {
+            recordBlockedError(error)
+            throw error
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            currentReport = nil
+            throw error
+        }
+    }
+
     /// Click handler for any `[來源 N]` citation:
     /// 1. Automatically switches focus to the citation's owning target (MainTab or `@sidepanel`).
     /// 2. Dispatches a source-excerpt highlight directive via `DualTargetCdpBridge`.
@@ -547,9 +712,86 @@ public final class AiReaderResearchController: ObservableObject {
         activeCitation = nil
         lastErrorMessage = nil
         lastPrismError = nil
+        skippedZeroAiURLs = []
     }
 
     // MARK: - Private Helpers
+
+    private func buildGroundedQAReport(
+        kind: ResearchReportKind,
+        question: String,
+        sources: [ResearchSourcePage],
+        useLLM: Bool
+    ) async throws -> ResearchReport {
+        var explicitBindings: [Int: (source: ResearchSourcePage, excerpt: String)] = [:]
+        for (offset, source) in sources.enumerated() {
+            let excerpt = ResearchCitationParser.bestMatchingExcerpt(in: source.markdown, for: question)
+                ?? source.title
+            explicitBindings[offset + 1] = (source, excerpt)
+        }
+
+        var answerMarkdown: String
+        if useLLM {
+            let sourceContext = sources.enumerated().map { idx, page in
+                let clipped = String(page.markdown.prefix(2_400))
+                return "[來源 \(idx + 1)] 標題：\(page.title)\n網址：\(page.url)\n內容：\n\(clipped)"
+            }.joined(separator: "\n\n---\n\n")
+
+            let systemPrompt = """
+            你是精準的多頁研究助理。請嚴格依據附帶的來源內容回答問題，不編造未出現的資訊。
+            引用規範：
+            1. 凡引用任何來源的事實、數據或結論，務必於句尾標註對應的 [來源 1]、[來源 2]... 編號。
+            2. 回答簡潔直白、條列重點，並明確指出不同來源間的差異。
+            """
+            let userPrompt = """
+            問題：\(question)
+
+            可用來源：
+            \(sourceContext)
+            """
+            let response = try await llmDispatcher.send(
+                messages: [
+                    OraAIMessage(role: .system, content: systemPrompt),
+                    OraAIMessage(role: .user, content: userPrompt),
+                ],
+                temperature: 0.25,
+                maxTokens: 1200
+            )
+            answerMarkdown = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ResearchCitationParser.extractCitationIndices(from: answerMarkdown).isEmpty {
+                let markerTail = (1...sources.count).map { "[來源 \($0)]" }.joined(separator: " ")
+                answerMarkdown += "\n\n參考依據：\(markerTail)"
+            }
+        } else {
+            var lines: [String] = ["問題：\(question)", ""]
+            for (offset, source) in sources.enumerated() {
+                let idx = offset + 1
+                let excerpt = explicitBindings[idx]?.excerpt ?? source.title
+                lines.append("- **\(source.title)**：\(excerpt) [來源 \(idx)]")
+            }
+            answerMarkdown = lines.joined(separator: "\n")
+        }
+
+        let citations = ResearchCitationParser.parse(
+            markdown: answerMarkdown,
+            sources: sources,
+            explicitBindings: explicitBindings
+        )
+
+        let titlePrefix = (kind == .crossTabQA)
+            ? "跨分頁問答（\(sources.count) 頁）"
+            : "單頁問答"
+        let report = ResearchReport(
+            kind: kind,
+            title: "\(titlePrefix)：\(String(question.prefix(36)))",
+            summaryMarkdown: answerMarkdown,
+            comparisonRows: [],
+            citations: citations,
+            sources: sources
+        )
+        currentReport = report
+        return report
+    }
 
     private func readSourcePage(targetID: String, maxTokens: UInt32) throws -> ResearchSourcePage {
         let response = try bridge.readPage(

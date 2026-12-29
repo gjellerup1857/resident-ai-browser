@@ -9,11 +9,11 @@ import Foundation
 public enum SidePanelMetrics: Sendable {
     /// Target alias exposed to Rust `PrismEngine`, `prism-mcp`, and Dual-Target CDP.
     public static let targetID: String = "@sidepanel"
-    /// Width when the side panel is disabled or auto-hidden for full screen.
+    /// Width when the side panel is hidden, disabled, or auto-hidden for full screen (`0pt`).
     public static let disabledWidth: CGFloat = 0
-    /// Edge-collapsed handle width (`6px` right-edge grip).
-    public static let collapsedEdgeWidth: CGFloat = 6
-    /// Right-docked permanent icon rail width (`44px`).
+    /// Collapsed hidden width (`0pt` — no residual 6px/1px edge strip on the right side of the window).
+    public static let collapsedEdgeWidth: CGFloat = 0
+    /// Right-docked permanent icon rail width (`44pt`).
     public static let railWidth: CGFloat = 44
     /// Default expanded content pane width (`380pt`).
     public static let defaultContentWidth: CGFloat = 380
@@ -22,7 +22,9 @@ public enum SidePanelMetrics: Sendable {
     /// Maximum user-resizable content pane width (`640pt`).
     public static let maxContentWidth: CGFloat = 640
     /// Default safe initial URL when opening the side panel without an explicit target URL.
-    public static let defaultInitialURL: String = "https://chatgpt.com"
+    public static let defaultInitialURL: String = "https://www.google.com/"
+    /// Target URL loaded automatically on the next open after closing via the bottom `X` button.
+    public static let resetToGoogleURL: String = "https://www.google.com/"
 
     /// Clamps a requested content width strictly within `[minContentWidth, maxContentWidth]`.
     public static func clampedContentWidth(_ width: CGFloat) -> CGFloat {
@@ -35,25 +37,49 @@ public enum SidePanelMetrics: Sendable {
 public enum SidePanelLayoutMode: String, CaseIterable, Codable, Hashable, Sendable {
     /// Feature off or panel closed: `0pt` width, independent `PrismCefHostHandle` physically destroyed.
     case disabled
-    /// Collapsed to a `6pt` right-edge reveal strip while preserving live side-panel session.
+    /// Hidden while preserving the live side-panel session: strictly `0pt` width with zero residual edge strip.
     case collapsedEdge
-    /// Showing the `44pt` right-docked shortcut rail without the expanded content pane.
+    /// Showing the `44pt` right-docked shortcut rail with the content pane collapsed (`<` expand button).
     case railOnly
-    /// Showing both the `44pt` rail and the resizable `280...640pt` independent web content pane.
+    /// Showing both the `44pt` rail and the resizable `280...640pt` content pane (`>` collapse button).
     case expanded
+
+    /// Semantic alias for the `0pt` fully hidden mode (zero edge strip, zero border line).
+    public static var hidden: SidePanelLayoutMode {
+        .collapsedEdge
+    }
 
     /// Returns the total horizontal width occupied by the side panel for this layout mode.
     public func totalWidth(contentWidth: CGFloat) -> CGFloat {
         switch self {
-        case .disabled:
+        case .disabled, .collapsedEdge:
             return SidePanelMetrics.disabledWidth
-        case .collapsedEdge:
-            return SidePanelMetrics.collapsedEdgeWidth
         case .railOnly:
             return SidePanelMetrics.railWidth
         case .expanded:
             return SidePanelMetrics.railWidth + SidePanelMetrics.clampedContentWidth(contentWidth)
         }
+    }
+}
+
+/// Active content source displayed inside the expanded Side Panel content pane.
+public enum SidePanelContentKind: String, Codable, Hashable, Sendable {
+    /// Independent CEF `@sidepanel` webpage container (`webContentHostSlot`).
+    case web
+    /// Native AppKit / SwiftUI custom sidebar panel slot (e.g. Ora AI).
+    case oraAI
+}
+
+/// Lightweight snapshot of the active main browser tab used when pinning it into the 44px Side Panel Rail.
+public struct SidePanelMainTabSnapshot: Equatable, Hashable, Sendable {
+    public let title: String
+    public let url: String
+    public let faviconURL: String?
+
+    public init(title: String, url: String, faviconURL: String? = nil) {
+        self.title = title
+        self.url = url
+        self.faviconURL = faviconURL
     }
 }
 
@@ -66,52 +92,44 @@ public struct SidePanelPinnedApp: Identifiable, Codable, Hashable, Sendable {
     public var url: String
     public var symbolName: String
     public let isBuiltIn: Bool
+    public var faviconURL: String?
 
     public init(
         id: String,
         title: String,
         url: String,
         symbolName: String,
-        isBuiltIn: Bool = false
+        isBuiltIn: Bool = false,
+        faviconURL: String? = nil
     ) {
         self.id = id
         self.title = title
         self.url = AddressBarInputResolver.resolve(url)
         self.symbolName = symbolName
         self.isBuiltIn = isBuiltIn
+        let trimmedFavicon = faviconURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.faviconURL = (trimmedFavicon?.isEmpty == false) ? trimmedFavicon : nil
     }
 
-    /// Default built-in side-panel companion web apps (ChatGPT, Claude, Notes).
-    public static let defaultBuiltInApps: [SidePanelPinnedApp] = [
-        SidePanelPinnedApp(
-            id: "builtin.chatgpt",
-            title: "ChatGPT",
-            url: "https://chatgpt.com",
-            symbolName: "bubble.left.and.text.bubble.right",
-            isBuiltIn: true
-        ),
-        SidePanelPinnedApp(
-            id: "builtin.claude",
-            title: "Claude",
-            url: "https://claude.ai",
-            symbolName: "sparkles",
-            isBuiltIn: true
-        ),
-        SidePanelPinnedApp(
-            id: "builtin.notes",
-            title: "Notes",
-            url: "https://www.notion.so",
-            symbolName: "note.text",
-            isBuiltIn: true
-        ),
+    /// Legacy built-in shortcut IDs removed in favor of a clean user-curated rail (`+` to pin tabs).
+    public static let legacyBuiltInAppIDs: Set<String> = [
+        "builtin.chatgpt",
+        "builtin.claude",
+        "builtin.notes",
+        "builtin.perplexity",
     ]
+
+    /// Default built-in side-panel shortcuts: intentionally empty so the 44px rail starts clean
+    /// with only Ora AI at the top and lets users pin websites via `+`.
+    public static let defaultBuiltInApps: [SidePanelPinnedApp] = []
 
     /// Creates a custom user-defined website shortcut with safe URL normalization.
     public static func custom(
         id: String = "custom.\(UUID().uuidString.lowercased())",
         title: String,
         url: String,
-        symbolName: String = "globe"
+        symbolName: String = "globe",
+        faviconURL: String? = nil
     ) -> SidePanelPinnedApp {
         let resolvedURL = AddressBarInputResolver.resolve(url)
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -123,8 +141,69 @@ public struct SidePanelPinnedApp: Identifiable, Codable, Hashable, Sendable {
             title: finalTitle,
             url: resolvedURL,
             symbolName: symbolName,
-            isBuiltIn: false
+            isBuiltIn: false,
+            faviconURL: faviconURL
         )
+    }
+}
+
+/// Lightweight `UserDefaults`-backed persistence helper for custom Side Panel pinned shortcuts.
+/// Stores strictly non-sensitive shortcut metadata (`id`, `title`, `url`, `symbolName`, `faviconURL`).
+public enum SidePanelPinnedAppsPersistence: Sendable {
+    public static let defaultStorageKey: String = "com.projectprism.browser.sidePanelPinnedApps.v1"
+
+    public static func migrationMarkerKey(for storageKey: String = defaultStorageKey) -> String {
+        "\(storageKey).migratedNoBuiltIns.v2"
+    }
+
+    public static func load(
+        from store: UserDefaults?,
+        key: String = defaultStorageKey
+    ) -> [SidePanelPinnedApp]? {
+        guard let store else {
+            return nil
+        }
+        let markerKey = migrationMarkerKey(for: key)
+        let hasMigrated = store.bool(forKey: markerKey)
+
+        guard let data = store.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([SidePanelPinnedApp].self, from: data)
+        else {
+            if !hasMigrated {
+                store.set(true, forKey: markerKey)
+            }
+            return nil
+        }
+
+        if !hasMigrated {
+            let filtered = decoded.filter { app in
+                !app.isBuiltIn && !SidePanelPinnedApp.legacyBuiltInAppIDs.contains(app.id)
+            }
+            save(filtered, to: store, key: key)
+            store.set(true, forKey: markerKey)
+            return filtered
+        }
+
+        return decoded
+    }
+
+    public static func save(
+        _ apps: [SidePanelPinnedApp],
+        to store: UserDefaults?,
+        key: String = defaultStorageKey
+    ) {
+        guard let store else { return }
+        guard let encoded = try? JSONEncoder().encode(apps) else { return }
+        store.set(encoded, forKey: key)
+        store.set(true, forKey: migrationMarkerKey(for: key))
+    }
+
+    public static func clear(
+        from store: UserDefaults?,
+        key: String = defaultStorageKey
+    ) {
+        store?.removeObject(forKey: key)
+        store?.removeObject(forKey: migrationMarkerKey(for: key))
     }
 }
 
@@ -191,15 +270,15 @@ public struct SidePanelState: Equatable, Sendable {
     public var isFeatureEnabled: Bool
     /// Logical layout mode independent of transient full-screen auto-hide.
     public var layoutMode: SidePanelLayoutMode
-    /// Expanded web content pane width in points (`280...640`).
+    /// Expanded content pane width in points (`280...640`).
     public var contentWidth: CGFloat
     /// Whether the owning macOS `NSWindow` is currently in native full-screen mode.
     public var isWindowFullScreen: Bool
     /// Whether a video (e.g., YouTube HTML5 player) is currently in full-screen mode.
     public var isVideoFullScreen: Bool
-    /// Active URL loaded in the independent `@sidepanel` host (`nil` when physically closed).
+    /// Active URL loaded in the independent `@sidepanel` host (`nil` when closed or reset).
     public var currentUrl: String?
-    /// Active page title displayed in the compact side-panel header.
+    /// Active page title for `@sidepanel`.
     public var currentTitle: String
     /// Whether AI agents and `prism-mcp` are permitted to read `@sidepanel`.
     public var isAiReadEnabled: Bool
@@ -217,6 +296,10 @@ public struct SidePanelState: Equatable, Sendable {
     public var isLoading: Bool
     /// User-visible error message when a navigation is blocked (e.g., Zero-AI domain or Taint).
     public var lastNavigationErrorMessage: String?
+    /// Active content source rendered inside the expanded pane (`.web` CEF host or `.oraAI` native slot).
+    public var activeContentKind: SidePanelContentKind
+    /// When `true`, the next open without an explicit URL resets the webpage to `https://www.google.com/`.
+    public var shouldResetToGoogleOnNextOpen: Bool
 
     public init(
         isFeatureEnabled: Bool = true,
@@ -234,7 +317,9 @@ public struct SidePanelState: Equatable, Sendable {
         canGoBack: Bool = false,
         canGoForward: Bool = false,
         isLoading: Bool = false,
-        lastNavigationErrorMessage: String? = nil
+        lastNavigationErrorMessage: String? = nil,
+        activeContentKind: SidePanelContentKind = .web,
+        shouldResetToGoogleOnNextOpen: Bool = false
     ) {
         self.isFeatureEnabled = isFeatureEnabled
         self.layoutMode = layoutMode
@@ -252,6 +337,8 @@ public struct SidePanelState: Equatable, Sendable {
         self.canGoForward = canGoForward
         self.isLoading = isLoading
         self.lastNavigationErrorMessage = lastNavigationErrorMessage
+        self.activeContentKind = activeContentKind
+        self.shouldResetToGoogleOnNextOpen = shouldResetToGoogleOnNextOpen
     }
 
     /// `true` whenever either macOS window full-screen or video (YouTube) full-screen is active.
@@ -259,9 +346,11 @@ public struct SidePanelState: Equatable, Sendable {
         isWindowFullScreen || isVideoFullScreen
     }
 
-    /// Whether the side panel view is visually presented to the user right now.
+    /// Whether the side panel occupies visible screen space (`railOnly` or `expanded`, non-fullscreen).
     public var isVisuallyVisible: Bool {
-        isFeatureEnabled && layoutMode != .disabled && !isAutoHiddenForFullScreen
+        isFeatureEnabled
+            && (layoutMode == .railOnly || layoutMode == .expanded)
+            && !isAutoHiddenForFullScreen
     }
 
     /// Effective layout mode actually rendered on screen after applying full-screen auto-hide.

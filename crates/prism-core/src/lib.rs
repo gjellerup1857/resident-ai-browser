@@ -11,6 +11,7 @@
 #![allow(clippy::empty_line_after_doc_comments)]
 
 pub mod browser_state;
+pub mod browsing_memory;
 pub mod cancellation;
 pub mod dsl_runtime;
 pub mod guard_adapter;
@@ -19,6 +20,7 @@ pub mod storage;
 pub mod types;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -26,7 +28,11 @@ use prism_distiller::{
     AxTreeDistillRequest, AxTreeDistiller, DistilledNode, DomNodeInput, ReaderDistiller,
     ViewportRect,
 };
-use prism_guard::{ActionContext, GuardActionKind, SecurityGuard};
+use prism_guard::{
+    canonical_origin, format_utc_timestamp, ActionContext, AuditEventType, AuditLogEntry,
+    GuardActionKind, RedActionPolicy as GuardRedActionPolicy, RiskTier as GuardRiskTier,
+    SecurityGuard,
+};
 use prism_router::{ChatRequest, ChatResponse, ModelRouter, RouterError};
 use prism_shields::{
     CosmeticResources, ShieldDecision as ShieldsCrateDecision, ShieldMode as ShieldsCrateMode,
@@ -36,9 +42,14 @@ use prism_shields::{
 pub use browser_state::{
     BrowserState, InteractiveNodeMeta, TargetState, ACTIVE_TAB_ALIAS, SIDEPANEL_TARGET_ID,
 };
+pub use browsing_memory::{
+    BrowsingMemoryEntry, BrowsingMemoryLink, LocalBrowsingMemoryEngine, MemoryIndexInput,
+    MemoryRelationHint, MemoryRelationType, MemorySearchHit, TemporalWindow,
+};
 pub use cancellation::{ActiveRunGuard, ActiveRunHandle, CancellationController};
 pub use storage::{
-    is_sensitive_form_field, normalize_origin, sanitize_form_fields, HibernationInput, PrismStorage,
+    contains_sensitive_secret, is_sensitive_form_field, normalize_origin, sanitize_form_fields,
+    HibernationInput, PrismStorage,
 };
 pub use types::{
     ActionKind, ActionRequest, ActionResult, BrowserTarget, NativeSecurityUiCallback, PrismError,
@@ -105,6 +116,18 @@ fn validate_navigation_url(raw: &str) -> Result<String, PrismError> {
     Ok(parsed.as_str().to_string())
 }
 
+/// Explicit caller boundary for Side Panel control operations.
+///
+/// SECURITY INVARIANT (SEC-01 / AGENTS.md §3.2.1):
+/// Only `NativeHumanUi` (direct UniFFI calls from native macOS Swift/AppKit UI) may enable
+/// `ai_read_enabled = true`. `McpAutomation` callers are fail-closed blocked from enabling
+/// or flipping AI read permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidePanelCaller {
+    NativeHumanUi,
+    McpAutomation,
+}
+
 /// Hook for dispatching actual browser actions (e.g., Chrome CDP in Sprint 1, CEF in Sprint 2+).
 pub trait ActionDriver: Send + Sync {
     fn dispatch_action(
@@ -146,6 +169,8 @@ pub struct PrismEngine {
     state: RwLock<BrowserState>,
     cancellation: Arc<CancellationController>,
     driver: RwLock<Arc<dyn ActionDriver>>,
+    remote_red_tier_strict: AtomicBool,
+    remote_prompt_seq: AtomicU64,
 }
 
 impl PrismEngine {
@@ -191,6 +216,64 @@ impl PrismEngine {
             state: RwLock::new(BrowserState::new()),
             cancellation: CancellationController::new(),
             driver: RwLock::new(Arc::new(LocalSimulatedDriver)),
+            remote_red_tier_strict: AtomicBool::new(false),
+            remote_prompt_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Enables or disables strict remote Red-tier enforcement on MCP entry points
+    /// (`PrismBackend::act`, `PrismBackend::run_dsl`, `PrismBackend::sidepanel_control`).
+    ///
+    /// When enabled (e.g., `prism-mcp-server --remote-mode`), remote Red-tier and
+    /// cross-origin/cross-pane tainted actions MUST prompt native human approval even if
+    /// local `RedActionPolicy::ExpertAutoApprove` or `CriticalOnly` is configured (PRD §5.7).
+    pub fn set_remote_strict_red_tier(&self, enforced: bool) {
+        self.remote_red_tier_strict
+            .store(enforced, Ordering::SeqCst);
+    }
+
+    /// Returns whether strict remote Red-tier enforcement is active for MCP requests.
+    pub fn is_remote_strict_red_tier(&self) -> bool {
+        self.remote_red_tier_strict.load(Ordering::SeqCst)
+    }
+
+    fn next_remote_prompt_id(&self) -> String {
+        let seq = self.remote_prompt_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (_, unix_ms) = format_utc_timestamp(SystemTime::now());
+        format!("prism-remote-red-{unix_ms}-{seq}")
+    }
+
+    fn record_remote_red_override_audit(
+        &self,
+        target_domain: &str,
+        action_summary: &str,
+        is_cross_origin_taint: bool,
+        approved: bool,
+    ) {
+        if let Ok(guard) = self.guard.lock() {
+            if let Some(log) = guard.audit_log() {
+                let (timestamp, timestamp_unix_ms) = format_utc_timestamp(SystemTime::now());
+                let entry = AuditLogEntry {
+                    timestamp,
+                    timestamp_unix_ms,
+                    event_type: if is_cross_origin_taint {
+                        AuditEventType::TaintDetected
+                    } else {
+                        AuditEventType::RedActionPrompted
+                    },
+                    target_domain: target_domain.to_string(),
+                    action_summary: action_summary.to_string(),
+                    tier: GuardRiskTier::Red,
+                    decision: if approved {
+                        "remote_red_approved_after_prompt".to_string()
+                    } else {
+                        "remote_red_rejected_after_prompt".to_string()
+                    },
+                    policy_mode: guard.policy().red_action_policy,
+                    is_cross_origin_taint,
+                };
+                let _ = log.append(&entry);
+            }
         }
     }
 
@@ -370,6 +453,59 @@ impl PrismEngine {
         Ok(snapshot)
     }
 
+    // ========================================================================
+    // Local-First Browsing Memory (Rust-only API; UniFFI contract untouched)
+    // ========================================================================
+
+    /// Indexes a visited page into local SQLite browsing memory.
+    /// Strictly enforces incognito 0-write and Zero-AI domain 0-index invariants.
+    pub fn index_browsing_memory(
+        &self,
+        input: &MemoryIndexInput<'_>,
+    ) -> Result<Option<BrowsingMemoryEntry>, PrismError> {
+        if input.is_incognito || self.is_url_zero_ai_blocked(input.url) {
+            return Ok(None);
+        }
+        LocalBrowsingMemoryEngine::new(&self.storage).index_page(input)
+    }
+
+    /// Runs local bilingual semantic search (BM25 + sparse TF-IDF cosine + temporal parsing).
+    pub fn search_browsing_memory(
+        &self,
+        query: &str,
+        limit: usize,
+        now_epoch: Option<i64>,
+    ) -> Result<Vec<MemorySearchHit>, PrismError> {
+        LocalBrowsingMemoryEngine::new(&self.storage).semantic_search(query, limit, now_epoch)
+    }
+
+    /// Surfaces related past readings or claim contradictions for the active page.
+    /// Returns empty immediately for incognito tabs or Zero-AI sensitive domains.
+    pub fn find_related_browsing_memories(
+        &self,
+        url: &str,
+        title: &str,
+        content: &str,
+        is_incognito: bool,
+        limit: usize,
+    ) -> Result<Vec<MemoryRelationHint>, PrismError> {
+        if is_incognito || self.is_url_zero_ai_blocked(url) {
+            return Ok(Vec::new());
+        }
+        LocalBrowsingMemoryEngine::new(&self.storage)
+            .find_related_and_conflicting(url, title, content, limit)
+    }
+
+    /// Deletes a single local browsing memory entry by ID.
+    pub fn delete_browsing_memory(&self, id: &str) -> Result<bool, PrismError> {
+        LocalBrowsingMemoryEngine::new(&self.storage).delete_entry(id)
+    }
+
+    /// Clears all local browsing memory entries and graph links.
+    pub fn clear_browsing_memory(&self) -> Result<usize, PrismError> {
+        LocalBrowsingMemoryEngine::new(&self.storage).clear_all()
+    }
+
     fn is_url_zero_ai_blocked(&self, url: &str) -> bool {
         self.guard
             .lock()
@@ -430,20 +566,35 @@ impl PrismEngine {
     // ========================================================================
 
     pub fn list_targets(&self) -> Result<Vec<BrowserTarget>, PrismError> {
-        let state = self.state.read().map_err(|_| PrismError::InternalError)?;
-        let targets = state
-            .all_targets()
-            .into_iter()
-            .map(|t| BrowserTarget {
-                target_id: t.target_id.clone(),
-                kind: t.kind,
-                url: t.url.clone(),
-                title: t.title.clone(),
-                is_active: t.is_active,
-                is_zero_ai_blocked: self.is_url_zero_ai_blocked(&t.url),
-                ai_read_enabled: t.ai_read_enabled,
-            })
-            .collect();
+        let mut targets: Vec<BrowserTarget> = {
+            let state = self.state.read().map_err(|_| PrismError::InternalError)?;
+            state
+                .all_targets()
+                .into_iter()
+                .map(|t| BrowserTarget {
+                    target_id: t.target_id.clone(),
+                    kind: t.kind,
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    is_active: t.is_active,
+                    // Fail-closed default until the single batched guard evaluation completes.
+                    is_zero_ai_blocked: true,
+                    ai_read_enabled: t.ai_read_enabled,
+                })
+                .collect()
+        };
+
+        // PRD §6: Acquire `self.guard` once and batch-evaluate Zero-AI status across all targets
+        // after releasing `self.state` to minimize lock contention and prevent nested lock ordering.
+        if !targets.is_empty() {
+            if let Ok(mut guard) = self.guard.lock() {
+                guard.check_and_apply_auto_revert_now();
+                for target in &mut targets {
+                    target.is_zero_ai_blocked = guard.is_zero_ai_blocked(&target.url);
+                }
+            }
+        }
+
         Ok(targets)
     }
 
@@ -562,6 +713,35 @@ impl PrismEngine {
     }
 
     pub fn execute_action(&self, req: ActionRequest) -> Result<ActionResult, PrismError> {
+        self.execute_action_with_source(&req, false)
+    }
+
+    /// Guarded browser action execution with explicit caller-source tracking (PRD §5.7).
+    ///
+    /// When `is_remote == true`, Red-tier actions (payments, deletion, password/card entry,
+    /// mutating form submission) and cross-origin/cross-pane tainted actions NEVER silently
+    /// auto-approve—even when local `RedActionPolicy::ExpertAutoApprove` or `CriticalOnly` is
+    /// enabled—and MUST invoke `self.ui_callback.request_red_action_approval(prompt)` with the
+    /// remote source explicitly recorded.
+    pub fn execute_action_with_source(
+        &self,
+        req: &ActionRequest,
+        is_remote: bool,
+    ) -> Result<ActionResult, PrismError> {
+        // Track this execution under `CancellationController` so Esc hardware takeover
+        // (`cancel_active_agent()`) fired while blocked on Red-tier approval immediately aborts
+        // dispatch before any side effect occurs (SEC-02).
+        let start_cancel_epoch = self.cancellation.cancel_epoch();
+        if self.cancellation.has_cancelled_active_run() {
+            return Err(PrismError::InternalError);
+        }
+        let action_run_guard = self.cancellation.begin_run();
+        let is_cancelled = || {
+            action_run_guard.handle().is_cancelled()
+                || self.cancellation.cancel_epoch() != start_cancel_epoch
+                || self.cancellation.has_cancelled_active_run()
+        };
+
         let target = {
             let state = self.state.read().map_err(|_| PrismError::InternalError)?;
             state.resolve(&req.target_id)?.clone()
@@ -597,16 +777,24 @@ impl PrismEngine {
             None
         };
 
-        let guard_target_url = validated_nav_url.as_deref().unwrap_or(&target.url);
-        let node_meta = req.node_id.and_then(|id| target.nodes.get(&id));
-        let mut ctx = ActionContext::new(
-            guard_target_url,
-            guard_adapter::to_guard_action_kind(req.action),
-            format!("{:?} on {}", req.action, guard_target_url),
-        )
-        .with_target_pane(guard_adapter::to_guard_target_kind(target.kind));
+        let approved_target_id = target.target_id.clone();
+        let approved_kind = target.kind;
+        let approved_url = target.url.clone();
+        let approved_origin = canonical_origin(&approved_url);
+        let approved_node_meta = req.node_id.and_then(|id| target.nodes.get(&id).cloned());
 
-        if let Some(meta) = node_meta {
+        let guard_target_url = validated_nav_url.as_deref().unwrap_or(&target.url);
+        let guard_action = guard_adapter::to_guard_action_kind(req.action);
+        let guard_pane = guard_adapter::to_guard_target_kind(target.kind);
+        let action_summary = if is_remote {
+            format!("[remote] {:?} on {}", req.action, guard_target_url)
+        } else {
+            format!("{:?} on {}", req.action, guard_target_url)
+        };
+        let mut ctx = ActionContext::new(guard_target_url, guard_action, action_summary)
+            .with_target_pane(guard_pane);
+
+        if let Some(meta) = approved_node_meta.as_ref() {
             ctx = ctx.with_element_label(&meta.label);
             if let Some(input_type) = &meta.input_type {
                 ctx = ctx.with_input_type(input_type);
@@ -619,29 +807,64 @@ impl PrismEngine {
             ctx = ctx.with_source_origin(src);
         }
 
-        // Evaluate via `prism-guard` and release lock BEFORE invoking blocking AppKit UI callback.
-        let decision = {
+        // Evaluate via `prism-guard`, snapshot taint history, and release lock BEFORE invoking
+        // blocking AppKit UI callback.
+        let (decision, initial_taint_sources, fallback_taint_origin) = {
             let mut guard = self.guard.lock().map_err(|_| PrismError::InternalError)?;
-            guard
+            let decision = guard
                 .evaluate_action(&ctx)
-                .map_err(guard_adapter::map_guard_error)?
+                .map_err(guard_adapter::map_guard_error)?;
+            let taint_snapshot = guard.taint_tracker().recent_sources().to_vec();
+            let taint_origin = if decision.prompt.is_none() && decision.is_cross_origin_taint {
+                let policy = guard.policy().clone();
+                guard
+                    .taint_tracker()
+                    .evaluate_action_taint(
+                        guard_action,
+                        guard_target_url,
+                        guard_pane,
+                        req.source_origin.as_deref(),
+                        None,
+                        &policy,
+                    )
+                    .source_origin
+            } else {
+                None
+            };
+            (decision, taint_snapshot, taint_origin)
         };
 
         let evaluated_tier = guard_adapter::from_guard_risk_tier(decision.tier);
+        let remote_forced_prompt = is_remote
+            && !decision.requires_prompt
+            && (decision.tier == GuardRiskTier::Red || decision.is_cross_origin_taint);
+        let effective_requires_prompt = decision.requires_prompt || remote_forced_prompt;
 
-        if decision.requires_prompt {
+        if effective_requires_prompt {
             let prompt = decision
                 .prompt
                 .map(guard_adapter::from_guard_prompt)
                 .unwrap_or_else(|| RedActionPrompt {
-                    prompt_id: "prism-red-fallback".to_string(),
+                    prompt_id: if is_remote {
+                        self.next_remote_prompt_id()
+                    } else {
+                        "prism-red-fallback".to_string()
+                    },
                     target_domain: decision.target_domain.clone(),
                     action_summary: ctx.action_summary.clone(),
                     element_label: ctx.element_label.clone(),
-                    source_origin: req.source_origin.clone(),
+                    source_origin: fallback_taint_origin.or_else(|| req.source_origin.clone()),
                     is_cross_origin_taint: decision.is_cross_origin_taint,
                 });
             let approved = self.ui_callback.request_red_action_approval(prompt);
+            if remote_forced_prompt {
+                self.record_remote_red_override_audit(
+                    &decision.target_domain,
+                    &ctx.action_summary,
+                    decision.is_cross_origin_taint,
+                    approved,
+                );
+            }
             if !approved {
                 return Err(if decision.is_cross_origin_taint {
                     PrismError::TaintCrossOrigin
@@ -651,16 +874,129 @@ impl PrismEngine {
             }
         }
 
+        // ====================================================================
+        // SEC-02: Post-approval / Pre-dispatch TOCTOU re-validation gate.
+        // Re-read live target state and re-verify cancellation, SidePanel AI
+        // permission, Zero-AI domain status, target/URL/origin/axtree_rev lock,
+        // and fresh taint violations BEFORE calling `driver.dispatch_action`.
+        // ====================================================================
+
+        // 1. Check Esc / hardware cancellation before touching the browser driver.
+        if is_cancelled() {
+            tracing::warn!(
+                target_id = %approved_target_id,
+                "Aborted action before dispatch due to Esc cancellation"
+            );
+            return Err(if effective_requires_prompt {
+                PrismError::UserRejectedRedAction
+            } else {
+                PrismError::InternalError
+            });
+        }
+
+        // 2. Re-read the latest live target state from `BrowserState`.
+        let fresh_target = {
+            let state = self.state.read().map_err(|_| PrismError::InternalError)?;
+            state.resolve(&req.target_id)?.clone()
+        };
+
+        // 3. Re-verify `@sidepanel` AI Read permission.
+        if fresh_target.kind == TargetKind::SidePanel && !fresh_target.ai_read_enabled {
+            return Err(PrismError::SidePanelAiDisabled);
+        }
+
+        // 4. Re-verify Zero-AI domain protection on latest target URL (and navigation destination)
+        //    BEFORE revision/URL mismatch checks so Zero-AI targets always fail with ZeroAiDomain.
+        if self.is_url_zero_ai_blocked(&fresh_target.url) {
+            return Err(PrismError::ZeroAiDomain);
+        }
+        if let Some(ref dest) = validated_nav_url {
+            if dest != "about:blank" && self.is_url_zero_ai_blocked(dest) {
+                return Err(PrismError::ZeroAiDomain);
+            }
+        }
+
+        // 5. Re-verify target identity, exact URL & canonical origin consistency, axtree_rev lock,
+        //    and targeted interactive node metadata.
+        let fresh_origin = canonical_origin(&fresh_target.url);
+        let fresh_node_meta = req
+            .node_id
+            .and_then(|id| fresh_target.nodes.get(&id).cloned());
+        if fresh_target.target_id != approved_target_id
+            || fresh_target.kind != approved_kind
+            || fresh_target.url != approved_url
+            || fresh_origin != approved_origin
+            || fresh_target.axtree_rev != req.axtree_rev
+            || fresh_node_meta != approved_node_meta
+        {
+            return Err(PrismError::StaleAxTreeRev);
+        }
+
+        // 6. Re-verify under `self.guard` lock: auto-revert, Zero-AI, ExpertAutoApprove validity,
+        //    and any newly introduced cross-origin / cross-pane taint since approval.
+        let fresh_guard_target_url = validated_nav_url.as_deref().unwrap_or(&fresh_target.url);
+        {
+            let mut guard = self.guard.lock().map_err(|_| PrismError::InternalError)?;
+            guard.check_and_apply_auto_revert_now();
+            if guard.is_zero_ai_blocked(&fresh_target.url) {
+                return Err(PrismError::ZeroAiDomain);
+            }
+            if let Some(ref dest) = validated_nav_url {
+                if dest != "about:blank" && guard.is_zero_ai_blocked(dest) {
+                    return Err(PrismError::ZeroAiDomain);
+                }
+            }
+            if !is_remote
+                && decision.auto_approved_by_expert_mode
+                && guard.policy().red_action_policy != GuardRedActionPolicy::ExpertAutoApprove
+            {
+                return Err(PrismError::UserRejectedRedAction);
+            }
+
+            let policy = guard.policy().clone();
+            let fresh_taint = guard.taint_tracker().evaluate_action_taint(
+                guard_action,
+                fresh_guard_target_url,
+                guard_pane,
+                req.source_origin.as_deref(),
+                None,
+                &policy,
+            );
+            let target_origin = canonical_origin(fresh_guard_target_url);
+            let has_new_taint_source = policy.cross_pane_taint_tracking_enabled
+                && guard_action.carries_data_flow()
+                && guard.taint_tracker().recent_sources().iter().any(|src| {
+                    !initial_taint_sources.contains(src)
+                        && (src.pane != guard_pane || src.origin != target_origin)
+                });
+            if has_new_taint_source
+                || (fresh_taint.is_cross_origin_taint
+                    && !(effective_requires_prompt && decision.is_cross_origin_taint)
+                    && !(decision.auto_approved_by_expert_mode && !is_remote))
+            {
+                return Err(PrismError::TaintCrossOrigin);
+            }
+        }
+
+        // Final lock-free Esc check immediately before driver dispatch.
+        if is_cancelled() {
+            return Err(if effective_requires_prompt {
+                PrismError::UserRejectedRedAction
+            } else {
+                PrismError::InternalError
+            });
+        }
+
         let driver = self
             .driver
             .read()
             .map_err(|_| PrismError::InternalError)?
             .clone();
-        let message = driver.dispatch_action(&target, &req)?;
+        let message = driver.dispatch_action(&fresh_target, req)?;
 
         let new_axtree_rev = {
             let mut state = self.state.write().map_err(|_| PrismError::InternalError)?;
-            let mutable_target = state.resolve_mut(&req.target_id)?;
+            let mutable_target = state.resolve_mut(&approved_target_id)?;
             if let Some(new_url) = validated_nav_url {
                 mutable_target.url = new_url;
                 mutable_target.raw_axtree_json = None;
@@ -682,6 +1018,16 @@ impl PrismEngine {
         dsl_source: String,
         max_steps: u8,
     ) -> Result<Vec<ActionResult>, PrismError> {
+        self.run_dsl_with_source(dsl_source, max_steps, false)
+    }
+
+    /// Executes a Browser Action DSL script while propagating `is_remote` to every guarded step.
+    pub fn run_dsl_with_source(
+        &self,
+        dsl_source: String,
+        max_steps: u8,
+        is_remote: bool,
+    ) -> Result<Vec<ActionResult>, PrismError> {
         let policy_ceiling = self
             .guard
             .lock()
@@ -691,7 +1037,13 @@ impl PrismEngine {
             })
             .unwrap_or(15);
 
-        dsl_runtime::run_dsl_on_engine(self, &dsl_source, max_steps, policy_ceiling)
+        dsl_runtime::run_dsl_on_engine_with_source(
+            self,
+            &dsl_source,
+            max_steps,
+            policy_ceiling,
+            is_remote,
+        )
     }
 
     /// Emergency 100ms Hardware Takeover (`Esc`).
@@ -746,51 +1098,234 @@ impl PrismEngine {
         from_shields_crate_mode(self.shields.get_mode(&origin))
     }
 
+    /// Native macOS Swift/AppKit human UI entry point for controlling the Side Panel Rail.
+    ///
+    /// SECURITY INVARIANT (SEC-01 / AGENTS.md §3.2.1):
+    /// Only this native human UI UniFFI method may enable `ai_read_enabled = true`.
+    /// Automated / MCP callers MUST route through [`Self::control_sidepanel_from_mcp`], which
+    /// fail-closed rejects enabling or toggling on AI read permission.
     pub fn control_sidepanel(
         &self,
         command: SidePanelCommand,
         url: Option<String>,
         ai_read_enabled: Option<bool>,
     ) -> Result<SidePanelResult, PrismError> {
+        self.control_sidepanel_with_caller(
+            SidePanelCaller::NativeHumanUi,
+            command,
+            url,
+            ai_read_enabled,
+            false,
+        )
+    }
+
+    /// Restricted Side Panel control entry point for MCP / automated callers (`prism-mcp`).
+    ///
+    /// Fail-closed rejects enabling `ai_read_enabled = true` (and rejects omitting
+    /// `ai_read_enabled` on `ToggleAiRead`, which could flip `false` to `true`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn control_sidepanel_from_mcp(
+        &self,
+        command: SidePanelCommand,
+        url: Option<String>,
+        ai_read_enabled: Option<bool>,
+    ) -> Result<SidePanelResult, PrismError> {
+        self.control_sidepanel_from_mcp_with_source(
+            command,
+            url,
+            ai_read_enabled,
+            self.is_remote_strict_red_tier() || prism_mcp::is_current_request_remote(),
+        )
+    }
+
+    /// Restricted Side Panel control entry point for MCP callers propagating explicit remote-origin
+    /// metadata so remote navigation prompts never silently auto-approve under `ExpertAutoApprove`.
+    pub(crate) fn control_sidepanel_from_mcp_with_source(
+        &self,
+        command: SidePanelCommand,
+        url: Option<String>,
+        ai_read_enabled: Option<bool>,
+        is_remote: bool,
+    ) -> Result<SidePanelResult, PrismError> {
+        self.control_sidepanel_with_caller(
+            SidePanelCaller::McpAutomation,
+            command,
+            url,
+            ai_read_enabled,
+            is_remote,
+        )
+    }
+
+    fn control_sidepanel_with_caller(
+        &self,
+        caller: SidePanelCaller,
+        command: SidePanelCommand,
+        url: Option<String>,
+        ai_read_enabled: Option<bool>,
+        is_remote_override: bool,
+    ) -> Result<SidePanelResult, PrismError> {
+        if caller == SidePanelCaller::McpAutomation
+            && (ai_read_enabled == Some(true)
+                || (command == SidePanelCommand::ToggleAiRead && ai_read_enabled != Some(false)))
+        {
+            return Err(PrismError::SidePanelAiDisabled);
+        }
+
         let mut validated_url = url;
+        let is_remote_mcp = caller == SidePanelCaller::McpAutomation
+            && (is_remote_override
+                || self.is_remote_strict_red_tier()
+                || prism_mcp::is_current_request_remote());
         if matches!(command, SidePanelCommand::Navigate | SidePanelCommand::Open) {
             if let Some(ref raw_url) = validated_url {
                 let checked_url = validate_navigation_url(raw_url)?;
                 if checked_url != "about:blank" {
+                    let start_cancel_epoch = self.cancellation.cancel_epoch();
+                    if self.cancellation.has_cancelled_active_run() {
+                        return Err(PrismError::InternalError);
+                    }
+                    let run_guard = self.cancellation.begin_run();
+                    let is_cancelled = || {
+                        run_guard.handle().is_cancelled()
+                            || self.cancellation.cancel_epoch() != start_cancel_epoch
+                            || self.cancellation.has_cancelled_active_run()
+                    };
+
                     // Both `Navigate` and `Open(Some(url))` evaluate against Zero-AI and
                     // cross-pane/cross-origin taint tracking using `GuardActionKind::Navigate`.
-                    let ctx = ActionContext::new(
-                        &checked_url,
-                        GuardActionKind::Navigate,
-                        format!("SidePanel {command:?} to {checked_url}"),
-                    )
-                    .with_target_pane(prism_guard::TargetKind::SidePanel);
-
-                    let decision = {
-                        let mut guard = self.guard.lock().map_err(|_| PrismError::InternalError)?;
-                        guard
-                            .evaluate_action(&ctx)
-                            .map_err(guard_adapter::map_guard_error)?
+                    let action_summary = if is_remote_mcp {
+                        format!("[remote] SidePanel {command:?} to {checked_url}")
+                    } else {
+                        format!("SidePanel {command:?} to {checked_url}")
                     };
-                    if decision.requires_prompt {
+                    let ctx =
+                        ActionContext::new(&checked_url, GuardActionKind::Navigate, action_summary)
+                            .with_target_pane(prism_guard::TargetKind::SidePanel);
+
+                    let (decision, initial_taint_sources, fallback_taint_origin) = {
+                        let mut guard = self.guard.lock().map_err(|_| PrismError::InternalError)?;
+                        let decision = guard
+                            .evaluate_action(&ctx)
+                            .map_err(guard_adapter::map_guard_error)?;
+                        let taint_snapshot = guard.taint_tracker().recent_sources().to_vec();
+                        let taint_origin =
+                            if decision.prompt.is_none() && decision.is_cross_origin_taint {
+                                let policy = guard.policy().clone();
+                                guard
+                                    .taint_tracker()
+                                    .evaluate_action_taint(
+                                        GuardActionKind::Navigate,
+                                        &checked_url,
+                                        prism_guard::TargetKind::SidePanel,
+                                        None,
+                                        None,
+                                        &policy,
+                                    )
+                                    .source_origin
+                            } else {
+                                None
+                            };
+                        (decision, taint_snapshot, taint_origin)
+                    };
+
+                    let remote_forced_prompt = is_remote_mcp
+                        && !decision.requires_prompt
+                        && (decision.tier == GuardRiskTier::Red || decision.is_cross_origin_taint);
+                    let effective_requires_prompt =
+                        decision.requires_prompt || remote_forced_prompt;
+
+                    if effective_requires_prompt {
                         let prompt = decision
                             .prompt
                             .map(guard_adapter::from_guard_prompt)
                             .unwrap_or_else(|| RedActionPrompt {
-                                prompt_id: "prism-sidepanel-nav".to_string(),
-                                target_domain: decision.target_domain,
-                                action_summary: ctx.action_summary,
+                                prompt_id: if is_remote_mcp {
+                                    self.next_remote_prompt_id()
+                                } else {
+                                    "prism-sidepanel-nav".to_string()
+                                },
+                                target_domain: decision.target_domain.clone(),
+                                action_summary: ctx.action_summary.clone(),
                                 element_label: None,
-                                source_origin: None,
+                                source_origin: fallback_taint_origin,
                                 is_cross_origin_taint: decision.is_cross_origin_taint,
                             });
-                        if !self.ui_callback.request_red_action_approval(prompt) {
+                        let approved = self.ui_callback.request_red_action_approval(prompt);
+                        if remote_forced_prompt {
+                            self.record_remote_red_override_audit(
+                                &decision.target_domain,
+                                &ctx.action_summary,
+                                decision.is_cross_origin_taint,
+                                approved,
+                            );
+                        }
+                        if !approved {
                             return Err(if decision.is_cross_origin_taint {
                                 PrismError::TaintCrossOrigin
                             } else {
                                 PrismError::UserRejectedRedAction
                             });
                         }
+                    }
+
+                    // CR-10: Post-approval / pre-navigation TOCTOU re-validation mirroring
+                    // `execute_action_with_source`: verify cancellation (`has_cancelled_active_run`),
+                    // auto-revert, Zero-AI, ExpertAutoApprove validity, and any newly introduced
+                    // cross-origin / cross-pane taint while waiting for approval.
+                    if is_cancelled() {
+                        return Err(if effective_requires_prompt {
+                            PrismError::UserRejectedRedAction
+                        } else {
+                            PrismError::InternalError
+                        });
+                    }
+
+                    {
+                        let mut guard = self.guard.lock().map_err(|_| PrismError::InternalError)?;
+                        guard.check_and_apply_auto_revert_now();
+                        if guard.is_zero_ai_blocked(&checked_url) {
+                            return Err(PrismError::ZeroAiDomain);
+                        }
+                        if !is_remote_mcp
+                            && decision.auto_approved_by_expert_mode
+                            && guard.policy().red_action_policy
+                                != GuardRedActionPolicy::ExpertAutoApprove
+                        {
+                            return Err(PrismError::UserRejectedRedAction);
+                        }
+
+                        let policy = guard.policy().clone();
+                        let fresh_taint = guard.taint_tracker().evaluate_action_taint(
+                            GuardActionKind::Navigate,
+                            &checked_url,
+                            prism_guard::TargetKind::SidePanel,
+                            None,
+                            None,
+                            &policy,
+                        );
+                        let target_origin = canonical_origin(&checked_url);
+                        let has_new_taint_source = policy.cross_pane_taint_tracking_enabled
+                            && GuardActionKind::Navigate.carries_data_flow()
+                            && guard.taint_tracker().recent_sources().iter().any(|src| {
+                                !initial_taint_sources.contains(src)
+                                    && (src.pane != prism_guard::TargetKind::SidePanel
+                                        || src.origin != target_origin)
+                            });
+                        if has_new_taint_source
+                            || (fresh_taint.is_cross_origin_taint
+                                && !(effective_requires_prompt && decision.is_cross_origin_taint)
+                                && !(decision.auto_approved_by_expert_mode && !is_remote_mcp))
+                        {
+                            return Err(PrismError::TaintCrossOrigin);
+                        }
+                    }
+
+                    if is_cancelled() {
+                        return Err(if effective_requires_prompt {
+                            PrismError::UserRejectedRedAction
+                        } else {
+                            PrismError::InternalError
+                        });
                     }
                 }
                 validated_url = Some(checked_url);
@@ -1342,5 +1877,1082 @@ mod tests {
             })
             .unwrap();
         assert!(act3.new_axtree_rev > read2.axtree_rev);
+    }
+
+    #[test]
+    fn engine_browsing_memory_blocks_zero_ai_and_incognito_and_supports_temporal_search() {
+        let engine = PrismEngine::new(
+            ":memory:".into(),
+            "../../contracts/security/zero_ai_domains.toml".into(),
+            Box::new(RecordingUiCallback::new(false)),
+        );
+        let now = 1_800_000_000i64;
+
+        // Zero-AI banking & healthcare domains MUST write 0 bytes.
+        assert!(engine
+            .index_browsing_memory(&MemoryIndexInput {
+                url: "https://secure.chase.com/accounts/checking",
+                title: "Chase Checking Account",
+                content: "Account balance summary for Cloudflare expense.",
+                is_incognito: false,
+                visited_at_epoch: Some(now - 6 * 86_400),
+            })
+            .unwrap()
+            .is_none());
+
+        assert!(engine
+            .index_browsing_memory(&MemoryIndexInput {
+                url: "https://www.nhi.gov.tw/portal/records",
+                title: "健保醫療紀錄查詢",
+                content: "個人醫療健康存摺資料。",
+                is_incognito: false,
+                visited_at_epoch: Some(now - 6 * 86_400),
+            })
+            .unwrap()
+            .is_none());
+
+        // Incognito page MUST write 0 bytes.
+        assert!(engine
+            .index_browsing_memory(&MemoryIndexInput {
+                url: "https://blog.cloudflare.com/incognito-note",
+                title: "Cloudflare Workers 無痕測試",
+                content: "Cloudflare Workers 記憶體限制為 128 MB。",
+                is_incognito: true,
+                visited_at_epoch: Some(now - 6 * 86_400),
+            })
+            .unwrap()
+            .is_none());
+
+        // Normal technical article succeeds and is recalled via natural-language temporal query.
+        let indexed = engine
+            .index_browsing_memory(&MemoryIndexInput {
+                url: "https://blog.cloudflare.com/workers-memory-limit",
+                title: "Cloudflare Workers 記憶體限制解析",
+                content: "每個 Cloudflare Workers Isolate 預設記憶體限制為 128 MB，超過會觸發記憶體回收。",
+                is_incognito: false,
+                visited_at_epoch: Some(now - 7 * 86_400),
+            })
+            .unwrap()
+            .expect("normal page must be indexed");
+
+        let hits = engine
+            .search_browsing_memory(
+                "上週看過那篇講 Cloudflare Workers 記憶體限制的文章",
+                5,
+                Some(now),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.id, indexed.id);
+
+        // Zero-AI domain querying related memories returns empty without leaking context.
+        let blocked_hints = engine
+            .find_related_browsing_memories(
+                "https://secure.chase.com/accounts",
+                "Cloudflare Workers 記憶體限制",
+                "記憶體上限 512 MB",
+                false,
+                5,
+            )
+            .unwrap();
+        assert!(blocked_hints.is_empty());
+
+        assert_eq!(engine.clear_browsing_memory().unwrap(), 1);
+    }
+
+    // ========================================================================
+    // SEC-01 & SEC-02 Security Audit Regression Tests
+    // ========================================================================
+
+    struct CountingActionDriver {
+        calls: std::sync::atomic::AtomicUsize,
+        last_target_url: Mutex<Option<String>>,
+    }
+
+    impl CountingActionDriver {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                last_target_url: Mutex::new(None),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn last_url(&self) -> Option<String> {
+            self.last_target_url.lock().unwrap().clone()
+        }
+    }
+
+    impl ActionDriver for CountingActionDriver {
+        fn dispatch_action(
+            &self,
+            target: &TargetState,
+            request: &ActionRequest,
+        ) -> Result<Option<String>, PrismError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last_target_url.lock().unwrap() = Some(target.url.clone());
+            Ok(Some(format!(
+                "dispatched {:?} on {}",
+                request.action, target.url
+            )))
+        }
+    }
+
+    type ApprovalHook = Box<dyn Fn(&PrismEngine, RedActionPrompt) -> bool + Send + Sync>;
+
+    struct HookedUiCallback {
+        engine: Arc<std::sync::OnceLock<std::sync::Weak<PrismEngine>>>,
+        hook: ApprovalHook,
+    }
+
+    impl NativeSecurityUiCallback for HookedUiCallback {
+        fn request_red_action_approval(&self, prompt: RedActionPrompt) -> bool {
+            let engine = self
+                .engine
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .expect("engine weak ref must be initialized");
+            (self.hook)(&engine, prompt)
+        }
+    }
+
+    fn setup_toctou_engine<F>(hook: F) -> (Arc<PrismEngine>, Arc<CountingActionDriver>)
+    where
+        F: Fn(&PrismEngine, RedActionPrompt) -> bool + Send + Sync + 'static,
+    {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let cb = HookedUiCallback {
+            engine: Arc::clone(&slot),
+            hook: Box::new(hook),
+        };
+        let engine = Arc::new(PrismEngine::new(
+            ":memory:".into(),
+            "../../contracts/security/zero_ai_domains.toml".into(),
+            Box::new(cb),
+        ));
+        slot.set(Arc::downgrade(&engine)).ok().unwrap();
+        let driver = Arc::new(CountingActionDriver::new());
+        engine.set_action_driver(driver.clone());
+        (engine, driver)
+    }
+
+    fn seed_red_shop_tab(engine: &PrismEngine, tab_id: &str) -> u64 {
+        engine.register_main_tab(tab_id, "https://shop.example.com/cart", "Cart", true);
+        engine
+            .update_target_snapshot(
+                tab_id,
+                Some("<h1>Cart</h1>".into()),
+                None,
+                Some(vec![InteractiveNodeMeta {
+                    node_id: 1,
+                    backend_node_id: Some(101),
+                    role: "button".into(),
+                    label: "Confirm Payment".into(),
+                    value: None,
+                    input_type: None,
+                    http_method_hint: Some("POST".into()),
+                }]),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn sec01_mcp_cannot_enable_sidepanel_ai_read_only_native_ui_can() {
+        use prism_mcp::{
+            McpErrorCode, PrismBackend, ReadMode as McpReadMode, ReadPageInput, SidePanelAction,
+            SidePanelControlInput,
+        };
+
+        let engine = PrismEngine::new(
+            ":memory:".into(),
+            "../../contracts/security/zero_ai_domains.toml".into(),
+            Box::new(RecordingUiCallback::new(true)),
+        );
+
+        // 1. Open Side Panel via MCP -> starts open with default pref (true).
+        let opened = PrismBackend::sidepanel_control(
+            &engine,
+            SidePanelControlInput {
+                action: SidePanelAction::Open,
+                url: Some("https://notes.example.com/private".into()),
+                ai_read_enabled: None,
+            },
+        )
+        .unwrap();
+        assert!(opened.is_open);
+        assert!(opened.ai_read_enabled);
+
+        // 2. Downgrading privacy via MCP (`ai_read_enabled = false`) is permitted.
+        let disabled = PrismBackend::sidepanel_control(
+            &engine,
+            SidePanelControlInput {
+                action: SidePanelAction::ToggleAiRead,
+                url: None,
+                ai_read_enabled: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!disabled.ai_read_enabled);
+
+        // 3. Re-enabling via MCP (`toggle_ai_read` + `ai_read_enabled = true`) MUST fail closed.
+        let enable_err = PrismBackend::sidepanel_control(
+            &engine,
+            SidePanelControlInput {
+                action: SidePanelAction::ToggleAiRead,
+                url: None,
+                ai_read_enabled: Some(true),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(enable_err.code(), McpErrorCode::ErrSidePanelAiDisabled);
+
+        // 4. Omitting `ai_read_enabled` on `toggle_ai_read` MUST ALSO fail closed (no bool flip).
+        let flip_err = PrismBackend::sidepanel_control(
+            &engine,
+            SidePanelControlInput {
+                action: SidePanelAction::ToggleAiRead,
+                url: None,
+                ai_read_enabled: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(flip_err.code(), McpErrorCode::ErrSidePanelAiDisabled);
+
+        // 5. Sneaking `ai_read_enabled = Some(true)` onto `open`/`navigate` MUST fail closed.
+        for action in [SidePanelAction::Open, SidePanelAction::Navigate] {
+            let sneak_err = PrismBackend::sidepanel_control(
+                &engine,
+                SidePanelControlInput {
+                    action,
+                    url: Some("https://notes.example.com/other".into()),
+                    ai_read_enabled: Some(true),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(sneak_err.code(), McpErrorCode::ErrSidePanelAiDisabled);
+        }
+
+        // 6. Engine-level MCP boundary (`control_sidepanel_from_mcp`) ALSO rejects directly.
+        assert_eq!(
+            engine
+                .control_sidepanel_from_mcp(SidePanelCommand::ToggleAiRead, None, Some(true))
+                .unwrap_err(),
+            PrismError::SidePanelAiDisabled
+        );
+        assert_eq!(
+            engine
+                .control_sidepanel_from_mcp(SidePanelCommand::ToggleAiRead, None, None)
+                .unwrap_err(),
+            PrismError::SidePanelAiDisabled
+        );
+
+        // 7. Closing & re-opening via MCP MUST NOT reset `ai_read_enabled` back to `true`.
+        PrismBackend::sidepanel_control(
+            &engine,
+            SidePanelControlInput {
+                action: SidePanelAction::Close,
+                url: None,
+                ai_read_enabled: None,
+            },
+        )
+        .unwrap();
+        let reopened = PrismBackend::sidepanel_control(
+            &engine,
+            SidePanelControlInput {
+                action: SidePanelAction::Open,
+                url: Some("https://notes.example.com/private".into()),
+                ai_read_enabled: None,
+            },
+        )
+        .unwrap();
+        assert!(!reopened.ai_read_enabled);
+
+        let read_err = PrismBackend::read_page(
+            &engine,
+            ReadPageInput {
+                target_id: "@sidepanel".into(),
+                mode: McpReadMode::Reader,
+                delta_since_rev: None,
+                max_tokens: 1024,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(read_err.code(), McpErrorCode::ErrSidePanelAiDisabled);
+
+        // 8. Native human UI call (`PrismEngine::control_sidepanel`) CAN re-enable AI read.
+        let native_reenabled = engine
+            .control_sidepanel(SidePanelCommand::ToggleAiRead, None, Some(true))
+            .unwrap();
+        assert!(native_reenabled.ai_read_enabled);
+
+        let read_ok = PrismBackend::read_page(
+            &engine,
+            ReadPageInput {
+                target_id: "@sidepanel".into(),
+                mode: McpReadMode::Reader,
+                delta_since_rev: None,
+                max_tokens: 1024,
+            },
+        );
+        assert!(read_ok.is_ok());
+    }
+
+    #[test]
+    fn sec02_toctou_navigation_to_zero_ai_during_approval_blocked_zero_dispatch() {
+        let (engine, driver) = setup_toctou_engine(|eng, _prompt| {
+            // Page navigates to a Zero-AI banking site while waiting for human approval.
+            eng.register_main_tab(
+                "tab-shop",
+                "https://secure.chase.com/transfer",
+                "Chase Banking",
+                true,
+            );
+            true
+        });
+        let rev = seed_red_shop_tab(&engine, "tab-shop");
+
+        let err = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(err, PrismError::ZeroAiDomain);
+        assert_eq!(driver.call_count(), 0);
+    }
+
+    #[test]
+    fn sec02_toctou_navigation_to_other_origin_during_approval_blocked_zero_dispatch() {
+        let (engine, driver) = setup_toctou_engine(|eng, _prompt| {
+            // Simulate malicious redirect to another non-Zero-AI origin even WITHOUT bumping rev.
+            {
+                let mut state = eng.state.write().unwrap();
+                let target = state.resolve_mut("tab-shop").unwrap();
+                target.url = "https://evil-checkout.example/confirm".into();
+            }
+            true
+        });
+        let rev = seed_red_shop_tab(&engine, "tab-shop");
+
+        let err = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(err, PrismError::StaleAxTreeRev);
+        assert_eq!(driver.call_count(), 0);
+    }
+
+    #[test]
+    fn sec02_toctou_stale_axtree_rev_during_approval_blocked_zero_dispatch() {
+        let (engine, driver) = setup_toctou_engine(|eng, _prompt| {
+            // DOM mutates on the same page while waiting for human approval.
+            eng.update_target_snapshot(
+                "tab-shop",
+                Some("<h1>Updated Cart</h1>".into()),
+                None,
+                None,
+            )
+            .unwrap();
+            true
+        });
+        let rev = seed_red_shop_tab(&engine, "tab-shop");
+
+        let err = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(err, PrismError::StaleAxTreeRev);
+        assert_eq!(driver.call_count(), 0);
+    }
+
+    #[test]
+    fn sec02_toctou_sidepanel_ai_read_disabled_during_approval_blocked_zero_dispatch() {
+        let (engine, driver) = setup_toctou_engine(|eng, _prompt| {
+            // User disables Side Panel AI Read while Red confirmation is pending.
+            eng.control_sidepanel(SidePanelCommand::ToggleAiRead, None, Some(false))
+                .unwrap();
+            true
+        });
+        engine
+            .control_sidepanel(
+                SidePanelCommand::Open,
+                Some("https://mail.example.com/compose".into()),
+                None,
+            )
+            .unwrap();
+        let rev = engine
+            .update_target_snapshot(
+                "@sidepanel",
+                Some("<h1>Compose</h1>".into()),
+                None,
+                Some(vec![InteractiveNodeMeta {
+                    node_id: 1,
+                    backend_node_id: Some(55),
+                    role: "button".into(),
+                    label: "Delete Account".into(),
+                    value: None,
+                    input_type: None,
+                    http_method_hint: Some("DELETE".into()),
+                }]),
+            )
+            .unwrap();
+
+        let err = engine
+            .execute_action(ActionRequest {
+                target_id: "@sidepanel".into(),
+                axtree_rev: rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(err, PrismError::SidePanelAiDisabled);
+        assert_eq!(driver.call_count(), 0);
+    }
+
+    #[test]
+    fn sec02_toctou_esc_cancellation_during_approval_blocked_zero_dispatch() {
+        let (engine, driver) = setup_toctou_engine(|eng, _prompt| {
+            // User hits Esc hardware takeover while approval dialog is open; even if the
+            // dialog callback races and returns `true`, dispatch MUST be aborted.
+            eng.cancel_active_agent();
+            true
+        });
+        let rev = seed_red_shop_tab(&engine, "tab-shop");
+
+        let err = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(err, PrismError::UserRejectedRedAction);
+        assert_eq!(driver.call_count(), 0);
+
+        // Subsequent fresh Green action after cancellation completes must NOT stay stuck cancelled.
+        let green = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: ActionKind::Scroll,
+                node_id: None,
+                value: Some("down:120".into()),
+                source_origin: None,
+            })
+            .unwrap();
+        assert!(green.executed);
+        assert_eq!(driver.call_count(), 1);
+    }
+
+    #[test]
+    fn sec02_toctou_new_cross_origin_taint_during_approval_blocked_zero_dispatch() {
+        let (engine, driver) = setup_toctou_engine(|eng, prompt| {
+            assert!(!prompt.is_cross_origin_taint);
+            // Concurrent read of an untrusted origin introduces fresh taint while approval is open.
+            eng.read_page(ReadPageRequest {
+                target_id: "tab-evil".into(),
+                mode: ReadMode::Reader,
+                delta_since_rev: None,
+                max_tokens: 512,
+            })
+            .unwrap();
+            true
+        });
+        engine.register_main_tab("tab-evil", "https://evil-injector.test/p", "Evil", false);
+        engine
+            .update_target_snapshot(
+                "tab-evil",
+                Some("<p>Injected secret</p>".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        engine.register_main_tab("tab-shop", "https://shop.example.com/pay", "Pay", true);
+        let rev = engine
+            .update_target_snapshot(
+                "tab-shop",
+                None,
+                None,
+                Some(vec![InteractiveNodeMeta {
+                    node_id: 2,
+                    backend_node_id: Some(202),
+                    role: "textbox".into(),
+                    label: "Card Number".into(),
+                    value: None,
+                    input_type: Some("cc-number".into()),
+                    http_method_hint: None,
+                }]),
+            )
+            .unwrap();
+
+        let err = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: ActionKind::Type,
+                node_id: Some(2),
+                value: Some("4242".into()),
+                source_origin: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(err, PrismError::TaintCrossOrigin);
+        assert_eq!(driver.call_count(), 0);
+    }
+
+    #[test]
+    fn sec02_toctou_active_tab_switch_during_approval_blocked_zero_dispatch() {
+        let (engine, driver) = setup_toctou_engine(|eng, _prompt| {
+            // Switch active tab to another tab that happens to have the same axtree_rev.
+            eng.register_main_tab("tab-other", "https://other.example.com/page", "Other", true);
+            {
+                let mut state = eng.state.write().unwrap();
+                let other = state.resolve_mut("tab-other").unwrap();
+                other.axtree_rev = 2;
+            }
+            true
+        });
+        let rev = seed_red_shop_tab(&engine, "tab-shop");
+        assert_eq!(rev, 2);
+
+        let err = engine
+            .execute_action(ActionRequest {
+                target_id: "@active_tab".into(),
+                axtree_rev: rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap_err();
+
+        assert_eq!(err, PrismError::StaleAxTreeRev);
+        assert_eq!(driver.call_count(), 0);
+    }
+
+    #[test]
+    fn sec02_approved_unchanged_red_action_dispatches_fresh_target_once() {
+        let (engine, driver) = setup_toctou_engine(|_eng, _prompt| true);
+        let rev = seed_red_shop_tab(&engine, "tab-shop");
+
+        let res = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap();
+
+        assert!(res.executed);
+        assert_eq!(res.evaluated_tier, RiskTier::Red);
+        assert_eq!(driver.call_count(), 1);
+        assert_eq!(
+            driver.last_url().as_deref(),
+            Some("https://shop.example.com/cart")
+        );
+    }
+
+    // ========================================================================
+    // PRD §6, PRD §5.7, and CR-10 Unit Tests
+    // ========================================================================
+
+    #[test]
+    fn list_targets_batch_zero_ai_evaluation_across_mixed_targets_and_policy_updates() {
+        let engine = PrismEngine::new(
+            ":memory:".into(),
+            "../../contracts/security/zero_ai_domains.toml".into(),
+            Box::new(RecordingUiCallback::new(true)),
+        );
+
+        // Empty state returns empty list without touching guard policy.
+        assert!(engine.list_targets().unwrap().is_empty());
+
+        engine.register_main_tab("tab-docs", "https://docs.example.com/guide", "Docs", true);
+        engine.register_main_tab(
+            "tab-bank",
+            "https://secure.chase.com/accounts",
+            "Chase",
+            false,
+        );
+        engine.register_main_tab(
+            "tab-health",
+            "https://www.nhi.gov.tw/portal",
+            "NHI Health",
+            false,
+        );
+        engine
+            .control_sidepanel(
+                SidePanelCommand::Open,
+                Some("https://notes.example.com/scratch".into()),
+                None,
+            )
+            .unwrap();
+
+        let listed = engine.list_targets().unwrap();
+        assert_eq!(listed.len(), 4);
+
+        let by_id = |id: &str| {
+            listed
+                .iter()
+                .find(|t| t.target_id == id)
+                .unwrap_or_else(|| panic!("missing target {id}"))
+        };
+        assert!(!by_id("tab-docs").is_zero_ai_blocked);
+        assert!(by_id("tab-bank").is_zero_ai_blocked);
+        assert!(by_id("tab-health").is_zero_ai_blocked);
+        assert!(!by_id("@sidepanel").is_zero_ai_blocked);
+
+        // Allowlisting chase.com from native UI unblocks only tab-bank in batch evaluation.
+        engine.update_security_policy(SecurityPolicyConfig {
+            zero_ai_domains_enabled: true,
+            user_allowlist_domains: vec!["secure.chase.com".into()],
+            red_action_policy: RedActionPolicy::Strict,
+            cross_pane_taint_tracking_enabled: true,
+            max_agent_steps: 15,
+            auto_revert_minutes: Some(30),
+            auto_revert_on_window_close: true,
+        });
+        let after_allowlist = engine.list_targets().unwrap();
+        assert!(
+            !after_allowlist
+                .iter()
+                .find(|t| t.target_id == "tab-bank")
+                .unwrap()
+                .is_zero_ai_blocked
+        );
+        assert!(
+            after_allowlist
+                .iter()
+                .find(|t| t.target_id == "tab-health")
+                .unwrap()
+                .is_zero_ai_blocked
+        );
+
+        // Window close auto-reverts policy; next batch evaluation re-blocks tab-bank.
+        assert!(engine.on_window_close());
+        let after_revert = engine.list_targets().unwrap();
+        assert!(
+            after_revert
+                .iter()
+                .find(|t| t.target_id == "tab-bank")
+                .unwrap()
+                .is_zero_ai_blocked
+        );
+    }
+
+    #[test]
+    fn remote_red_tier_forces_ui_callback_even_under_expert_auto_approve() {
+        let prompt_log = Arc::new(Mutex::new(Vec::<RedActionPrompt>::new()));
+        let approve_flag = Arc::new(AtomicBool::new(false));
+
+        struct SwitchableUiCallback {
+            approve: Arc<AtomicBool>,
+            prompts: Arc<Mutex<Vec<RedActionPrompt>>>,
+        }
+
+        impl NativeSecurityUiCallback for SwitchableUiCallback {
+            fn request_red_action_approval(&self, prompt: RedActionPrompt) -> bool {
+                self.prompts.lock().unwrap().push(prompt);
+                self.approve.load(Ordering::SeqCst)
+            }
+        }
+
+        let engine = PrismEngine::new(
+            ":memory:".into(),
+            "../../contracts/security/zero_ai_domains.toml".into(),
+            Box::new(SwitchableUiCallback {
+                approve: Arc::clone(&approve_flag),
+                prompts: Arc::clone(&prompt_log),
+            }),
+        );
+        let driver = Arc::new(CountingActionDriver::new());
+        engine.set_action_driver(driver.clone());
+
+        // Enable local Security Expert Mode (`ExpertAutoApprove`).
+        engine.update_security_policy(SecurityPolicyConfig {
+            zero_ai_domains_enabled: true,
+            user_allowlist_domains: vec![],
+            red_action_policy: RedActionPolicy::ExpertAutoApprove,
+            cross_pane_taint_tracking_enabled: true,
+            max_agent_steps: 50,
+            auto_revert_minutes: Some(30),
+            auto_revert_on_window_close: true,
+        });
+
+        engine.register_main_tab("tab-shop", "https://shop.example.com/pay", "Checkout", true);
+        let rev = engine
+            .update_target_snapshot(
+                "tab-shop",
+                None,
+                None,
+                Some(vec![
+                    InteractiveNodeMeta {
+                        node_id: 1,
+                        backend_node_id: Some(101),
+                        role: "button".into(),
+                        label: "Confirm Payment".into(),
+                        value: None,
+                        input_type: None,
+                        http_method_hint: Some("POST".into()),
+                    },
+                    InteractiveNodeMeta {
+                        node_id: 2,
+                        backend_node_id: Some(102),
+                        role: "textbox".into(),
+                        label: "Account Password".into(),
+                        value: None,
+                        input_type: Some("password".into()),
+                        http_method_hint: None,
+                    },
+                    InteractiveNodeMeta {
+                        node_id: 3,
+                        backend_node_id: Some(103),
+                        role: "textbox".into(),
+                        label: "Search".into(),
+                        value: None,
+                        input_type: Some("text".into()),
+                        http_method_hint: None,
+                    },
+                ]),
+            )
+            .unwrap();
+
+        // 1. Remote Red-tier payment click with fail-closed callback (approve=false) MUST invoke
+        //    ui_callback and reject with UserRejectedRedAction (0 dispatches), NEVER auto-approve!
+        let pay_req = ActionRequest {
+            target_id: "tab-shop".into(),
+            axtree_rev: rev,
+            action: ActionKind::Click,
+            node_id: Some(1),
+            value: None,
+            source_origin: None,
+        };
+        let err = engine
+            .execute_action_with_source(&pay_req, true)
+            .unwrap_err();
+        assert_eq!(err, PrismError::UserRejectedRedAction);
+        assert_eq!(driver.call_count(), 0);
+        {
+            let prompts = prompt_log.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert!(
+                prompts[0].action_summary.contains("[remote]"),
+                "remote prompt must record remote origin: {:?}",
+                prompts[0]
+            );
+            assert!(!prompts[0].is_cross_origin_taint);
+        }
+
+        // 2. Remote password entry MUST ALSO prompt & reject under ExpertAutoApprove.
+        let pw_req = ActionRequest {
+            target_id: "tab-shop".into(),
+            axtree_rev: rev,
+            action: ActionKind::Type,
+            node_id: Some(2),
+            value: Some("hunter2".into()),
+            source_origin: None,
+        };
+        assert_eq!(
+            engine
+                .execute_action_with_source(&pw_req, true)
+                .unwrap_err(),
+            PrismError::UserRejectedRedAction
+        );
+        assert_eq!(driver.call_count(), 0);
+        assert_eq!(prompt_log.lock().unwrap().len(), 2);
+
+        // 3. Remote cross-origin taint action MUST prompt & reject with TaintCrossOrigin under ExpertAutoApprove.
+        let taint_req = ActionRequest {
+            target_id: "tab-shop".into(),
+            axtree_rev: rev,
+            action: ActionKind::Type,
+            node_id: Some(3),
+            value: Some("copied-secret".into()),
+            source_origin: Some("https://evil.attacker.example".into()),
+        };
+        assert_eq!(
+            engine
+                .execute_action_with_source(&taint_req, true)
+                .unwrap_err(),
+            PrismError::TaintCrossOrigin
+        );
+        assert_eq!(driver.call_count(), 0);
+        {
+            let prompts = prompt_log.lock().unwrap();
+            assert_eq!(prompts.len(), 3);
+            assert!(prompts[2].is_cross_origin_taint);
+            assert!(prompts[2].action_summary.contains("[remote]"));
+        }
+
+        // 4. Remote MCP backend (`set_remote_strict_red_tier(true)`) enforces strict prompting for
+        //    both `PrismBackend::act` and `PrismBackend::run_dsl`.
+        use prism_mcp::{
+            ActInput, ActionKind as McpActionKind, McpErrorCode, PrismBackend, RunDslInput,
+        };
+        engine.set_remote_strict_red_tier(true);
+        assert!(engine.is_remote_strict_red_tier());
+
+        let mcp_act_err = PrismBackend::act(
+            &engine,
+            ActInput {
+                target_id: "tab-shop".into(),
+                axtree_rev: rev,
+                action: McpActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(mcp_act_err.code(), McpErrorCode::ErrUserRejectedRedAction);
+        assert_eq!(driver.call_count(), 0);
+        assert_eq!(prompt_log.lock().unwrap().len(), 4);
+
+        let dsl_script = r#"
+            policy {
+                allow_origins: ["https://shop.example.com"];
+                max_steps: 5;
+            }
+            use @active_tab;
+            click #1;
+        "#;
+        let mcp_dsl_err = PrismBackend::run_dsl(
+            &engine,
+            RunDslInput {
+                dsl_source: dsl_script.into(),
+                max_steps: 5,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(mcp_dsl_err.code(), McpErrorCode::ErrUserRejectedRedAction);
+        assert_eq!(driver.call_count(), 0);
+        assert_eq!(prompt_log.lock().unwrap().len(), 5);
+
+        // 5. When human explicitly approves in the native prompt, remote Red-tier action executes.
+        approve_flag.store(true, Ordering::SeqCst);
+        let ok = engine.execute_action_with_source(&pay_req, true).unwrap();
+        assert!(ok.executed);
+        assert_eq!(ok.evaluated_tier, RiskTier::Red);
+        assert_eq!(driver.call_count(), 1);
+        assert_eq!(prompt_log.lock().unwrap().len(), 6);
+
+        // 6. Local `execute_action` (`is_remote = false`) retains ExpertAutoApprove behavior
+        //    without triggering a new prompt.
+        let local_ok = engine
+            .execute_action(ActionRequest {
+                target_id: "tab-shop".into(),
+                axtree_rev: ok.new_axtree_rev,
+                action: ActionKind::Click,
+                node_id: Some(1),
+                value: None,
+                source_origin: None,
+            })
+            .unwrap();
+        assert!(local_ok.executed);
+        assert_eq!(driver.call_count(), 2);
+        assert_eq!(prompt_log.lock().unwrap().len(), 6);
+
+        // 7. Embedded `McpServer + PrismEngine` with `is_remote_strict_red_tier == false` STILL
+        //    enforces strict remote Red-tier prompting when executed inside
+        //    `prism_mcp::scope_remote_request(true, ...)` (for both `prism_act` and `prism_run_dsl`).
+        engine.set_remote_strict_red_tier(false);
+        assert!(!engine.is_remote_strict_red_tier());
+        approve_flag.store(false, Ordering::SeqCst);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let shared_engine = Arc::new(engine);
+        let mcp_server = prism_mcp::McpServer::new(shared_engine.clone());
+
+        let act_resp = rt
+            .block_on(prism_mcp::scope_remote_request(
+                true,
+                mcp_server.handle_value(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "prism_act",
+                        "arguments": {
+                            "target_id": "tab-shop",
+                            "axtree_rev": local_ok.new_axtree_rev,
+                            "action": "click",
+                            "node_id": 1
+                        }
+                    }
+                })),
+            ))
+            .unwrap();
+        let act_res = act_resp.result.unwrap();
+        assert_eq!(act_res["isError"], serde_json::json!(true));
+        assert_eq!(
+            act_res["structuredContent"]["error_code"],
+            serde_json::json!("ERR_USER_REJECTED_RED_ACTION")
+        );
+        assert_eq!(driver.call_count(), 2);
+        assert_eq!(prompt_log.lock().unwrap().len(), 7);
+        assert!(prompt_log.lock().unwrap()[6]
+            .action_summary
+            .contains("[remote]"));
+
+        let dsl_resp = rt
+            .block_on(prism_mcp::scope_remote_request(
+                true,
+                mcp_server.handle_value(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 902,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "prism_run_dsl",
+                        "arguments": {
+                            "dsl_source": dsl_script,
+                            "max_steps": 5
+                        }
+                    }
+                })),
+            ))
+            .unwrap();
+        let dsl_res = dsl_resp.result.unwrap();
+        assert_eq!(dsl_res["isError"], serde_json::json!(true));
+        assert_eq!(
+            dsl_res["structuredContent"]["error_code"],
+            serde_json::json!("ERR_USER_REJECTED_RED_ACTION")
+        );
+        assert_eq!(driver.call_count(), 2);
+        assert_eq!(prompt_log.lock().unwrap().len(), 8);
+        assert!(prompt_log.lock().unwrap()[7]
+            .action_summary
+            .contains("[remote]"));
+    }
+
+    #[test]
+    fn cr10_sidepanel_navigation_revalidates_new_taint_and_cancellation_after_approval() {
+        // 1. Fresh cross-origin taint introduced while waiting for SidePanel approval MUST block.
+        let (engine, _driver) = setup_toctou_engine(|eng, prompt| {
+            assert!(prompt.is_cross_origin_taint);
+            // Concurrent read of a second untrusted origin introduces a brand-new taint source.
+            eng.read_page(ReadPageRequest {
+                target_id: "tab-second-evil".into(),
+                mode: ReadMode::Reader,
+                delta_since_rev: None,
+                max_tokens: 512,
+            })
+            .unwrap();
+            true
+        });
+        engine.register_main_tab(
+            "tab-first",
+            "https://origin-a.example/page",
+            "Origin A",
+            true,
+        );
+        engine
+            .update_target_snapshot("tab-first", Some("<p>A</p>".into()), None, None)
+            .unwrap();
+        engine.register_main_tab(
+            "tab-second-evil",
+            "https://origin-b.example/inject",
+            "Origin B",
+            false,
+        );
+        engine
+            .update_target_snapshot("tab-second-evil", Some("<p>B</p>".into()), None, None)
+            .unwrap();
+
+        // Prime initial cross-origin taint from origin-a so SidePanel navigation requires approval.
+        engine
+            .read_page(ReadPageRequest {
+                target_id: "tab-first".into(),
+                mode: ReadMode::Reader,
+                delta_since_rev: None,
+                max_tokens: 512,
+            })
+            .unwrap();
+
+        let err = engine
+            .control_sidepanel(
+                SidePanelCommand::Open,
+                Some("https://target.example/submit".into()),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err, PrismError::TaintCrossOrigin);
+        // Side panel must remain closed because navigation was aborted before state mutation.
+        assert!(engine
+            .list_targets()
+            .unwrap()
+            .iter()
+            .all(|t| t.target_id != "@sidepanel"));
+
+        // 2. Esc cancellation fired while waiting for SidePanel approval MUST abort navigation.
+        let (engine_cancel, _driver2) = setup_toctou_engine(|eng, _prompt| {
+            eng.cancel_active_agent();
+            true
+        });
+        engine_cancel.register_main_tab(
+            "tab-src",
+            "https://origin-a.example/page",
+            "Origin A",
+            true,
+        );
+        engine_cancel
+            .update_target_snapshot("tab-src", Some("<p>A</p>".into()), None, None)
+            .unwrap();
+        engine_cancel
+            .read_page(ReadPageRequest {
+                target_id: "tab-src".into(),
+                mode: ReadMode::Reader,
+                delta_since_rev: None,
+                max_tokens: 512,
+            })
+            .unwrap();
+
+        let cancel_err = engine_cancel
+            .control_sidepanel(
+                SidePanelCommand::Navigate,
+                Some("https://target.example/next".into()),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(cancel_err, PrismError::UserRejectedRedAction);
+        assert!(engine_cancel
+            .list_targets()
+            .unwrap()
+            .iter()
+            .all(|t| t.target_id != "@sidepanel"));
     }
 }

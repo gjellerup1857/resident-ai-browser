@@ -129,6 +129,22 @@ pub struct SidePanelControlInput {
     pub ai_read_enabled: Option<bool>,
 }
 
+impl SidePanelControlInput {
+    /// Fail-closed SEC-01 / CR-02 security invariant: MCP callers MUST NEVER enable Side Panel
+    /// AI reading (`ai_read_enabled == Some(true)`) or call `toggle_ai_read` without explicitly
+    /// passing `ai_read_enabled == Some(false)`. Enabling AI Read is strictly human UI-only.
+    pub fn ensure_mcp_allowed(&self) -> Result<(), McpBackendError> {
+        if self.ai_read_enabled == Some(true)
+            || (self.action == SidePanelAction::ToggleAiRead && self.ai_read_enabled != Some(false))
+        {
+            return Err(McpBackendError::sidepanel_ai_disabled(
+                "Enabling Side Panel AI read permission is restricted to native human UI (ERR_SIDEPANEL_AI_DISABLED)",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Output payload for `prism_sidepanel_control`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidePanelControlOutput {

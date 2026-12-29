@@ -1,14 +1,24 @@
 //! Semantic Reader Markdown distiller (`ReaderDistiller`).
 //!
-//! Converts raw HTML into clean, low-token Markdown by stripping scripts, styles, navigation,
-//! sidebars, footers, hidden elements, and ad/cookie containers while preserving semantic
-//! structure (headings, paragraphs, lists, blockquotes, links, code blocks, and tables)
-//! and optional `[來源 N]` citation anchors.
+//! Converts raw HTML into clean, low-token Markdown in a single streaming pass
+//! by skipping noise subtrees (`<script>`, `<style>`, `<noscript>`, `<svg>`,
+//! `<template>`, `<iframe>`, `<nav>`, `<aside>`, `<footer>`, and hidden/ad
+//! containers) via zero-allocation depth counting while preserving semantic
+//! structure (headings, paragraphs, lists, blockquotes, links, code blocks,
+//! and tables) and optional `[來源 N]` citation anchors.
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{clamp_max_tokens, DEFAULT_MAX_TOKENS};
 use crate::tokens::{estimate_tokens, truncate_to_tokens};
+
+/// Hard ceiling (4 MiB) on raw HTML bytes consumed by [`ReaderDistiller`].
+///
+/// Inputs exceeding this limit are safely truncated on a valid UTF-8 character
+/// boundary before parsing to prevent OOM and unbounded CPU usage.
+pub const MAX_READER_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Configuration options for [`ReaderDistiller`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +65,7 @@ pub struct ReaderOutput {
     pub estimated_tokens: u32,
     /// Estimated token count of the original raw HTML input.
     pub raw_estimated_tokens: u32,
-    /// Whether `markdown` was truncated to fit `max_tokens`.
+    /// Whether `markdown` was truncated to fit `max_tokens` or `MAX_READER_INPUT_BYTES`.
     pub truncated: bool,
     /// Source citation anchors present in the returned `markdown`.
     pub citations: Vec<SourceCitation>,
@@ -85,19 +95,24 @@ impl ReaderDistiller {
 
     /// Distills raw HTML with explicit [`ReaderOptions`].
     pub fn distill_with_options(&self, html: &str, options: &ReaderOptions) -> ReaderOutput {
-        let raw_estimated_tokens = estimate_tokens(html);
+        let (bounded_html, input_truncated) = truncate_utf8_bytes(html, MAX_READER_INPUT_BYTES);
+        let mut raw_estimated_tokens = estimate_tokens(bounded_html);
+        if input_truncated {
+            let skipped_bytes = html.len().saturating_sub(bounded_html.len());
+            let approx_skipped = u32::try_from(skipped_bytes / 4).unwrap_or(u32::MAX);
+            raw_estimated_tokens = raw_estimated_tokens.saturating_add(approx_skipped);
+        }
         let effective_max_tokens = clamp_max_tokens(options.max_tokens);
 
-        let tokens = tokenize_html(html);
         let mut builder = MarkdownBuilder::new(options.include_source_anchors);
-        builder.process_tokens(&tokens);
+        stream_html_into_builder(bounded_html, &mut builder);
         let (title, raw_markdown, mut citations) = builder.finish(options.fallback_title_heading);
 
-        let (markdown, estimated_tokens, truncated) =
+        let (markdown, estimated_tokens, token_truncated) =
             truncate_to_tokens(&raw_markdown, effective_max_tokens);
 
         // Keep only citations whose anchors survived truncation so metadata stays consistent.
-        if truncated && !citations.is_empty() {
+        if token_truncated && !citations.is_empty() {
             citations.retain(|c| markdown.contains(&c.anchor));
         }
 
@@ -106,39 +121,39 @@ impl ReaderDistiller {
             markdown,
             estimated_tokens,
             raw_estimated_tokens,
-            truncated,
+            truncated: token_truncated || input_truncated,
             citations,
         }
     }
 }
 
-// ============================================================================
-// Zero-dependency fault-tolerant streaming HTML tokenizer
-// ============================================================================
-
-#[derive(Debug, Clone)]
-enum HtmlToken {
-    StartTag {
-        name: String,
-        attrs: Vec<(String, String)>,
-        self_closing: bool,
-    },
-    EndTag {
-        name: String,
-    },
-    Text(String),
+/// Truncates `input` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
+/// Returns `(slice, was_truncated)`.
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
+    if input.len() <= max_bytes {
+        return (input, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&input[..end], true)
 }
+
+// ============================================================================
+// Single-pass zero-dependency streaming HTML scanner with depth-counted noise skip
+// ============================================================================
 
 const VOID_ELEMENTS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
 
-/// Elements whose interior must be skipped verbatim until the matching closing tag.
+/// Elements whose interior must be skipped verbatim via depth counting until the matching closing tag.
 const RAW_SKIP_ELEMENTS: &[&str] = &["script", "style", "noscript", "svg", "template", "iframe"];
 
-/// Structural noise containers stripped along with their entire subtree.
-const NOISE_CONTAINER_ELEMENTS: &[&str] = &["nav", "aside", "footer", "head"];
+/// Structural noise containers skipped along with their entire subtree in a single pass.
+const NOISE_CONTAINER_ELEMENTS: &[&str] = &["nav", "aside", "footer"];
 
 /// Exact token matches (split on whitespace, `-`, `_`) indicating ads, banners, or chrome noise.
 const NOISE_CLASS_ID_TOKENS: &[&str] = &[
@@ -176,7 +191,7 @@ const NOISE_CLASS_ID_TOKENS: &[&str] = &[
     "breadcrumbs",
 ];
 
-/// Compound substrings (hyphen/underscore bounded) indicating ad or chrome containers.
+/// Compound substrings (all lowercase ASCII containing `-`) indicating ad or chrome containers.
 const NOISE_COMPOUND_MARKERS: &[&str] = &[
     "ad-container",
     "ad-wrapper",
@@ -200,19 +215,92 @@ const NOISE_COMPOUND_MARKERS: &[&str] = &[
     "newsletter-signup",
 ];
 
-fn is_void_element(name: &str) -> bool {
-    VOID_ELEMENTS.contains(&name)
+#[inline]
+fn is_void_element(name_lower: &str) -> bool {
+    VOID_ELEMENTS.contains(&name_lower)
 }
 
-fn is_raw_skip_element(name: &str) -> bool {
-    RAW_SKIP_ELEMENTS.contains(&name)
+#[inline]
+fn is_void_element_icase(name: &str) -> bool {
+    VOID_ELEMENTS.iter().any(|v| name.eq_ignore_ascii_case(v))
 }
 
-fn tokenize_html(input: &str) -> Vec<HtmlToken> {
+#[inline]
+fn is_raw_skip_element(name_lower: &str) -> bool {
+    RAW_SKIP_ELEMENTS.contains(&name_lower)
+}
+
+#[inline]
+fn is_raw_skip_element_icase(name: &str) -> bool {
+    RAW_SKIP_ELEMENTS
+        .iter()
+        .any(|v| name.eq_ignore_ascii_case(v))
+}
+
+#[inline]
+fn is_structural_noise_element(name_lower: &str) -> bool {
+    NOISE_CONTAINER_ELEMENTS.contains(&name_lower)
+}
+
+/// Stack-allocated lowercase ASCII tag name buffer avoiding heap allocations for standard HTML tags.
+struct StackTagName {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackTagName {
+    #[inline]
+    fn from_ascii(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > 32 || !bytes.is_ascii() {
+            return None;
+        }
+        let mut buf = [0u8; 32];
+        for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        Some(Self {
+            buf,
+            len: bytes.len(),
+        })
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: `from_ascii` validates every byte is ASCII (hence valid UTF-8).
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+/// Extracts `(raw_tag_name, remaining_attrs, self_closing)` from the interior of `<...>`.
+#[inline]
+fn split_start_tag_header(raw: &str) -> (&str, &str, bool) {
+    let trimmed = raw.trim();
+    let self_closing = trimmed.ends_with('/');
+    let content = if self_closing {
+        trimmed[..trimmed.len() - 1].trim_end()
+    } else {
+        trimmed
+    };
+
+    let bytes = content.as_bytes();
+    let mut name_end = 0usize;
+    while name_end < bytes.len()
+        && !bytes[name_end].is_ascii_whitespace()
+        && bytes[name_end] != b'/'
+    {
+        name_end += 1;
+    }
+
+    (&content[..name_end], &content[name_end..], self_closing)
+}
+
+/// Single-pass streaming HTML parser that drives [`MarkdownBuilder`] directly without
+/// materializing an intermediate `Vec<HtmlToken>` and skips noise subtrees in `O(1)` space.
+fn stream_html_into_builder(input: &str, builder: &mut MarkdownBuilder) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
-    let mut out = Vec::new();
 
     while pos < len {
         if bytes[pos] == b'<' {
@@ -228,7 +316,9 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             // CDATA: <![CDATA[ ... ]]>
             if input[pos..].starts_with("<![CDATA[") {
                 if let Some(end) = input[pos + 9..].find("]]>") {
-                    out.push(HtmlToken::Text(input[pos + 9..pos + 9 + end].to_string()));
+                    if builder.should_emit_text() {
+                        builder.on_text(&input[pos + 9..pos + 9 + end]);
+                    }
                     pos = pos + 9 + end + 3;
                 } else {
                     break;
@@ -237,7 +327,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             }
             // DOCTYPE or processing instruction: <! ... > or <? ... >
             if pos + 1 < len && (bytes[pos + 1] == b'!' || bytes[pos + 1] == b'?') {
-                if let Some(end) = input[pos + 2..].find('>') {
+                if let Some(end) = bytes[pos + 2..].iter().position(|&b| b == b'>') {
                     pos = pos + 2 + end + 1;
                 } else {
                     break;
@@ -248,63 +338,140 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             // Closing tag: </name ...>
             if pos + 1 < len && bytes[pos + 1] == b'/' {
                 let tag_end = find_tag_end(input, pos + 2);
+                if tag_end == len {
+                    // Truncated incomplete closing tag at EOF.
+                    break;
+                }
                 let inner = input[pos + 2..tag_end].trim();
-                let name = inner
+                let raw_name = inner
                     .split(|c: char| c.is_ascii_whitespace() || c == '/')
                     .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !name.is_empty() {
-                    out.push(HtmlToken::EndTag { name });
+                    .unwrap_or("");
+                if let Some(lower_tag) = StackTagName::from_ascii(raw_name) {
+                    builder.on_end_tag(lower_tag.as_str());
+                } else if !raw_name.is_empty() {
+                    let owned = raw_name.to_ascii_lowercase();
+                    builder.on_end_tag(&owned);
                 }
-                pos = (tag_end + 1).min(len);
+                pos = tag_end + 1;
                 continue;
             }
 
             // Opening tag: must start with ASCII letter after `<`
             if pos + 1 < len && bytes[pos + 1].is_ascii_alphabetic() {
                 let tag_end = find_tag_end(input, pos + 1);
+                if tag_end == len {
+                    // Truncated incomplete opening tag at EOF: stop cleanly without emitting garbage.
+                    break;
+                }
                 let raw_tag = &input[pos + 1..tag_end];
-                let (name, attrs, self_closing) = parse_start_tag(raw_tag);
+                let (raw_name, raw_attrs, self_closing) = split_start_tag_header(raw_tag);
+                let after_tag = tag_end + 1;
 
-                if !name.is_empty() {
-                    let is_raw = is_raw_skip_element(&name);
-                    let effective_self_closing = self_closing || is_void_element(&name);
-
-                    if is_raw {
-                        pos = (tag_end + 1).min(len);
-                        if !effective_self_closing {
-                            pos = skip_until_closing_tag(input, pos, &name);
-                        }
-                        continue;
-                    }
-
-                    out.push(HtmlToken::StartTag {
-                        name,
-                        attrs,
-                        self_closing: effective_self_closing,
-                    });
+                if raw_name.is_empty() {
+                    pos = after_tag;
+                    continue;
                 }
 
-                pos = (tag_end + 1).min(len);
+                let stack_name = StackTagName::from_ascii(raw_name);
+                let owned_fallback;
+                let tag_lower: &str = match &stack_name {
+                    Some(st) => st.as_str(),
+                    None => {
+                        owned_fallback = raw_name.to_ascii_lowercase();
+                        &owned_fallback
+                    }
+                };
+
+                let effective_self_closing = self_closing || is_void_element(tag_lower);
+
+                // 1. Raw noise elements (`<script>`, `<style>`, `<noscript>`, `<svg>`, `<template>`, `<iframe>`):
+                // skip immediately via depth counting even inside `<head>`.
+                if is_raw_skip_element(tag_lower) {
+                    pos = if effective_self_closing {
+                        after_tag
+                    } else {
+                        skip_raw_subtree(input, after_tag, tag_lower)
+                    };
+                    continue;
+                }
+
+                // 2. Track `<title>` and `<head>` without parsing unneeded head metadata attributes.
+                if tag_lower == "title" {
+                    if !effective_self_closing {
+                        builder.in_title = true;
+                        builder.title_buf.clear();
+                    }
+                    pos = after_tag;
+                    continue;
+                }
+                if tag_lower == "head" {
+                    if !effective_self_closing {
+                        builder.in_head = true;
+                    }
+                    pos = after_tag;
+                    continue;
+                }
+                if builder.in_head || builder.in_title {
+                    pos = after_tag;
+                    continue;
+                }
+
+                // 3. Structural noise containers (`<nav>`, `<aside>`, `<footer>`):
+                // skip entire subtree via depth counting without parsing inner tags or attributes.
+                if is_structural_noise_element(tag_lower) {
+                    pos = if effective_self_closing {
+                        after_tag
+                    } else {
+                        skip_element_subtree(input, after_tag, tag_lower)
+                    };
+                    continue;
+                }
+
+                // 4. Scan only security/noise/semantic attributes on demand (zero-alloc common path).
+                let need_href = tag_lower == "a";
+                let need_code_class = builder.in_pre && tag_lower == "code";
+                let scanned = scan_start_tag_attrs(raw_attrs, need_href, need_code_class);
+
+                let is_banner_header = tag_lower == "header"
+                    && builder.article_depth == 0
+                    && scanned.role_is_banner_or_nav;
+
+                if scanned.is_noise || is_banner_header {
+                    pos = if effective_self_closing {
+                        after_tag
+                    } else {
+                        skip_element_subtree(input, after_tag, raw_name)
+                    };
+                    continue;
+                }
+
+                builder.on_start_tag(tag_lower, &scanned, effective_self_closing);
+                pos = after_tag;
                 continue;
             }
 
             // Lone `<` not starting a tag: treat as literal text.
-            out.push(HtmlToken::Text("<".to_string()));
+            if builder.should_emit_text() {
+                builder.on_text("<");
+            }
             pos += 1;
         } else {
-            let start = pos;
-            while pos < len && bytes[pos] != b'<' {
-                pos += 1;
+            let next_lt = bytes[pos..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map(|rel| pos + rel)
+                .unwrap_or(len);
+            if next_lt > pos && builder.should_emit_text() {
+                let decoded = decode_html_entities(&input[pos..next_lt]);
+                builder.on_text(decoded.as_ref());
             }
-            if pos > start {
-                out.push(HtmlToken::Text(decode_html_entities(&input[start..pos])));
-            }
+            pos = next_lt;
         }
     }
 
-    out
+    builder.flush_paragraph();
+    builder.flush_list_block();
 }
 
 /// Finds the index of the closing `>` of a tag, respecting single and double quoted attribute values.
@@ -335,78 +502,207 @@ fn find_tag_end(input: &str, mut pos: usize) -> usize {
     len
 }
 
-/// Skips raw element contents (`<script>`, `<style>`, `<svg>`, etc.) until matching `</tag_name>`.
-fn skip_until_closing_tag(input: &str, start: usize, tag_name: &str) -> usize {
+/// Skips raw/opaque noise element contents (`<script>`, `<style>`, `<noscript>`, `<svg>`,
+/// `<template>`, `<iframe>`) in a single byte scan with nesting depth counting until the
+/// matching `</tag_name>`.
+fn skip_raw_subtree(input: &str, start: usize, tag_name: &str) -> usize {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos = start;
-    let mut nesting = 1usize;
+    let mut depth = 1usize;
     let tag_bytes = tag_name.as_bytes();
     let tag_len = tag_bytes.len();
 
     while pos < len {
-        if bytes[pos] == b'<' {
-            // Check closing tag `</tag_name`
-            if pos + 2 + tag_len <= len
-                && bytes[pos + 1] == b'/'
-                && bytes[pos + 2..pos + 2 + tag_len].eq_ignore_ascii_case(tag_bytes)
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            return len;
+        };
+        pos += rel;
+
+        // Check closing tag `</tag_name...>`
+        if pos + 2 + tag_len <= len
+            && bytes[pos + 1] == b'/'
+            && bytes[pos + 2..pos + 2 + tag_len].eq_ignore_ascii_case(tag_bytes)
+        {
+            let after = pos + 2 + tag_len;
+            if after == len
+                || bytes[after] == b'>'
+                || bytes[after].is_ascii_whitespace()
+                || bytes[after] == b'/'
             {
-                let after = pos + 2 + tag_len;
-                if after == len
-                    || bytes[after] == b'>'
-                    || bytes[after].is_ascii_whitespace()
-                    || bytes[after] == b'/'
-                {
-                    let end = find_tag_end(input, after);
-                    nesting -= 1;
-                    pos = (end + 1).min(len);
-                    if nesting == 0 {
-                        return pos;
-                    }
-                    continue;
+                let end = find_tag_end(input, after);
+                depth -= 1;
+                pos = (end + 1).min(len);
+                if depth == 0 {
+                    return pos;
                 }
-            }
-            // Handle nested `<svg>` inside `<svg>` or nested `<template>` inside `<template>`.
-            if matches!(tag_name, "svg" | "template" | "noscript")
-                && pos + 1 + tag_len <= len
-                && bytes[pos + 1..pos + 1 + tag_len].eq_ignore_ascii_case(tag_bytes)
-            {
-                let after = pos + 1 + tag_len;
-                if after < len && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace()) {
-                    let end = find_tag_end(input, after);
-                    let raw = input[pos + 1..end].trim_end();
-                    if !raw.ends_with('/') {
-                        nesting += 1;
-                    }
-                    pos = (end + 1).min(len);
-                    continue;
-                }
+                continue;
             }
         }
+
+        // Handle nested same-name opening tags (e.g., nested `<script>`, `<style>`, `<svg>`,
+        // `<noscript>`, `<template>`, `<iframe>`).
+        // For `<script>` and `<style>`, ignore quoted string literals such as
+        // `document.write('<script src="..."><\/script>')` or CSS `content: "<style>"`
+        // where the opening tag is immediately preceded by a quote delimiter.
+        if pos + 1 + tag_len <= len
+            && bytes[pos + 1..pos + 1 + tag_len].eq_ignore_ascii_case(tag_bytes)
+        {
+            let after = pos + 1 + tag_len;
+            if after < len
+                && (bytes[after] == b'>'
+                    || bytes[after].is_ascii_whitespace()
+                    || bytes[after] == b'/')
+            {
+                let is_quoted_script_or_style_literal = (tag_name.eq_ignore_ascii_case("script")
+                    || tag_name.eq_ignore_ascii_case("style"))
+                    && preceded_by_quote(bytes, start, pos);
+                let end = find_tag_end(input, after);
+                if !is_quoted_script_or_style_literal
+                    && end < len
+                    && !input[pos + 1..end].trim_end().ends_with('/')
+                {
+                    depth += 1;
+                }
+                pos = (end + 1).min(len);
+                continue;
+            }
+        }
+
         pos += 1;
     }
 
     len
 }
 
-fn parse_start_tag(raw: &str) -> (String, Vec<(String, String)>, bool) {
-    let trimmed = raw.trim();
-    let self_closing = trimmed.ends_with('/');
-    let content = if self_closing {
-        trimmed[..trimmed.len() - 1].trim_end()
-    } else {
-        trimmed
-    };
+/// Returns `true` if the nearest non-whitespace byte before `pos` (back to `lower_bound`)
+/// is a string quote delimiter (`"`, `'`, or `` ` ``).
+#[inline]
+fn preceded_by_quote(bytes: &[u8], lower_bound: usize, pos: usize) -> bool {
+    let mut i = pos;
+    while i > lower_bound {
+        i -= 1;
+        let b = bytes[i];
+        if !b.is_ascii_whitespace() {
+            return matches!(b, b'"' | b'\'' | b'`');
+        }
+    }
+    false
+}
 
-    let bytes = content.as_bytes();
+/// Skips an entire structural/ad/hidden noise element subtree (`<nav>`, `<footer>`, `<aside>`,
+/// `<div class="ad-container">`, etc.) in a single pass with zero heap allocations.
+///
+/// Tracks nesting depth of `target_tag`, while skipping HTML comments, CDATA, and nested raw
+/// noise elements (`<script>`, `<style>`, `<svg>`, etc.) so embedded closing tags inside
+/// scripts/comments cannot terminate the skip prematurely.
+fn skip_element_subtree(input: &str, start: usize, target_tag: &str) -> usize {
+    let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut pos = 0usize;
+    let mut pos = start;
+    let mut depth = 1usize;
 
-    while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/' {
+    while pos < len {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            return len;
+        };
+        pos += rel;
+
+        // Skip HTML comments inside noise subtrees.
+        if input[pos..].starts_with("<!--") {
+            if let Some(end) = input[pos + 4..].find("-->") {
+                pos = pos + 4 + end + 3;
+                continue;
+            }
+            return len;
+        }
+        // Skip CDATA inside noise subtrees.
+        if input[pos..].starts_with("<![CDATA[") {
+            if let Some(end) = input[pos + 9..].find("]]>") {
+                pos = pos + 9 + end + 3;
+                continue;
+            }
+            return len;
+        }
+        // Skip DOCTYPE / processing instruction.
+        if pos + 1 < len && (bytes[pos + 1] == b'!' || bytes[pos + 1] == b'?') {
+            if let Some(end) = bytes[pos + 2..].iter().position(|&b| b == b'>') {
+                pos = pos + 2 + end + 1;
+                continue;
+            }
+            return len;
+        }
+
+        // Closing tag: </name ...>
+        if pos + 1 < len && bytes[pos + 1] == b'/' {
+            let tag_end = find_tag_end(input, pos + 2);
+            let inner = input[pos + 2..tag_end].trim();
+            let close_name = inner
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            pos = (tag_end + 1).min(len);
+            if close_name.eq_ignore_ascii_case(target_tag) {
+                depth -= 1;
+                if depth == 0 {
+                    return pos;
+                }
+            }
+            continue;
+        }
+
+        // Opening tag: <name ...>
+        if pos + 1 < len && bytes[pos + 1].is_ascii_alphabetic() {
+            let tag_end = find_tag_end(input, pos + 1);
+            let raw_tag = &input[pos + 1..tag_end];
+            let (open_name, _, self_closing) = split_start_tag_header(raw_tag);
+            let after_tag = (tag_end + 1).min(len);
+
+            if is_raw_skip_element_icase(open_name) {
+                pos = if self_closing || tag_end == len {
+                    after_tag
+                } else {
+                    skip_raw_subtree(input, after_tag, open_name)
+                };
+                continue;
+            }
+
+            if open_name.eq_ignore_ascii_case(target_tag)
+                && !self_closing
+                && !is_void_element_icase(open_name)
+                && tag_end < len
+            {
+                depth += 1;
+            }
+            pos = after_tag;
+            continue;
+        }
+
         pos += 1;
     }
-    let name = content[..pos].to_ascii_lowercase();
-    let mut attrs = Vec::new();
+
+    len
+}
+
+/// Minimal semantic/noise attributes extracted in a single pass over a start tag's raw attribute slice.
+#[derive(Default)]
+struct ScannedTagAttrs<'a> {
+    is_noise: bool,
+    role_is_banner_or_nav: bool,
+    href: Option<Cow<'a, str>>,
+    code_class: Option<Cow<'a, str>>,
+}
+
+/// Scans start-tag attributes directly from `raw_attrs` without building a `Vec<(String, String)>`.
+fn scan_start_tag_attrs<'a>(
+    raw_attrs: &'a str,
+    capture_href: bool,
+    capture_code_class: bool,
+) -> ScannedTagAttrs<'a> {
+    let mut out = ScannedTagAttrs::default();
+    let bytes = raw_attrs.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
 
     while pos < len {
         while pos < len && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b'/') {
@@ -424,13 +720,13 @@ fn parse_start_tag(raw: &str) -> (String, Vec<(String, String)>, bool) {
         {
             pos += 1;
         }
-        let key = content[key_start..pos].to_ascii_lowercase();
+        let key = &raw_attrs[key_start..pos];
 
         while pos < len && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
 
-        let value = if pos < len && bytes[pos] == b'=' {
+        let raw_val: &'a str = if pos < len && bytes[pos] == b'=' {
             pos += 1;
             while pos < len && bytes[pos].is_ascii_whitespace() {
                 pos += 1;
@@ -442,7 +738,7 @@ fn parse_start_tag(raw: &str) -> (String, Vec<(String, String)>, bool) {
                 while pos < len && bytes[pos] != q {
                     pos += 1;
                 }
-                let val = decode_html_entities(&content[val_start..pos]);
+                let val = &raw_attrs[val_start..pos];
                 if pos < len {
                     pos += 1;
                 }
@@ -452,23 +748,98 @@ fn parse_start_tag(raw: &str) -> (String, Vec<(String, String)>, bool) {
                 while pos < len && !bytes[pos].is_ascii_whitespace() {
                     pos += 1;
                 }
-                decode_html_entities(&content[val_start..pos])
+                &raw_attrs[val_start..pos]
             }
         } else {
-            String::new()
+            ""
         };
 
-        if !key.is_empty() {
-            attrs.push((key, value));
+        if key.is_empty() {
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("hidden")
+            || key.eq_ignore_ascii_case("data-ad")
+            || key.eq_ignore_ascii_case("data-ad-slot")
+            || key.eq_ignore_ascii_case("data-ad-client")
+            || key.eq_ignore_ascii_case("data-ad-unit")
+            || key.eq_ignore_ascii_case("data-sponsored")
+        {
+            out.is_noise = true;
+            return out;
+        }
+
+        if key.eq_ignore_ascii_case("aria-hidden") {
+            let val = decode_html_entities(raw_val);
+            if val.eq_ignore_ascii_case("true") {
+                out.is_noise = true;
+                return out;
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("role") {
+            let val = decode_html_entities(raw_val);
+            let r = val.as_ref();
+            if r.eq_ignore_ascii_case("navigation")
+                || r.eq_ignore_ascii_case("complementary")
+                || r.eq_ignore_ascii_case("contentinfo")
+                || r.eq_ignore_ascii_case("search")
+            {
+                out.is_noise = true;
+                return out;
+            }
+            if r.eq_ignore_ascii_case("banner") {
+                out.role_is_banner_or_nav = true;
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("style") {
+            let val = decode_html_entities(raw_val);
+            if style_is_hidden(val.as_ref()) {
+                out.is_noise = true;
+                return out;
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("class") {
+            let val = decode_html_entities(raw_val);
+            if matches_noise_identifier(val.as_ref()) {
+                out.is_noise = true;
+                return out;
+            }
+            if capture_code_class && out.code_class.is_none() {
+                out.code_class = Some(val);
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("id")
+            || key.eq_ignore_ascii_case("data-testid")
+            || key.eq_ignore_ascii_case("data-component")
+        {
+            let val = decode_html_entities(raw_val);
+            if matches_noise_identifier(val.as_ref()) {
+                out.is_noise = true;
+                return out;
+            }
+            continue;
+        }
+
+        if capture_href && key.eq_ignore_ascii_case("href") && out.href.is_none() {
+            out.href = Some(decode_html_entities(raw_val));
         }
     }
 
-    (name, attrs, self_closing)
+    out
 }
 
-fn decode_html_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
+/// Zero-allocation HTML entity decoder returning `Cow::Borrowed` whenever no `&` is present.
+fn decode_html_entities(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'&') {
+        return Cow::Borrowed(s);
     }
 
     let mut out = String::with_capacity(s.len());
@@ -478,11 +849,10 @@ fn decode_html_entities(s: &str) -> String {
 
     while i < len {
         if bytes[i] == b'&' {
-            if let Some(semi_rel) = s[i + 1..].find(';') {
+            if let Some(semi_rel) = bytes[i + 1..].iter().position(|&b| b == b';') {
                 if semi_rel <= 12 {
                     let entity = &s[i + 1..i + 1 + semi_rel];
-                    if let Some(decoded) = decode_single_entity(entity) {
-                        out.push_str(decoded.as_str());
+                    if push_decoded_entity(entity, &mut out) {
                         i += semi_rel + 2;
                         continue;
                     }
@@ -494,22 +864,26 @@ fn decode_html_entities(s: &str) -> String {
         i += ch.len_utf8();
     }
 
-    out
+    Cow::Owned(out)
 }
 
-fn decode_single_entity(entity: &str) -> Option<String> {
+fn push_decoded_entity(entity: &str, out: &mut String) -> bool {
     if let Some(hex) = entity
         .strip_prefix("#x")
         .or_else(|| entity.strip_prefix("#X"))
     {
-        let code = u32::from_str_radix(hex, 16).ok()?;
-        let ch = char::from_u32(code)?;
-        return Some(ch.to_string());
+        if let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+            out.push(ch);
+            return true;
+        }
+        return false;
     }
     if let Some(dec) = entity.strip_prefix('#') {
-        let code = dec.parse::<u32>().ok()?;
-        let ch = char::from_u32(code)?;
-        return Some(ch.to_string());
+        if let Some(ch) = dec.parse::<u32>().ok().and_then(char::from_u32) {
+            out.push(ch);
+            return true;
+        }
+        return false;
     }
 
     let mapped = match entity {
@@ -533,104 +907,88 @@ fn decode_single_entity(entity: &str) -> Option<String> {
         "raquo" => "»",
         "middot" => "·",
         "bull" => "•",
-        _ => return None,
+        _ => return false,
     };
-    Some(mapped.to_string())
+    out.push_str(mapped);
+    true
 }
 
 // ============================================================================
-// Semantic Markdown builder with noise filtering & `[來源 N]` anchors
+// Zero-allocation noise & hidden style matchers
 // ============================================================================
 
-fn get_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    attrs
-        .iter()
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| v.as_str())
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower_ascii: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower_ascii.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn is_hidden_or_ad_element(tag: &str, attrs: &[(String, String)], inside_article: bool) -> bool {
-    // Structural noise tags (head is handled specially so <title> can still be read).
-    if NOISE_CONTAINER_ELEMENTS.contains(&tag) && tag != "head" {
+/// Checks whether `style` contains `needle_lower_ascii` once whitespace is ignored (case-insensitively),
+/// without allocating an intermediate compacted `String`.
+fn contains_compact_ascii_icase(style: &str, needle_lower_ascii: &[u8]) -> bool {
+    if needle_lower_ascii.is_empty() {
         return true;
     }
-
-    // Site-level header chrome outside article/main when explicitly marked banner/navigation.
-    if tag == "header" && !inside_article {
-        if let Some(role) = get_attr(attrs, "role") {
-            let role_l = role.to_ascii_lowercase();
-            if role_l == "banner" || role_l == "navigation" {
+    let first = needle_lower_ascii[0];
+    let mut iter = style.chars();
+    while let Some(ch) = iter.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch.is_ascii() && (ch as u8).to_ascii_lowercase() == first {
+            let mut probe = iter.clone();
+            let mut matched = true;
+            for &expected in &needle_lower_ascii[1..] {
+                let next_non_ws = probe.find(|c| !c.is_whitespace());
+                match next_non_ws {
+                    Some(c) if c.is_ascii() && (c as u8).to_ascii_lowercase() == expected => {}
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
                 return true;
             }
         }
     }
-
-    // Explicit ARIA / HTML hidden attributes.
-    if get_attr(attrs, "hidden").is_some() {
-        return true;
-    }
-    if get_attr(attrs, "aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
-        return true;
-    }
-    if let Some(role) = get_attr(attrs, "role") {
-        let role_l = role.to_ascii_lowercase();
-        if matches!(
-            role_l.as_str(),
-            "navigation" | "complementary" | "contentinfo" | "search"
-        ) {
-            return true;
-        }
-    }
-    if let Some(style) = get_attr(attrs, "style") {
-        let compact: String = style
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        if compact.contains("display:none") || compact.contains("visibility:hidden") {
-            return true;
-        }
-    }
-
-    // Data attributes explicitly marking advertisements.
-    for (k, v) in attrs {
-        if matches!(
-            k.as_str(),
-            "data-ad" | "data-ad-slot" | "data-ad-client" | "data-ad-unit" | "data-sponsored"
-        ) {
-            return true;
-        }
-        if (k == "data-testid" || k == "data-component") && matches_noise_identifier(v) {
-            return true;
-        }
-    }
-
-    // Check `class` and `id` with token-boundary awareness (avoids false positives like `header`, `loading`, `shadow`).
-    for attr_name in ["class", "id"] {
-        if let Some(val) = get_attr(attrs, attr_name) {
-            if matches_noise_identifier(val) {
-                return true;
-            }
-        }
-    }
-
     false
+}
+
+#[inline]
+fn style_is_hidden(style: &str) -> bool {
+    contains_compact_ascii_icase(style, b"display:none")
+        || contains_compact_ascii_icase(style, b"visibility:hidden")
 }
 
 fn matches_noise_identifier(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    for marker in NOISE_COMPOUND_MARKERS {
-        if lower.contains(marker) {
-            return true;
+    if raw.as_bytes().contains(&b'-') {
+        for marker in NOISE_COMPOUND_MARKERS {
+            if contains_ascii_icase(raw, marker) {
+                return true;
+            }
         }
     }
-    for word in lower.split(|c: char| c.is_ascii_whitespace() || c == '-' || c == '_') {
-        if !word.is_empty() && NOISE_CLASS_ID_TOKENS.contains(&word) {
+    for word in raw.split(|c: char| c.is_ascii_whitespace() || c == '-' || c == '_') {
+        if !word.is_empty()
+            && NOISE_CLASS_ID_TOKENS
+                .iter()
+                .any(|tok| word.eq_ignore_ascii_case(tok))
+        {
             return true;
         }
     }
     false
 }
+
+// ============================================================================
+// Semantic Markdown builder with `[來源 N]` anchors
+// ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListKind {
@@ -661,9 +1019,6 @@ struct MarkdownBuilder {
     title_buf: String,
     has_h1: bool,
     article_depth: usize,
-
-    // Subtree skip stack: tag name + depth counter
-    skip_stack: Vec<String>,
 
     // Active block buffers
     current_inline: String,
@@ -699,7 +1054,6 @@ impl MarkdownBuilder {
             title_buf: String::new(),
             has_h1: false,
             article_depth: 0,
-            skip_stack: Vec::new(),
             current_inline: String::new(),
             active_heading: None,
             blockquote_depth: 0,
@@ -715,58 +1069,12 @@ impl MarkdownBuilder {
         }
     }
 
-    fn process_tokens(&mut self, tokens: &[HtmlToken]) {
-        for tok in tokens {
-            match tok {
-                HtmlToken::StartTag {
-                    name,
-                    attrs,
-                    self_closing,
-                } => self.on_start_tag(name, attrs, *self_closing),
-                HtmlToken::EndTag { name } => self.on_end_tag(name),
-                HtmlToken::Text(text) => self.on_text(text),
-            }
-        }
-        self.flush_paragraph();
-        self.flush_list_block();
+    #[inline]
+    fn should_emit_text(&self) -> bool {
+        !self.in_head || self.in_title
     }
 
-    fn on_start_tag(&mut self, name: &str, attrs: &[(String, String)], self_closing: bool) {
-        // Track `<title>` regardless of whether `<head>` wrapper is present.
-        if name == "title" {
-            if !self_closing {
-                self.in_title = true;
-                self.title_buf.clear();
-            }
-            return;
-        }
-        // Track `<head>` so metadata isn't dumped into Markdown body.
-        if name == "head" {
-            if !self_closing {
-                self.in_head = true;
-            }
-            return;
-        }
-        if self.in_head || self.in_title {
-            return;
-        }
-
-        // If already inside a skipped noise subtree, maintain tag nesting.
-        if !self.skip_stack.is_empty() {
-            if !self_closing {
-                self.skip_stack.push(name.to_string());
-            }
-            return;
-        }
-
-        // Check whether this element starts a new noise/ad/hidden subtree.
-        if is_hidden_or_ad_element(name, attrs, self.article_depth > 0) {
-            if !self_closing {
-                self.skip_stack.push(name.to_string());
-            }
-            return;
-        }
-
+    fn on_start_tag(&mut self, name: &str, attrs: &ScannedTagAttrs<'_>, self_closing: bool) {
         if matches!(name, "article" | "main") && !self_closing {
             self.article_depth += 1;
         }
@@ -774,7 +1082,7 @@ impl MarkdownBuilder {
         // Inside `<pre>`, capture language class from `<code>` if present.
         if self.in_pre {
             if name == "code" {
-                if let Some(cls) = get_attr(attrs, "class") {
+                if let Some(cls) = attrs.code_class.as_deref() {
                     for part in cls.split_whitespace() {
                         if let Some(lang) = part
                             .strip_prefix("language-")
@@ -908,7 +1216,7 @@ impl MarkdownBuilder {
                 }
             }
             "a" if !self_closing => {
-                let href = get_attr(attrs, "href").unwrap_or("").trim().to_string();
+                let href = attrs.href.as_deref().unwrap_or("").trim().to_string();
                 self.link_stack.push((href, String::new()));
             }
             _ => {}
@@ -930,13 +1238,6 @@ impl MarkdownBuilder {
             return;
         }
         if self.in_head {
-            return;
-        }
-
-        if !self.skip_stack.is_empty() {
-            if let Some(pos) = self.skip_stack.iter().rposition(|t| t == name) {
-                self.skip_stack.truncate(pos);
-            }
             return;
         }
 
@@ -1079,9 +1380,6 @@ impl MarkdownBuilder {
             return;
         }
         if self.in_head {
-            return;
-        }
-        if !self.skip_stack.is_empty() {
             return;
         }
         if self.in_pre {
@@ -1239,14 +1537,26 @@ fn is_safe_markdown_href(href: &str) -> bool {
     if href.is_empty() || href.starts_with('#') {
         return false;
     }
-    let lower = href.to_ascii_lowercase();
-    !(lower.starts_with("javascript:")
-        || lower.starts_with("data:")
-        || lower.starts_with("vbscript:"))
+    let bytes = href.as_bytes();
+    !(bytes
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"javascript:"))
+        || bytes
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+        || bytes
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"vbscript:")))
 }
 
 fn normalize_whitespace(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    push_normalized_whitespace(s, &mut out);
+    out
+}
+
+fn push_normalized_whitespace(s: &str, out: &mut String) {
+    let start_len = out.len();
     let mut prev_ws = true;
     for ch in s.chars() {
         if ch.is_whitespace() {
@@ -1259,24 +1569,53 @@ fn normalize_whitespace(s: &str) -> String {
             prev_ws = false;
         }
     }
-    if out.ends_with(' ') {
+    if out.len() > start_len && out.ends_with(' ') {
         out.pop();
     }
-    out
 }
 
 fn clean_inline_markdown(s: &str) -> String {
-    let mut lines = Vec::new();
+    let mut out = String::with_capacity(s.len());
+    let mut line_buf = String::new();
+
     for raw_line in s.split('\n') {
-        let cleaned = normalize_whitespace(raw_line)
-            .replace("****", "")
-            .replace("``", "");
+        line_buf.clear();
+        push_normalized_whitespace(raw_line, &mut line_buf);
+
+        if line_buf.is_empty() {
+            continue;
+        }
+
+        let cleaned: Cow<'_, str> = if line_buf.contains("****") || line_buf.contains("``") {
+            let mut filtered = String::with_capacity(line_buf.len());
+            let bytes = line_buf.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"****") {
+                    i += 4;
+                } else if bytes[i..].starts_with(b"``") {
+                    i += 2;
+                } else {
+                    let ch = line_buf[i..].chars().next().unwrap();
+                    filtered.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            Cow::Owned(filtered)
+        } else {
+            Cow::Borrowed(line_buf.as_str())
+        };
+
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
         }
     }
-    lines.join("\n")
+
+    out
 }
 
 fn make_excerpt(source: &str, max_chars: usize) -> String {
@@ -1287,5 +1626,258 @@ fn make_excerpt(source: &str, max_chars: usize) -> String {
         format!("{excerpt}…")
     } else {
         excerpt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bytes_never_splits_multibyte_chars() {
+        // 3-byte CJK char ("臺" = 3 bytes) + 4-byte emoji ("🚀" = 4 bytes)
+        let sample = "A臺🚀B"; // bytes: [0]=A, [1..4]=臺, [4..8]=🚀, [8]=B (total 9)
+        assert_eq!(truncate_utf8_bytes(sample, 9), (sample, false));
+        assert_eq!(truncate_utf8_bytes(sample, 8), ("A臺🚀", true));
+        assert_eq!(truncate_utf8_bytes(sample, 7), ("A臺", true));
+        assert_eq!(truncate_utf8_bytes(sample, 5), ("A臺", true));
+        assert_eq!(truncate_utf8_bytes(sample, 4), ("A臺", true));
+        assert_eq!(truncate_utf8_bytes(sample, 3), ("A", true));
+        assert_eq!(truncate_utf8_bytes(sample, 2), ("A", true));
+        assert_eq!(truncate_utf8_bytes(sample, 1), ("A", true));
+        assert_eq!(truncate_utf8_bytes(sample, 0), ("", true));
+    }
+
+    #[test]
+    fn oversized_input_truncates_safely_at_utf8_char_boundary_without_panic() {
+        // Craft a > 4 MiB HTML document where MAX_READER_INPUT_BYTES lands mid-character
+        // inside a 3-byte Traditional Chinese character and a 4-byte emoji.
+        let prefix = "<!DOCTYPE html><html><head><title>超大繁體中文頁面測試</title></head><body><h1>主標題</h1><p>開頭精華內容必須保留，並且不能遺失語意。</p><p>";
+        let filler_unit = "繁體中文🚀測試內容"; // 4*3 + 4 + 4*3 = 28 bytes
+        let mut html = String::with_capacity(MAX_READER_INPUT_BYTES + 4096);
+        html.push_str(prefix);
+
+        // Align so byte offset MAX_READER_INPUT_BYTES falls strictly inside a multi-byte char.
+        while html.len() + filler_unit.len() < MAX_READER_INPUT_BYTES - 1 {
+            html.push_str(filler_unit);
+        }
+        // Push one more multi-byte char directly straddling MAX_READER_INPUT_BYTES.
+        while html.len() <= MAX_READER_INPUT_BYTES {
+            html.push('臺');
+        }
+        // Append trailing content well past the 4 MiB cap.
+        html.push_str("</p><p>TAIL_PAST_4MIB_MUST_NOT_APPEAR</p></body></html>");
+        assert!(html.len() > MAX_READER_INPUT_BYTES);
+        assert!(
+            !html.is_char_boundary(MAX_READER_INPUT_BYTES),
+            "test fixture must straddle a UTF-8 char boundary at MAX_READER_INPUT_BYTES"
+        );
+
+        let distiller = ReaderDistiller::new();
+        let out = distiller.distill(&html, 512);
+
+        assert!(out.truncated, "oversized input must be flagged truncated");
+        assert!(out.estimated_tokens <= 512);
+        assert_eq!(out.title.as_deref(), Some("超大繁體中文頁面測試"));
+        assert!(out.markdown.contains("# 主標題"));
+        assert!(out
+            .markdown
+            .contains("開頭精華內容必須保留，並且不能遺失語意。"));
+        assert!(!out.markdown.contains("TAIL_PAST_4MIB_MUST_NOT_APPEAR"));
+    }
+
+    #[test]
+    fn oversized_noise_heavy_input_sets_truncated_and_keeps_clean_markdown() {
+        // > 4 MiB dominated by `<script>`, `<svg>`, and `<nav>` noise, with a short real article.
+        let mut html = String::with_capacity(MAX_READER_INPUT_BYTES + 128 * 1024);
+        html.push_str("<html><head><title>效能與記憶體上限測試</title></head><body>");
+        html.push_str("<article><h1>核心正文</h1><p>這是一段簡短的繁體中文重點。</p></article>");
+
+        let noise_chunk = "<script>var payload = 'SCRIPT_NOISE_XYZ_1234567890';</script>\
+                           <svg><svg><path d='M0 0 L99 99'/></svg><text>SVG_NOISE_XYZ</text></svg>\
+                           <nav><a href='/x'>NAV_NOISE_XYZ</a></nav>";
+        while html.len() < MAX_READER_INPUT_BYTES + 64 * 1024 {
+            html.push_str(noise_chunk);
+        }
+        html.push_str("</body></html>");
+
+        let distiller = ReaderDistiller::new();
+        let out = distiller.distill(&html, 2048);
+
+        assert!(
+            out.truncated,
+            "input exceeding MAX_READER_INPUT_BYTES must report truncated=true even when distilled body is small"
+        );
+        assert!(out.markdown.contains("# 核心正文"));
+        assert!(out.markdown.contains("這是一段簡短的繁體中文重點。"));
+        assert!(!out.markdown.contains("SCRIPT_NOISE_XYZ"));
+        assert!(!out.markdown.contains("SVG_NOISE_XYZ"));
+        assert!(!out.markdown.contains("NAV_NOISE_XYZ"));
+    }
+
+    #[test]
+    fn nested_raw_and_structural_noise_subtrees_are_completely_skipped() {
+        let html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <title>多層巢狀雜訊過濾驗證</title>
+  <STYLE>
+    .outer { color: red; }
+    <style>.inner { display: block; }</style>
+    .after-inner-style { content: "STYLE_NESTED_LEAK"; }
+  </STYLE>
+  <SCRIPT type="text/javascript">
+    var a = 1;
+    <script>
+      var b = 2;
+      <script>var c = "DEEP_SCRIPT_LEAK";</script>
+      var mid = "MID_SCRIPT_LEAK";
+    </script>
+    var tail = "OUTER_SCRIPT_LEAK";
+  </SCRIPT>
+</head>
+<body>
+  <NAV>
+    <nav class="sub-nav"><a href="/a">INNER_NAV_LEAK</a></nav>
+    <script>var sneaky = "</nav>NAV_SCRIPT_ESCAPE_LEAK";</script>
+    <a href="/b">OUTER_NAV_LEAK</a>
+  </NAV>
+
+  <svg width="32" height="32">
+    <svg/>
+    <g>
+      <svg><text>SVG_LEVEL_2_LEAK</text><svg><text>SVG_LEVEL_3_LEAK</text></svg></svg>
+    </g>
+    <text>SVG_OUTER_LEAK</text>
+  </svg>
+
+  <noscript>
+    <div>
+      <noscript><p>NOSCRIPT_INNER_LEAK</p></noscript>
+      <p>NOSCRIPT_OUTER_LEAK</p>
+    </div>
+  </noscript>
+
+  <template>
+    <template><p>TEMPLATE_INNER_LEAK</p></template>
+    <p>TEMPLATE_OUTER_LEAK</p>
+  </template>
+
+  <iframe>
+    <iframe>IFRAME_INNER_LEAK</iframe>
+    IFRAME_OUTER_LEAK
+  </iframe>
+
+  <svg /><iframe src="https://ads.invalid" /><nav />
+
+  <main>
+    <article>
+      <h1>文章正常標題</h1>
+      <p>這是 <strong>繁體中文</strong> 與 <a href="https://docs.projectprism.app/guide">正常內文連結</a>，搭配公式 <code>a &lt; b &amp;&amp; c &gt; d</code>。</p>
+      <div class="ad-container">
+        <div class="inner"><p>AD_NESTED_DIV_LEAK</p></div>
+        <p>AD_OUTER_DIV_LEAK</p>
+      </div>
+      <div style="color: red; DISPLAY : NONE !important;">
+        <div><p>HIDDEN_STYLE_LEAK</p></div>
+      </div>
+    </article>
+    <aside>
+      <aside><p>ASIDE_INNER_LEAK</p></aside>
+      <p>ASIDE_OUTER_LEAK</p>
+    </aside>
+  </main>
+
+  <footer>
+    <footer><p>FOOTER_INNER_LEAK</p></footer>
+    <p>FOOTER_OUTER_LEAK</p>
+  </footer>
+  <script>var unclosed_script_at_eof = "UNCLOSED_SCRIPT_LEAK";"#;
+
+        let distiller = ReaderDistiller::new();
+        let out = distiller.distill(html, 2048);
+
+        assert_eq!(out.title.as_deref(), Some("多層巢狀雜訊過濾驗證"));
+        assert!(!out.truncated);
+
+        for leak in [
+            "STYLE_NESTED_LEAK",
+            "DEEP_SCRIPT_LEAK",
+            "MID_SCRIPT_LEAK",
+            "OUTER_SCRIPT_LEAK",
+            "INNER_NAV_LEAK",
+            "NAV_SCRIPT_ESCAPE_LEAK",
+            "OUTER_NAV_LEAK",
+            "SVG_LEVEL_2_LEAK",
+            "SVG_LEVEL_3_LEAK",
+            "SVG_OUTER_LEAK",
+            "NOSCRIPT_INNER_LEAK",
+            "NOSCRIPT_OUTER_LEAK",
+            "TEMPLATE_INNER_LEAK",
+            "TEMPLATE_OUTER_LEAK",
+            "IFRAME_INNER_LEAK",
+            "IFRAME_OUTER_LEAK",
+            "AD_NESTED_DIV_LEAK",
+            "AD_OUTER_DIV_LEAK",
+            "HIDDEN_STYLE_LEAK",
+            "ASIDE_INNER_LEAK",
+            "ASIDE_OUTER_LEAK",
+            "FOOTER_INNER_LEAK",
+            "FOOTER_OUTER_LEAK",
+            "UNCLOSED_SCRIPT_LEAK",
+        ] {
+            assert!(
+                !out.markdown.contains(leak),
+                "noise marker `{leak}` leaked into Markdown:\n{}",
+                out.markdown
+            );
+        }
+
+        assert!(out.markdown.contains("# 文章正常標題"));
+        assert!(out.markdown.contains("**繁體中文**"));
+        assert!(out
+            .markdown
+            .contains("[正常內文連結](https://docs.projectprism.app/guide)"));
+        assert!(out.markdown.contains("`a < b && c > d`"));
+        assert_eq!(out.citations.len(), 1);
+        assert_eq!(out.citations[0].anchor, "[來源 1]");
+    }
+
+    #[test]
+    fn noise_compound_markers_all_contain_hyphen_invariant() {
+        for marker in NOISE_COMPOUND_MARKERS {
+            assert!(
+                marker.contains('-'),
+                "NOISE_COMPOUND_MARKERS entry '{marker}' must contain '-' for fast-path guard"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_script_literal_and_multibyte_utf8_href_do_not_swallow_article_or_panic() {
+        let html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <script>document.write('<script src="https://cdn.example.com/analytics.js"><\/script>');</script>
+  <style>.badge::before { content: "<style>"; }</style>
+</head>
+<body>
+  <article>
+    <h1>新聞正文標題</h1>
+    <p>參考 <a href="臺灣/導覽/說明文件">中文相對路徑連結</a> 與 <a href="JavaScript:alert(1)">阻擋腳本</a>。</p>
+  </article>
+</body>
+</html>"#;
+
+        let distiller = ReaderDistiller::new();
+        let out = distiller.distill(html, 2048);
+
+        assert!(out.markdown.contains("# 新聞正文標題"));
+        assert!(out
+            .markdown
+            .contains("[中文相對路徑連結](臺灣/導覽/說明文件)"));
+        assert!(out.markdown.contains("阻擋腳本"));
+        assert!(!out.markdown.contains("JavaScript:alert(1)"));
+        assert!(!out.markdown.contains("analytics.js"));
     }
 }

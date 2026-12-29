@@ -17,6 +17,14 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen-cli"]
 
+[[bin]]
+name = "prism-mcp-server"
+path = "src/bin/prism-mcp-server.rs"
+
+[[bin]]
+name = "prism-mcp-stdio"
+path = "src/bin/prism-mcp-stdio.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

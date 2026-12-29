@@ -471,6 +471,7 @@ async fn router_failover_and_all_models_failed_mapping_through_prism_engine() {
             secrets,
             RouterConfig {
                 bypass_proxy: true,
+                allow_insecure_local_endpoints_for_test: true,
                 ..RouterConfig::default()
             },
         )

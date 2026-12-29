@@ -3,20 +3,20 @@ import CefBridge
 import Foundation
 import Testing
 
-@Suite("CefBridge Smoke & Honest Backend Tests")
+@Suite("CefBridge Smoke & Live CEF Backend Tests")
 struct CefBridgeSmokeTests {
-    @Test("Bridge ABI version and honest bridge-host-only backend reporting")
+    @Test("Bridge ABI version and live CEF 156 backend metadata")
     func bridgeAbiAndBackendMetadata() {
         #expect(prism_cef_bridge_abi_version() == 1)
-        // Without running `macos/scripts/download-cef.sh`, CefBridge must honestly
-        // report `bridgeHostOnly` and never spoof a live CEF runtime.
-        #expect(prism_cef_has_live_cef() == false)
-        #expect(prism_cef_runtime_backend_kind() == .bridgeHostOnly)
-        #expect(String(cString: prism_cef_runtime_backend_name()) == "bridge-host-only")
+        // With prebuilt CEF 156 + libcef_dll_wrapper.a linked (PRISM_HAS_CEF=1),
+        // CefBridge must report `.liveCef` / `"live-cef"` accurately.
+        #expect(prism_cef_has_live_cef() == true)
+        #expect(prism_cef_runtime_backend_kind() == .liveCef)
+        #expect(String(cString: prism_cef_runtime_backend_name()) == "live-cef")
     }
 
     @MainActor
-    @Test("Host NSView is pure native AppKit and never spoofs WKWebView")
+    @Test("Host NSView is pure native AppKit (liveCef) and never spoofs WKWebView")
     func hostViewIsNativeAppKitNotWebView() throws {
         var config = PrismCefHostConfig(
             target_kind: .mainTab,
@@ -39,7 +39,7 @@ struct CefBridgeSmokeTests {
         let hostView = try #require(view as? PrismCefHostView)
         #expect(hostView.targetId == "smoke-tab")
         #expect(hostView.targetKind == .mainTab)
-        #expect(hostView.backendKind == .bridgeHostOnly)
+        #expect(hostView.backendKind == .liveCef)
         #expect(hostView.displayedURL == "https://example.com")
 
         // Verify class hierarchy never inherits from WebKit/WKWebView.

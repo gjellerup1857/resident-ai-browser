@@ -23,6 +23,14 @@ use crate::youtube::{
     youtube_adblock_scriptlet,
 };
 
+/// Default `adblock-rust` debug-rule retention setting for production paths.
+///
+/// Keeping `debug_rules = false` avoids retaining raw filter text strings for every compiled rule,
+/// significantly reducing RSS memory usage while preserving full blocking and cosmetic fidelity.
+/// Callers needing raw matched rule text for diagnostics can opt in via
+/// [`ShieldsEngine::from_filter_list`] or [`ShieldsEngine::load_filter_list`] with `debug_rules = true`.
+const DEFAULT_DEBUG_RULES: bool = false;
+
 /// Thread-safe three-layer ad-blocking and privacy engine powered by Brave's `adblock-rust`.
 ///
 /// - **Layer 1 (Network)**: `adblock-rust` rule matching (`Standard` + extra `Aggressive` strict layer)
@@ -46,15 +54,15 @@ impl Default for ShieldsEngine {
 
 impl ShieldsEngine {
     /// Creates a new `ShieldsEngine` preloaded with curated EasyList, EasyPrivacy, YouTube ad,
-    /// and strict third-party Aggressive rules.
+    /// and strict third-party Aggressive rules (`debug_rules = false` to minimize memory footprint).
     #[must_use]
     pub fn new() -> Self {
         let standard_text = join_rules(DEFAULT_STANDARD_RULES.iter().copied());
         let standard_count = DEFAULT_STANDARD_RULES.len();
         let aggressive_text = join_rules(DEFAULT_AGGRESSIVE_EXTRA_RULES.iter().copied());
 
-        let standard_engine = build_adblock_engine(standard_text, true);
-        let aggressive_extra_engine = build_adblock_engine(aggressive_text, true);
+        let standard_engine = build_adblock_engine(standard_text, DEFAULT_DEBUG_RULES);
+        let aggressive_extra_engine = build_adblock_engine(aggressive_text, DEFAULT_DEBUG_RULES);
 
         Self {
             standard_engine: RwLock::new(standard_engine),
@@ -65,7 +73,8 @@ impl ShieldsEngine {
     }
 
     /// Creates a new `ShieldsEngine` preloaded with the built-in rules PLUS an arbitrary collection
-    /// of additional ABP/uBO filter rules (supports tens to hundreds of thousands of rules).
+    /// of additional ABP/uBO filter rules (`debug_rules = false` by default; use
+    /// [`Self::from_filter_list`] with `debug_rules = true` for explicit rule-string debugging).
     #[must_use]
     pub fn with_filter_rules<I, S>(rules: I) -> Self
     where
@@ -73,9 +82,9 @@ impl ShieldsEngine {
         S: AsRef<str>,
     {
         let (list_text, extra_count) = collect_rules_with_builtin(rules, true);
-        let standard_engine = build_adblock_engine(list_text, true);
+        let standard_engine = build_adblock_engine(list_text, DEFAULT_DEBUG_RULES);
         let aggressive_text = join_rules(DEFAULT_AGGRESSIVE_EXTRA_RULES.iter().copied());
-        let aggressive_extra_engine = build_adblock_engine(aggressive_text, true);
+        let aggressive_extra_engine = build_adblock_engine(aggressive_text, DEFAULT_DEBUG_RULES);
 
         Self {
             standard_engine: RwLock::new(standard_engine),
@@ -118,7 +127,9 @@ impl ShieldsEngine {
         }
     }
 
-    /// Dynamically reloads the main rule set with built-in rules plus `rules`.
+    /// Dynamically reloads the main rule set with built-in rules plus `rules`
+    /// (`debug_rules = false` by default; use [`Self::load_filter_list`] with `debug_rules = true`
+    /// when raw rule strings are required for debugging).
     ///
     /// Builds the new compiled `adblock-rust` flatbuffer outside the write lock so concurrent
     /// `evaluate_network_request` calls are never stalled during parsing/optimization.
@@ -128,7 +139,7 @@ impl ShieldsEngine {
         S: AsRef<str>,
     {
         let (list_text, extra_count) = collect_rules_with_builtin(rules, true);
-        let new_engine = build_adblock_engine(list_text, true);
+        let new_engine = build_adblock_engine(list_text, DEFAULT_DEBUG_RULES);
         if let Ok(mut guard) = self.standard_engine.write() {
             *guard = new_engine;
             self.loaded_rule_count.store(

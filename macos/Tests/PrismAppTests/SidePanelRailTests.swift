@@ -33,9 +33,9 @@ struct SidePanelRailTests {
         }
     }
 
-    // MARK: - 1. Full Layout Lifecycle & Physical Teardown Zero-Leak Proof
+    // MARK: - 1. Full Layout Lifecycle (0pt Hidden — No 6px Residual Strip) & Physical Teardown Zero-Leak Proof
 
-    @Test("Open -> 44px rail -> 6px collapsed edge -> expand -> close physically destroys CefHost with zero active instances remaining")
+    @Test("Open -> 44px rail -> 0pt hidden (zero 6px residual strip) -> expand -> close physically destroys CefHost with zero active instances remaining")
     func layoutLifecycleAndPhysicalTeardownZeroLeaks() throws {
         _ = NSApplication.shared
         let baselineHosts = prism_cef_host_active_instance_count()
@@ -51,15 +51,18 @@ struct SidePanelRailTests {
         )
         defer { controller.teardown() }
 
-        // Initial disabled state: 0pt width, no live CefHost.
+        // Initial disabled state: 0pt width, no live CefHost, no border/strip residue.
         #expect(controller.layoutMode == .disabled)
         #expect(controller.hasLiveWebContents == false)
         #expect(controller.cefHostHandle == nil)
         #expect(controller.isVisible == false)
         #expect(controller.railView.currentWidthConstant == 0)
+        #expect(controller.railView.isHidden == true)
+        #expect(controller.railView.isCollapsedEdgeVisible == false)
+        #expect(controller.railView.isLeadingBorderVisible == false)
         #expect(prism_cef_host_active_instance_count() == baselineHosts)
 
-        // 1. Open into 44px right-docked permanent rail.
+        // 1. Open into 44px right-docked permanent rail (content collapsed -> `<` icon).
         let openResult = try controller.open(
             url: "https://chatgpt.com",
             layoutMode: .railOnly,
@@ -74,35 +77,44 @@ struct SidePanelRailTests {
         #expect(controller.railView.isRailVisible == true)
         #expect(controller.railView.isContentPaneVisible == false)
         #expect(controller.railView.isCollapsedEdgeVisible == false)
+        #expect(controller.railView.expandToggleSymbolName == "chevron.left")
         #expect(prism_cef_host_active_instance_count() == baselineHosts + 1)
 
         let liveHandle = try #require(controller.cefHostHandle)
         #expect(prism_cef_host_target_kind(liveHandle) == .sidePanel)
         #expect(readRawHostTargetID(liveHandle) == "@sidepanel")
 
-        // 2. Collapse to 6px right-edge handle (preserves live WebContents).
+        // 2. Hidden collapsed mode (.collapsedEdge / .hidden) MUST be strictly 0pt width
+        //    with zero 6px strip and zero 1px border residue while preserving live WebContents.
+        #expect(SidePanelMetrics.collapsedEdgeWidth == 0)
         #expect(controller.setLayoutMode(.collapsedEdge) == true)
         #expect(controller.layoutMode == .collapsedEdge)
-        #expect(controller.railView.currentWidthConstant == 6)
-        #expect(controller.railView.isCollapsedEdgeVisible == true)
+        #expect(controller.state.effectiveTotalWidth == 0)
+        #expect(controller.railView.currentWidthConstant == 0)
+        #expect(controller.railView.isHidden == true)
+        #expect(controller.railView.isCollapsedEdgeVisible == false)
         #expect(controller.railView.isRailVisible == false)
         #expect(controller.railView.isContentPaneVisible == false)
+        #expect(controller.railView.isLeadingBorderVisible == false)
         #expect(controller.hasLiveWebContents == true)
         #expect(controller.cefHostHandle == liveHandle)
         #expect(prism_cef_host_active_instance_count() == baselineHosts + 1)
 
-        // Clicking the 6px collapsed edge handle restores the previous 44px rail mode.
-        controller.railView.simulateCollapsedEdgeClick()
+        // Restoring from hidden returns to the previous 44px rail mode.
+        controller.toggleCollapsedEdge()
         #expect(controller.layoutMode == .railOnly)
         #expect(controller.railView.currentWidthConstant == 44)
+        #expect(controller.railView.isRailVisible == true)
 
-        // 3. Expand to 44px rail + default 380pt resizable content pane (total 424pt).
+        // 3. Expand to 44px rail + default 380pt resizable content pane (total 424pt, `>` icon).
         #expect(controller.setLayoutMode(.expanded) == true)
         #expect(controller.layoutMode == .expanded)
         #expect(controller.contentWidth == 380)
         #expect(controller.railView.currentWidthConstant == 424)
         #expect(controller.railView.isRailVisible == true)
         #expect(controller.railView.isContentPaneVisible == true)
+        #expect(controller.railView.isHeaderBarVisible == false)
+        #expect(controller.railView.expandToggleSymbolName == "chevron.right")
         #expect(controller.railView.mountedWebContentView === controller.hostView)
 
         // Content width clamping within 280...640pt.
@@ -118,11 +130,12 @@ struct SidePanelRailTests {
         #expect(controller.contentWidth == 400)
         #expect(controller.railView.currentWidthConstant == 444)
 
-        // Collapse from expanded -> 6px edge -> click restores expanded (444pt).
+        // Hide from expanded -> strictly 0pt -> restore returns to expanded (444pt).
         controller.toggleCollapsedEdge()
         #expect(controller.layoutMode == .collapsedEdge)
-        #expect(controller.railView.currentWidthConstant == 6)
-        controller.railView.simulateCollapsedEdgeClick()
+        #expect(controller.railView.currentWidthConstant == 0)
+        #expect(controller.railView.isCollapsedEdgeVisible == false)
+        controller.toggleCollapsedEdge()
         #expect(controller.layoutMode == .expanded)
         #expect(controller.railView.currentWidthConstant == 444)
 
@@ -135,6 +148,7 @@ struct SidePanelRailTests {
         #expect(controller.currentUrl == nil)
         #expect(controller.isVisible == false)
         #expect(controller.railView.currentWidthConstant == 0)
+        #expect(controller.railView.isLeadingBorderVisible == false)
         #expect(controller.railView.mountedWebContentView == nil)
         #expect(controller.railView.webContentHostSlot.subviews.isEmpty == true)
         #expect(prism_cef_host_active_instance_count() == baselineHosts)
@@ -151,12 +165,13 @@ struct SidePanelRailTests {
         #expect(controller.layoutMode == .disabled)
         #expect(controller.hasLiveWebContents == false)
         #expect(controller.cefHostHandle == nil)
+        #expect(controller.railView.currentWidthConstant == 0)
         #expect(prism_cef_host_active_instance_count() == baselineHosts)
     }
 
     // MARK: - 2. Pure Native AppKit Hierarchy & Dual-Host Isolation + Ad Blocking
 
-    @Test("Main tab and @sidepanel own separate CefHostHandles and NSViews, use pure AppKit .sidebar vibrancy, and independently block DoubleClick/YouTube ads")
+    @Test("Main tab and @sidepanel own separate CefHostHandles and NSViews, use pure AppKit .sidebar vibrancy, have no header bar, and independently block ads")
     func dualHostIsolationPureAppKitAndIndependentAdBlocking() throws {
         _ = NSApplication.shared
         let baselineHosts = prism_cef_host_active_instance_count()
@@ -188,14 +203,20 @@ struct SidePanelRailTests {
         let windowContent = try #require(windowController.window?.contentView)
         windowContent.layoutSubtreeIfNeeded()
         #expect(sidePanel.railView.frame.width == 424)
+        #expect(sidePanel.railView.isHeaderBarVisible == false)
+        // Webpage slot starts flush at the top of the content pane (no 38pt header bar).
+        let slotFrame = sidePanel.railView.webContentSlotFrameInPane
+        #expect(slotFrame.height == sidePanel.railView.frame.height)
 
         #expect(sidePanel.setLayoutMode(.railOnly) == true)
         windowContent.layoutSubtreeIfNeeded()
         #expect(sidePanel.railView.frame.width == 44)
 
+        // Collapsed/hidden mode MUST resolve to strictly 0pt width (no 6px residual bar).
         #expect(sidePanel.setLayoutMode(.collapsedEdge) == true)
         windowContent.layoutSubtreeIfNeeded()
-        #expect(sidePanel.railView.frame.width == 6)
+        #expect(sidePanel.railView.frame.width == 0)
+        #expect(sidePanel.railView.isHidden == true)
 
         #expect(sidePanel.setLayoutMode(.expanded) == true)
         windowContent.layoutSubtreeIfNeeded()
@@ -216,13 +237,17 @@ struct SidePanelRailTests {
         #expect(prism_cef_host_target_kind(sideHandle) == .sidePanel)
         #expect(readRawHostTargetID(sideHandle) == "@sidepanel")
 
-        // Verify pure AppKit NSVisualEffectView (.sidebar) and zero WKWebView anywhere in SidePanelRailView.
+        // Verify pure AppKit NSVisualEffectView (.sidebar), zero WKWebView, and zero NSTextField address bar.
         var foundSidebarVibrancy = false
         var foundWebView = false
+        var foundAddressField = false
         var stack: [NSView] = [sidePanel.railView]
         while let current = stack.popLast() {
             if let vev = current as? NSVisualEffectView, vev.material == .sidebar {
                 foundSidebarVibrancy = true
+            }
+            if current.accessibilityIdentifier() == "prism.sidePanel.addressField" {
+                foundAddressField = true
             }
             let className = NSStringFromClass(type(of: current))
             if className.contains("WKWebView") || className.contains("WebView") {
@@ -232,6 +257,7 @@ struct SidePanelRailTests {
         }
         #expect(foundSidebarVibrancy == true)
         #expect(foundWebView == false)
+        #expect(foundAddressField == false)
 
         // Verify independent navigation histories (navigating @sidepanel never mutates main tab).
         _ = try sidePanel.navigate(to: "https://example.com/side-docs")
@@ -244,7 +270,7 @@ struct SidePanelRailTests {
         #expect(sidePanel.currentUrl == "https://www.youtube.com/watch?v=sidePanelVideo")
         #expect(mainTab.url == "https://www.youtube.com/watch?v=mainVideo")
 
-        // Synchronous OnBeforeResourceLoad ad blocking on @sidepanel (DoubleClick + YouTube ads blocked; live stream heartbeat allowed).
+        // Synchronous OnBeforeResourceLoad ad blocking on @sidepanel.
         let doubleClickAd = sidePanel.evaluateSubresourceRequest(
             requestURL: "https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-555",
             resourceType: "script"
@@ -513,8 +539,8 @@ struct SidePanelRailTests {
         )
         defer { controller.teardown() }
 
-        #expect(controller.pinnedApps.count == 3)
-        #expect(controller.railView.renderedPinnedAppCount == 3)
+        #expect(controller.pinnedApps.isEmpty == true)
+        #expect(controller.railView.renderedPinnedAppCount == 0)
 
         let customApp = controller.addCustomPinnedApp(
             title: "Swift Docs",
@@ -522,8 +548,8 @@ struct SidePanelRailTests {
             symbolName: "swift"
         )
         #expect(customApp.url == "https://swift.org/documentation")
-        #expect(controller.pinnedApps.count == 4)
-        #expect(controller.railView.renderedPinnedAppCount == 4)
+        #expect(controller.pinnedApps.count == 1)
+        #expect(controller.railView.renderedPinnedAppCount == 1)
 
         let selectedResult = try controller.selectPinnedApp(id: customApp.id)
         #expect(selectedResult.isOpen == true)
@@ -662,8 +688,7 @@ struct SidePanelRailTests {
             Issue.record("Expected PrismError.TaintCrossOrigin on tainted goBack, got \(String(describing: taintController.lastNavigationError))")
         }
 
-        // Verify immediate synchronous teardown deltas (no suspension across `await`) so concurrent
-        // suites cannot race the global active host counter.
+        // Verify immediate synchronous teardown deltas (no suspension across `await`).
         let beforeTaintTeardown = prism_cef_host_active_instance_count()
         taintController.teardown()
         #expect(taintController.hasLiveWebContents == false)
@@ -676,6 +701,8 @@ struct SidePanelRailTests {
         #expect(controller.cefHostHandle == nil)
         #expect(prism_cef_host_active_instance_count() == beforeControllerTeardown - 1)
     }
+
+    // MARK: - 8. Dealloc Cleanup
 
     @Test("SidePanelController cleans up NotificationCenter observers and CefHost safely on dealloc without explicit teardown")
     func observerAndHostCleanupOnDealloc() throws {
@@ -700,5 +727,574 @@ struct SidePanelRailTests {
         // Posting broadcasts after deallocation must be a safe no-op.
         SidePanelPreferencesBroadcast.postFeatureEnabledChanged(false, center: customCenter)
         SidePanelPreferencesBroadcast.postDefaultAiReadChanged(false, center: customCenter)
+    }
+
+    // MARK: - 9. CEF Opacity & Zero NSVisualEffectView Ancestor Invariant
+
+    @Test("Expanded Side Panel CEF host is opaque with zero NSVisualEffectView ancestors while 44px rail retains .sidebar vibrancy and hidden modes collapse to 0pt")
+    func sidePanelCefHostIsOpaqueAndIsolatedFromVisualEffectViewAncestors() throws {
+        _ = NSApplication.shared
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let windowController = BrowserWindowController(
+            coreService: coreService,
+            initialURL: "https://example.com"
+        )
+        defer { windowController.performCleanupOnClose() }
+
+        let sidePanel = windowController.sidePanelController
+        _ = try sidePanel.open(
+            url: "https://example.com/sidepanel-opaque",
+            layoutMode: .expanded
+        )
+
+        let windowContent = try #require(windowController.window?.contentView)
+        windowContent.layoutSubtreeIfNeeded()
+
+        let hostView = try #require(sidePanel.hostView)
+        let hostSlot = sidePanel.railView.webContentHostSlot
+        let customSlot = sidePanel.railView.customPanelHostSlot
+
+        #expect(hostView.isOpaque == true)
+        #expect(hostView.allowsVibrancy == false)
+        #expect(hostSlot.isOpaque == true)
+        #expect(hostSlot.allowsVibrancy == false)
+        #expect(customSlot.isOpaque == true)
+        #expect(customSlot.allowsVibrancy == false)
+
+        // Walk the full superview chain all the way to the window root: zero NSVisualEffectView allowed.
+        var cursor = hostView.superview
+        var traversedAncestors = 0
+        while let current = cursor {
+            #expect(
+                (current is NSVisualEffectView) == false,
+                "Side panel CEF host must not sit inside NSVisualEffectView (\(type(of: current)))"
+            )
+            traversedAncestors += 1
+            cursor = current.superview
+        }
+        #expect(traversedAncestors >= 4)
+
+        // SidePanelRailView must still retain its `.sidebar` `.behindWindow` NSVisualEffectView
+        // scoped strictly to the 44px icon rail (never overlapping the web content host slot).
+        let sidebarEffects = sidePanel.railView.subviews.compactMap { $0 as? NSVisualEffectView }
+            .filter { $0.material == .sidebar && $0.blendingMode == .behindWindow }
+        #expect(sidebarEffects.count == 1)
+
+        let sidebarEffect = try #require(sidebarEffects.first)
+        let slotFrameInRail = hostSlot.convert(hostSlot.bounds, to: sidePanel.railView)
+        #expect(sidebarEffect.frame.width == SidePanelMetrics.railWidth)
+        #expect(sidebarEffect.frame.intersects(slotFrameInRail) == false)
+
+        // Verify hidden (.collapsedEdge) & disabled modes resolve strictly to 0pt with zero residual strip.
+        #expect(sidePanel.setLayoutMode(.collapsedEdge) == true)
+        windowContent.layoutSubtreeIfNeeded()
+        #expect(sidePanel.railView.frame.width == 0)
+        #expect(sidebarEffect.frame.width == 0)
+        #expect(sidePanel.railView.isLeadingBorderVisible == false)
+
+        sidePanel.close()
+        windowContent.layoutSubtreeIfNeeded()
+        #expect(sidePanel.railView.frame.width == SidePanelMetrics.disabledWidth)
+        #expect(sidePanel.railView.isLeadingBorderVisible == false)
+    }
+
+    // MARK: - 10. Requirement #7 & #8: Rail Button Geometry, `>` Preserves Page, `X` Resets to Google
+
+    @Test("Rail places + directly above > / < and X at the bottom; > collapses while preserving page, whereas X closes and reloads Google on next open")
+    func railBottomButtonGeometryAndCollapseVsResetToGoogle() throws {
+        _ = NSApplication.shared
+        let baselineHosts = prism_cef_host_active_instance_count()
+
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let windowController = BrowserWindowController(
+            coreService: coreService,
+            initialURL: "https://example.com"
+        )
+        defer { windowController.performCleanupOnClose() }
+
+        let sidePanel = windowController.sidePanelController
+        _ = try sidePanel.open(
+            url: "https://docs.swift.org/swift-book",
+            layoutMode: .expanded
+        )
+
+        let windowContent = try #require(windowController.window?.contentView)
+        windowContent.layoutSubtreeIfNeeded()
+
+        // Verify SF Symbol identities and vertical geometry (AppKit y grows upward: bottom X < >/< < + < Ora AI).
+        #expect(sidePanel.railView.isHeaderBarVisible == false)
+        #expect(sidePanel.railView.oraAIButtonSymbolName == "sparkles")
+        #expect(sidePanel.railView.addButtonSymbolName == "plus")
+        #expect(sidePanel.railView.expandToggleSymbolName == "chevron.right")
+        #expect(sidePanel.railView.closeButtonSymbolName == "xmark")
+
+        let closeFrame = sidePanel.railView.closeButtonFrameInRail
+        let expandFrame = sidePanel.railView.expandToggleButtonFrameInRail
+        let addFrame = sidePanel.railView.addButtonFrameInRail
+        let oraFrame = sidePanel.railView.oraAIButtonFrameInRail
+
+        #expect(expandFrame.minY > closeFrame.maxY)
+        #expect(addFrame.minY > expandFrame.maxY)
+        #expect(oraFrame.minY > addFrame.maxY)
+
+        // 1. Clicking `>` collapses content pane to 44px rail, keeps live CEF host & URL, flips icon to `<`.
+        let originalHandle = try #require(sidePanel.cefHostHandle)
+        sidePanel.railView.simulateExpandToggleClick()
+        #expect(sidePanel.layoutMode == .railOnly)
+        #expect(sidePanel.railView.currentWidthConstant == 44)
+        #expect(sidePanel.railView.expandToggleSymbolName == "chevron.left")
+        #expect(sidePanel.hasLiveWebContents == true)
+        #expect(sidePanel.cefHostHandle == originalHandle)
+        #expect(sidePanel.currentUrl == "https://docs.swift.org/swift-book")
+        #expect(sidePanel.shouldResetToGoogleOnNextOpen == false)
+
+        // Clicking `<` expands and restores the exact previous webpage and CEF host (NOT Google).
+        sidePanel.railView.simulateExpandToggleClick()
+        #expect(sidePanel.layoutMode == .expanded)
+        #expect(sidePanel.railView.expandToggleSymbolName == "chevron.right")
+        #expect(sidePanel.cefHostHandle == originalHandle)
+        #expect(sidePanel.currentUrl == "https://docs.swift.org/swift-book")
+        #expect(readRawHostURL(sidePanel.cefHostHandle) == "https://docs.swift.org/swift-book")
+
+        // 2. Clicking bottom `X` destroys live CEF host, clears cached URL, collapses to 44px rail (`<`),
+        //    and marks `shouldResetToGoogleOnNextOpen = true`.
+        sidePanel.railView.simulateCloseButtonClick()
+        #expect(sidePanel.layoutMode == .railOnly)
+        #expect(sidePanel.railView.currentWidthConstant == 44)
+        #expect(sidePanel.railView.expandToggleSymbolName == "chevron.left")
+        #expect(sidePanel.hasLiveWebContents == false)
+        #expect(sidePanel.cefHostHandle == nil)
+        #expect(sidePanel.currentUrl == nil)
+        #expect(sidePanel.shouldResetToGoogleOnNextOpen == true)
+        // Main tab host remains alive; side panel host was physically destroyed.
+        #expect(prism_cef_host_active_instance_count() == baselineHosts + 1)
+
+        // Re-opening via `<` automatically loads `https://www.google.com/` and clears the reset flag.
+        sidePanel.railView.simulateExpandToggleClick()
+        #expect(sidePanel.layoutMode == .expanded)
+        #expect(sidePanel.railView.expandToggleSymbolName == "chevron.right")
+        #expect(sidePanel.hasLiveWebContents == true)
+        #expect(sidePanel.currentUrl == "https://www.google.com/")
+        #expect(readRawHostURL(sidePanel.cefHostHandle) == "https://www.google.com/")
+        #expect(sidePanel.shouldResetToGoogleOnNextOpen == false)
+
+        // 3. Clicking `X`, then closing completely via toolbar toggle (`0pt`), then reopening via toolbar
+        //    MUST ALSO automatically load `https://www.google.com/`.
+        _ = try sidePanel.navigate(to: "https://example.org/deep-link")
+        #expect(sidePanel.currentUrl == "https://example.org/deep-link")
+
+        sidePanel.railView.simulateCloseButtonClick()
+        #expect(sidePanel.shouldResetToGoogleOnNextOpen == true)
+
+        sidePanel.close()
+        #expect(sidePanel.layoutMode == .disabled)
+        #expect(sidePanel.railView.currentWidthConstant == 0)
+        #expect(sidePanel.shouldResetToGoogleOnNextOpen == true)
+
+        _ = try sidePanel.open(layoutMode: .expanded)
+        #expect(sidePanel.currentUrl == "https://www.google.com/")
+        #expect(readRawHostURL(sidePanel.cefHostHandle) == "https://www.google.com/")
+        #expect(sidePanel.shouldResetToGoogleOnNextOpen == false)
+    }
+
+    // MARK: - 11. Requirement #7: `+` Pins Active Main Tab with Persistence, Switching & Right-Click Removal
+
+    @Test("Clicking + adds the active main tab to the 44px rail, persists across restarts, switches on click, and removes custom entries via context menu")
+    func plusButtonPinsActiveMainTabPersistsAndRemoves() throws {
+        _ = NSApplication.shared
+        let suiteName = "com.projectprism.tests.sidepanel.\(UUID().uuidString)"
+        let testDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let controller = SidePanelController(
+            coreService: coreService,
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter(),
+            pinnedAppsStore: testDefaults
+        )
+        defer { controller.teardown() }
+
+        #expect(controller.pinnedApps.isEmpty == true)
+        #expect(controller.railView.renderedPinnedAppCount == 0)
+
+        var currentMainTab = SidePanelMainTabSnapshot(
+            title: "GitHub Prism",
+            url: "https://github.com/example/prism",
+            faviconURL: "https://github.com/favicon.ico"
+        )
+        var callbackHitCount = 0
+        controller.onAddActiveMainTabToPanel = { [weak controller] in
+            callbackHitCount += 1
+            _ = controller?.addPinnedAppFromMainTab(currentMainTab)
+        }
+
+        // Clicking `+` invokes callback and appends custom shortcut with favicon metadata.
+        controller.railView.simulateAddActiveTabClick()
+        #expect(callbackHitCount == 1)
+        #expect(controller.pinnedApps.count == 1)
+        #expect(controller.railView.renderedPinnedAppCount == 1)
+
+        let addedApp = try #require(controller.pinnedApps.last)
+        #expect(addedApp.title == "GitHub Prism")
+        #expect(addedApp.url == "https://github.com/example/prism")
+        #expect(addedApp.faviconURL == "https://github.com/favicon.ico")
+        #expect(addedApp.isBuiltIn == false)
+
+        // Clicking `+` again on the same URL deduplicates instead of creating duplicate rail icons.
+        controller.railView.simulateAddActiveTabClick()
+        #expect(controller.pinnedApps.count == 1)
+
+        // Internal pages (`prism://settings`) are safely rejected from pinning.
+        currentMainTab = SidePanelMainTabSnapshot(
+            title: "設定",
+            url: "prism://settings/appearance",
+            faviconURL: nil
+        )
+        controller.railView.simulateAddActiveTabClick()
+        #expect(controller.pinnedApps.count == 1)
+
+        // Clicking the newly pinned app opens and navigates `@sidepanel` to that website.
+        controller.railView.simulatePinnedAppClick(id: addedApp.id)
+        #expect(controller.layoutMode == .expanded)
+        #expect(controller.currentUrl == "https://github.com/example/prism")
+        #expect(controller.state.activePinnedAppID == addedApp.id)
+
+        // Context menu exists for custom pinned apps so users can remove them.
+        #expect(controller.railView.contextMenuForPinnedApp(id: addedApp.id) != nil)
+
+        // Reconstructing a fresh SidePanelController with the same UserDefaults restores custom apps.
+        let reloadedController = SidePanelController(
+            coreService: PrismCoreService(dataDir: ":memory:"),
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter(),
+            pinnedAppsStore: testDefaults
+        )
+        defer { reloadedController.teardown() }
+
+        #expect(reloadedController.pinnedApps.count == 1)
+        #expect(reloadedController.pinnedApps.contains(where: {
+            $0.url == "https://github.com/example/prism" && $0.faviconURL == "https://github.com/favicon.ico"
+        }) == true)
+
+        // Right-click removing the custom pinned app updates both state and persistent store cleanly to empty.
+        reloadedController.railView.simulateRemovePinnedApp(id: addedApp.id)
+        #expect(reloadedController.pinnedApps.isEmpty == true)
+        #expect(reloadedController.railView.renderedPinnedAppCount == 0)
+
+        let persistedAfterRemove = SidePanelPinnedAppsPersistence.load(from: testDefaults)
+        #expect(persistedAfterRemove?.isEmpty == true)
+    }
+
+    // MARK: - 12. Requirement #7: Ora AI Custom Native View Slot & Web Switching
+
+    @Test("Ora AI rail button toggles native customPanelHostSlot without allocating CEF host, preserves state across > / <, and resets to Google on X")
+    func oraAICustomNativeSlotSwitchingAndReset() throws {
+        _ = NSApplication.shared
+        let baselineHosts = prism_cef_host_active_instance_count()
+
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let controller = SidePanelController(
+            coreService: coreService,
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter()
+        )
+        defer { controller.teardown() }
+
+        let mockOraView = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 600))
+        var oraSelectionCount = 0
+        controller.onSelectOraAI = {
+            oraSelectionCount += 1
+        }
+        controller.setCustomPanelView(mockOraView)
+
+        // Selecting Ora AI opens the expanded custom native slot without spawning an unnecessary CEF host.
+        controller.railView.simulateOraAIButtonClick()
+        #expect(oraSelectionCount == 1)
+        #expect(controller.layoutMode == .expanded)
+        #expect(controller.activeContentKind == .oraAI)
+        #expect(controller.railView.isCustomPanelVisible == true)
+        #expect(controller.railView.mountedCustomPanelView === mockOraView)
+        #expect(controller.railView.webContentHostSlot.isHidden == true)
+        #expect(controller.hasLiveWebContents == false)
+        #expect(prism_cef_host_active_instance_count() == baselineHosts)
+
+        // Clicking `>` collapses to 44px rail; clicking `<` re-expands back to Ora AI without allocating CEF.
+        controller.railView.simulateExpandToggleClick()
+        #expect(controller.layoutMode == .railOnly)
+        #expect(controller.activeContentKind == .oraAI)
+
+        controller.railView.simulateExpandToggleClick()
+        #expect(controller.layoutMode == .expanded)
+        #expect(controller.activeContentKind == .oraAI)
+        #expect(controller.railView.isCustomPanelVisible == true)
+        #expect(prism_cef_host_active_instance_count() == baselineHosts)
+
+        // Pin a custom website via `+`, then select it to switch seamlessly to `.web` mode and mount CEF.
+        let customPinned = try #require(
+            controller.addPinnedAppFromMainTab(
+                title: "ChatGPT",
+                url: "https://chatgpt.com",
+                faviconURL: nil
+            )
+        )
+        controller.railView.simulatePinnedAppClick(id: customPinned.id)
+        #expect(controller.activeContentKind == .web)
+        #expect(controller.railView.isCustomPanelVisible == false)
+        #expect(controller.railView.webContentHostSlot.isHidden == false)
+        #expect(controller.hasLiveWebContents == true)
+        #expect(controller.currentUrl == "https://chatgpt.com/")
+
+        // Switching back to Ora AI preserves the live CEF host in the background while showing Ora AI.
+        controller.railView.simulateOraAIButtonClick()
+        #expect(controller.activeContentKind == .oraAI)
+        #expect(controller.railView.isCustomPanelVisible == true)
+        #expect(controller.hasLiveWebContents == true)
+
+        // Clicking bottom `X` closes active content and marks reset-to-Google; reopening loads Google.
+        controller.railView.simulateCloseButtonClick()
+        #expect(controller.layoutMode == .railOnly)
+        #expect(controller.activeContentKind == .web)
+        #expect(controller.hasLiveWebContents == false)
+        #expect(controller.shouldResetToGoogleOnNextOpen == true)
+
+        controller.railView.simulateExpandToggleClick()
+        #expect(controller.layoutMode == .expanded)
+        #expect(controller.activeContentKind == .web)
+        #expect(controller.currentUrl == "https://www.google.com/")
+    }
+
+    // MARK: - 13. FIX-02: Default Rail Starts Empty, Legacy 3-Button Migration Preserves Custom Pins & Empty Rail Opens Google
+
+    @Test("Side panel rail starts with zero default shortcuts, migrates legacy 3 built-in buttons without deleting custom pins, and still loads Google on open/X-reset")
+    func defaultRailEmptyLegacyMigrationAndGoogleReset() throws {
+        _ = NSApplication.shared
+
+        // 1. Fresh controller has zero default shortcuts and hides top separator until user pins a site.
+        let freshController = SidePanelController(
+            coreService: PrismCoreService(dataDir: ":memory:"),
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter(),
+            pinnedAppsStore: nil
+        )
+        defer { freshController.teardown() }
+
+        #expect(SidePanelPinnedApp.defaultBuiltInApps.isEmpty == true)
+        #expect(freshController.pinnedApps.isEmpty == true)
+        #expect(freshController.railView.renderedPinnedAppCount == 0)
+
+        // Opening with no pinned sites loads Google cleanly; closing via `X` and reopening also loads Google.
+        _ = try freshController.open(layoutMode: .expanded)
+        #expect(freshController.currentUrl == "https://www.google.com/")
+        #expect(freshController.railView.isTopSeparatorVisible == false)
+
+        _ = try freshController.navigate(to: "https://example.org/reading")
+        #expect(freshController.currentUrl == "https://example.org/reading")
+
+        freshController.railView.simulateCloseButtonClick()
+        #expect(freshController.layoutMode == .railOnly)
+        #expect(freshController.hasLiveWebContents == false)
+        #expect(freshController.shouldResetToGoogleOnNextOpen == true)
+
+        freshController.railView.simulateExpandToggleClick()
+        #expect(freshController.layoutMode == .expanded)
+        #expect(freshController.currentUrl == "https://www.google.com/")
+
+        // 2. Legacy UserDefaults containing ONLY the 3 old built-ins migrates once to empty.
+        let legacyOnlySuite = "com.projectprism.tests.sidepanel.legacy-only.\(UUID().uuidString)"
+        let legacyOnlyDefaults = try #require(UserDefaults(suiteName: legacyOnlySuite))
+        defer { legacyOnlyDefaults.removePersistentDomain(forName: legacyOnlySuite) }
+
+        let legacyBuiltIns: [SidePanelPinnedApp] = [
+            SidePanelPinnedApp(id: "builtin.chatgpt", title: "ChatGPT", url: "https://chatgpt.com", symbolName: "bubble.left.and.text.bubble.right", isBuiltIn: true),
+            SidePanelPinnedApp(id: "builtin.claude", title: "Claude", url: "https://claude.ai", symbolName: "text.bubble", isBuiltIn: true),
+            SidePanelPinnedApp(id: "builtin.notes", title: "Notes", url: "https://www.notion.so", symbolName: "note.text", isBuiltIn: true),
+        ]
+        legacyOnlyDefaults.set(try JSONEncoder().encode(legacyBuiltIns), forKey: SidePanelPinnedAppsPersistence.defaultStorageKey)
+
+        let migratedEmptyController = SidePanelController(
+            coreService: PrismCoreService(dataDir: ":memory:"),
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter(),
+            pinnedAppsStore: legacyOnlyDefaults
+        )
+        defer { migratedEmptyController.teardown() }
+
+        #expect(migratedEmptyController.pinnedApps.isEmpty == true)
+        #expect(migratedEmptyController.railView.renderedPinnedAppCount == 0)
+
+        // 3. Legacy UserDefaults containing old built-ins PLUS a user custom pin removes only old built-ins
+        //    and strictly preserves the user's custom pin across restarts.
+        let mixedSuite = "com.projectprism.tests.sidepanel.legacy-mixed.\(UUID().uuidString)"
+        let mixedDefaults = try #require(UserDefaults(suiteName: mixedSuite))
+        defer { mixedDefaults.removePersistentDomain(forName: mixedSuite) }
+
+        let userCustom = SidePanelPinnedApp.custom(
+            id: "custom.user-docs",
+            title: "My Docs",
+            url: "https://docs.swift.org/swift-book",
+            faviconURL: "https://docs.swift.org/favicon.ico"
+        )
+        let mixedPayload = legacyBuiltIns + [
+            SidePanelPinnedApp(id: "builtin.perplexity", title: "Perplexity", url: "https://www.perplexity.ai", symbolName: "sparkles", isBuiltIn: true),
+            userCustom,
+        ]
+        mixedDefaults.set(try JSONEncoder().encode(mixedPayload), forKey: SidePanelPinnedAppsPersistence.defaultStorageKey)
+
+        let migratedMixedController = SidePanelController(
+            coreService: PrismCoreService(dataDir: ":memory:"),
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter(),
+            pinnedAppsStore: mixedDefaults
+        )
+        defer { migratedMixedController.teardown() }
+
+        #expect(migratedMixedController.pinnedApps.count == 1)
+        #expect(migratedMixedController.pinnedApps.first?.id == "custom.user-docs")
+        #expect(migratedMixedController.pinnedApps.first?.url == "https://docs.swift.org/swift-book")
+
+        // Adding a user-pinned ChatGPT AFTER migration must be kept across restarts (never stripped).
+        let userAddedChatGPT = try #require(
+            migratedMixedController.addPinnedAppFromMainTab(
+                title: "ChatGPT",
+                url: "https://chatgpt.com",
+                faviconURL: nil
+            )
+        )
+        #expect(userAddedChatGPT.isBuiltIn == false)
+
+        let restartedMixed = SidePanelController(
+            coreService: PrismCoreService(dataDir: ":memory:"),
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter(),
+            pinnedAppsStore: mixedDefaults
+        )
+        defer { restartedMixed.teardown() }
+
+        #expect(restartedMixed.pinnedApps.count == 2)
+        #expect(restartedMixed.pinnedApps.contains(where: { $0.id == "custom.user-docs" }) == true)
+        #expect(restartedMixed.pinnedApps.contains(where: { $0.id == userAddedChatGPT.id }) == true)
+    }
+
+    // MARK: - 14. Regression: Clicking '>' to Collapse from Expanded Keeps 44px Rail & Buttons Visible in Live Window
+
+    @Test("Collapsing expanded Side Panel via '>' in a live visible NSWindow keeps the 44px rail docked on the right edge with all buttons visibly laid out")
+    func collapsingExpandedSidePanelViaChevronKeepsRailButtonsVisibleInLiveWindow() throws {
+        _ = NSApplication.shared
+
+        let core = PrismCoreService(dataDir: ":memory:")
+        let container = WebContentContainerView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        let controller = SidePanelController(
+            coreService: core,
+            isFeatureEnabled: true,
+            initialLayoutMode: .disabled,
+            notificationCenter: NotificationCenter(),
+            pinnedAppsStore: nil
+        )
+        defer { controller.teardown() }
+
+        // Place test window strictly offscreen so tests never flash UI onto the desktop.
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 1200, height: 800),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        window.contentView = container
+        window.orderBack(nil)
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        container.attachSidePanelSlot(controller)
+        controller.onStateChanged = { [weak container] _ in
+            container?.notifySidePanelLayoutDidChange()
+        }
+
+        // 1. Expand side panel (44 + 380 = 424pt) inside visible window (mounts in SidePanelOverlayWindow).
+        _ = try controller.open(url: "https://example.org", layoutMode: .expanded, animated: false)
+        #expect(controller.layoutMode == .expanded)
+        #expect(controller.railView.currentWidthConstant == 424)
+        #expect(controller.railView.isRailVisible == true)
+
+        // 2. Click `>` to collapse back to 44px railOnly (exact user flow).
+        controller.railView.simulateExpandToggleClick()
+        #expect(controller.layoutMode == .railOnly)
+        #expect(controller.railView.currentWidthConstant == 44)
+        #expect(controller.railView.isHidden == false)
+        #expect(controller.railView.isRailVisible == true)
+        #expect(controller.railView.expandToggleSymbolName == "chevron.left")
+
+        // Verify the rail view is visibly positioned on the right 44pt edge (NEVER stuck at x=0 behind CEF!)
+        // and all 4 rail buttons have valid non-zero frames inside the 44pt rail bounds.
+        let panelView = controller.railView
+        let panelWindow = try #require(panelView.window)
+        #expect(panelWindow.isVisible == true)
+
+        let panelRectInWindow = panelView.convert(panelView.bounds, to: nil)
+        let panelScreenRect = panelWindow.convertToScreen(panelRectInWindow)
+        let containerScreenRect = window.convertToScreen(container.convert(container.bounds, to: nil))
+
+        #expect(abs(panelScreenRect.width - 44.0) <= 1.0)
+        #expect(abs(panelScreenRect.maxX - containerScreenRect.maxX) <= 1.0)
+        #expect(panelScreenRect.height >= 700.0)
+
+        for buttonFrame in [
+            panelView.oraAIButtonFrameInRail,
+            panelView.addButtonFrameInRail,
+            panelView.expandToggleButtonFrameInRail,
+            panelView.closeButtonFrameInRail,
+        ] {
+            #expect(buttonFrame.width >= 24.0)
+            #expect(buttonFrame.height >= 24.0)
+            #expect(buttonFrame.minX >= 0.0 && buttonFrame.maxX <= 44.5)
+            #expect(buttonFrame.minY >= 0.0 && buttonFrame.maxY <= panelScreenRect.height + 1.0)
+        }
+
+        // 3. Clicking `<` re-expands smoothly to 424pt with all controls intact.
+        controller.railView.simulateExpandToggleClick()
+        #expect(controller.layoutMode == .expanded)
+        #expect(controller.railView.currentWidthConstant == 424)
+        let reExpandedWindow = try #require(panelView.window)
+        let reExpandedScreenRect = reExpandedWindow.convertToScreen(panelView.convert(panelView.bounds, to: nil))
+        #expect(abs(reExpandedScreenRect.width - 424.0) <= 1.0)
+        #expect(abs(reExpandedScreenRect.maxX - containerScreenRect.maxX) <= 1.0)
+
+        // 4. Bottom `X` closes webpage and keeps 44px rail visibly docked on right edge with all buttons intact.
+        controller.railView.simulateCloseButtonClick()
+        #expect(controller.layoutMode == .railOnly)
+        #expect(panelView.isHidden == false)
+        let afterCloseWindow = try #require(panelView.window)
+        let afterCloseScreenRect = afterCloseWindow.convertToScreen(panelView.convert(panelView.bounds, to: nil))
+        #expect(abs(afterCloseScreenRect.width - 44.0) <= 1.0)
+        #expect(abs(afterCloseScreenRect.maxX - containerScreenRect.maxX) <= 1.0)
+
+        // 5. Left-docked mode also keeps 44px rail docked on the left edge when collapsing from expanded.
+        controller.setPosition(.left)
+        container.setSidePanelPosition(.left)
+        controller.railView.simulateExpandToggleClick()
+        #expect(controller.layoutMode == .expanded)
+        controller.railView.simulateExpandToggleClick()
+        #expect(controller.layoutMode == .railOnly)
+        let leftRailWindow = try #require(panelView.window)
+        let leftRailScreenRect = leftRailWindow.convertToScreen(panelView.convert(panelView.bounds, to: nil))
+        #expect(abs(leftRailScreenRect.width - 44.0) <= 1.0)
+        #expect(abs(leftRailScreenRect.minX - containerScreenRect.minX) <= 1.0)
+
+        // 6. Closing completely hides the overlay window and leaves 0pt residual width.
+        controller.close(animated: false)
+        #expect(controller.layoutMode == .disabled)
+        #expect(controller.railView.currentWidthConstant == 0)
+        #expect(panelView.isHidden == true)
     }
 }

@@ -85,10 +85,20 @@ struct ColdStartAndWindowShellTests {
         #expect(AddressBarInputResolver.resolve("about:blank") == "about:blank")
 
         let searchResult = AddressBarInputResolver.resolve("swift 6 appkit promotion")
-        #expect(searchResult.hasPrefix("https://duckduckgo.com/?q="))
+        #expect(searchResult.hasPrefix("https://www.google.com/search?q="))
+
+        let ddgResult = AddressBarInputResolver.resolve("swift 6 appkit promotion", searchEngine: .duckDuckGo)
+        #expect(ddgResult.hasPrefix("https://duckduckgo.com/?q="))
+
+        let bingResult = AddressBarInputResolver.resolve("swift 6 appkit promotion", searchEngine: .bing)
+        #expect(bingResult.hasPrefix("https://www.bing.com/search?q="))
 
         let jsSchemeResult = AddressBarInputResolver.resolve("javascript:alert(1)")
-        #expect(jsSchemeResult.hasPrefix("https://duckduckgo.com/?q="))
+        #expect(jsSchemeResult.hasPrefix("https://www.google.com/search?q="))
+        let fileSchemeResult = AddressBarInputResolver.resolve("file:///etc/passwd")
+        #expect(fileSchemeResult.hasPrefix("https://www.google.com/search?q="))
+        let dataSchemeResult = AddressBarInputResolver.resolve("data:text/html,<script>alert(1)</script>")
+        #expect(dataSchemeResult.hasPrefix("https://www.google.com/search?q="))
 
         #expect(AddressBarInputResolver.origin(for: "https://News.Example.COM:443/article?id=1") == "https://news.example.com")
         #expect(AddressBarInputResolver.origin(for: "http://localhost:11434/api/tags") == "http://localhost:11434")
@@ -182,5 +192,193 @@ struct ColdStartAndWindowShellTests {
         #expect(blockedNav == false)
         #expect(tab.isLoading == false)
         #expect(tab.loadEndCount == initialLoadEnds + 2)
+    }
+
+    @Test("Web content container and CEF host are opaque, disable vibrancy, and sit outside/non-overlapping with all top-chrome NSVisualEffectViews")
+    func webContentAreaIsOpaqueAndIsolatedFromVisualEffectViews() throws {
+        _ = NSApplication.shared
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let windowController = BrowserWindowController(
+            coreService: coreService,
+            initialURL: "https://www.google.com/?hl=zh_TW"
+        )
+        defer { windowController.performCleanupOnClose() }
+
+        let window = try #require(windowController.window)
+        let contentView = try #require(window.contentView)
+        let webContainer = windowController.webContentContainer
+        let activeTab = try #require(windowController.tabManager.activeTab)
+        let hostView = try #require(activeTab.hostView)
+
+        #expect(window.isOpaque == true)
+        #expect(webContainer.isOpaque == true)
+        #expect(webContainer.allowsVibrancy == false)
+        #expect(hostView.isOpaque == true)
+        #expect(hostView.allowsVibrancy == false)
+
+        func hasVisualEffectAncestor(_ view: NSView) -> Bool {
+            var cursor = view.superview
+            while let current = cursor {
+                if current is NSVisualEffectView {
+                    return true
+                }
+                cursor = current.superview
+            }
+            return false
+        }
+
+        func isInsideSidePanel(_ view: NSView) -> Bool {
+            var cursor: NSView? = view
+            while let current = cursor {
+                if current is SidePanelRailView {
+                    return true
+                }
+                cursor = current.superview
+            }
+            return false
+        }
+
+        #expect(hasVisualEffectAncestor(webContainer) == false)
+        #expect(hasVisualEffectAncestor(hostView) == false)
+
+        func assertNoTopChromeVisualEffectOverlap() {
+            contentView.layoutSubtreeIfNeeded()
+            let webFrameInContent = webContainer.frame
+            #expect(webFrameInContent.width > 0)
+            #expect(webFrameInContent.height > 0)
+
+            var topChromeBehindWindowVisualEffects: [NSVisualEffectView] = []
+            var stack: [NSView] = [contentView]
+            while let current = stack.popLast() {
+                if let vev = current as? NSVisualEffectView,
+                   vev.blendingMode == .behindWindow,
+                   !isInsideSidePanel(vev)
+                {
+                    topChromeBehindWindowVisualEffects.append(vev)
+                }
+                stack.append(contentsOf: current.subviews)
+            }
+
+            // Must cover `rootVisualEffect`, `TabStripView.backgroundEffect`, and `UnifiedToolbarView.backgroundEffect`.
+            #expect(topChromeBehindWindowVisualEffects.count >= 3)
+            for vev in topChromeBehindWindowVisualEffects {
+                let vevFrameInContent = vev.convert(vev.bounds, to: contentView)
+                #expect(
+                    vevFrameInContent.intersects(webFrameInContent) == false,
+                    "Behind-window NSVisualEffectView frame \(vevFrameInContent) must not overlap webContentContainer frame \(webFrameInContent)"
+                )
+            }
+        }
+
+        // Verify both with Bookmarks Bar collapsed and expanded.
+        assertNoTopChromeVisualEffectOverlap()
+        windowController.prismToggleBookmarksBar(nil)
+        assertNoTopChromeVisualEffectOverlap()
+    }
+
+    @Test("PRISM_CEF_CACHE_DIR overrides default CEF cache directory only for non-empty absolute paths")
+    func cefCacheDirectoryEnvironmentOverride() {
+        let defaultURL = PrismAppDelegate.defaultCefCacheDirectoryURL(environment: [:])
+        #expect(defaultURL.path.hasSuffix("/com.projectprism.browser.macos/cef-cache"))
+
+        let overrideURL = PrismAppDelegate.defaultCefCacheDirectoryURL(
+            environment: ["PRISM_CEF_CACHE_DIR": "  /tmp/prism-verify/../prism-isolated-cef-cache  "]
+        )
+        #expect(overrideURL.path == "/tmp/prism-isolated-cef-cache")
+        #expect(overrideURL.hasDirectoryPath == true)
+
+        for invalidOverride in ["", "   \n\t ", "relative/cef-cache", "./cef-cache"] {
+            let fallbackURL = PrismAppDelegate.defaultCefCacheDirectoryURL(
+                environment: ["PRISM_CEF_CACHE_DIR": invalidOverride]
+            )
+            #expect(fallbackURL == defaultURL)
+        }
+    }
+
+    @Test("PrismAppDelegate exits early without opening a duplicate shell window when CEF notifies an existing instance")
+    func appDelegateEarlyExitOnAlreadyRunningRelaunchNotification() {
+        _ = NSApplication.shared
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let tempCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-relaunch-early-exit-\(UUID().uuidString)", isDirectory: true)
+        var capturedCachePath: String?
+        var earlyExitCount = 0
+
+        let delegate = PrismAppDelegate(
+            coreService: coreService,
+            autoInitializeCefRuntime: true,
+            cefCacheDirectoryURL: tempCache,
+            earlyExitHandler: {
+                earlyExitCount += 1
+            },
+            cefInitializer: { path in
+                capturedCachePath = path
+                return (initialized: false, relaunchNotified: true)
+            }
+        )
+        defer { delegate.windowManager.closeAllWindows() }
+
+        delegate.applicationDidFinishLaunching(
+            Notification(name: NSApplication.didFinishLaunchingNotification)
+        )
+
+        #expect(capturedCachePath == tempCache.path)
+        #expect(delegate.didInitializeCefRuntime == false)
+        #expect(delegate.didExitEarlyForExistingInstance == true)
+        #expect(earlyExitCount == 1)
+        #expect(delegate.windowManager.windowControllers.isEmpty == true)
+    }
+
+    @Test("handleAlreadyRunningAppRelaunch reuses existing native window, opens safe URL tabs, and rejects dangerous schemes")
+    func alreadyRunningAppRelaunchReusesNativeWindowAndRejectsDangerousSchemes() throws {
+        _ = NSApplication.shared
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let delegate = PrismAppDelegate(
+            coreService: coreService,
+            autoInitializeCefRuntime: false
+        )
+        defer { delegate.windowManager.closeAllWindows() }
+
+        // 1. Existing native window is reused and receives a new tab for valid https URLs.
+        let existingWindow = delegate.windowManager.openNewWindow(
+            initialURL: "https://example.com",
+            show: false
+        )
+        #expect(delegate.windowManager.windowCount == 1)
+        #expect(existingWindow.tabManager.tabCount == 1)
+
+        delegate.handleAlreadyRunningAppRelaunch(requestedURL: "https://swift.org/documentation")
+        #expect(delegate.windowManager.windowCount == 1)
+        #expect(existingWindow.tabManager.tabCount == 2)
+        #expect(existingWindow.tabManager.activeTab?.url == "https://swift.org/documentation")
+
+        // 2. Empty or nil URL activates existing window without spawning extra windows or tabs.
+        delegate.handleAlreadyRunningAppRelaunch(requestedURL: nil)
+        delegate.handleAlreadyRunningAppRelaunch(requestedURL: "   \n ")
+        #expect(delegate.windowManager.windowCount == 1)
+        #expect(existingWindow.tabManager.tabCount == 2)
+
+        // 3. Dangerous schemes must be rejected without creating tabs or navigating.
+        for dangerousURL in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:void(0)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+        ] {
+            delegate.handleAlreadyRunningAppRelaunch(requestedURL: dangerousURL)
+            #expect(delegate.windowManager.windowCount == 1)
+            #expect(existingWindow.tabManager.tabCount == 2)
+            #expect(existingWindow.tabManager.activeTab?.url == "https://swift.org/documentation")
+        }
+
+        // 4. When no windows remain open, relaunch opens a native window with safe URL (or default home on dangerous scheme).
+        delegate.windowManager.closeAllWindows()
+        #expect(delegate.windowManager.windowControllers.isEmpty)
+
+        delegate.handleAlreadyRunningAppRelaunch(requestedURL: "javascript:alert(1)")
+        #expect(delegate.windowManager.windowCount == 1)
+        let reopened = try #require(delegate.windowManager.windowControllers.first)
+        #expect(reopened.tabManager.activeTab?.url == AddressBarInputResolver.defaultHomeURL)
     }
 }

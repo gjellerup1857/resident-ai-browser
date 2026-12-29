@@ -83,6 +83,17 @@ public final class SystemKeychainBackend: KeychainBackendProtocol, Sendable {
         }
 
         if addStatus == errSecDuplicateItem {
+            // Delete and re-add instead of updating in place so macOS Login Keychain
+            // refreshes the item's ACL to the currently running binary's code signature
+            // (preventing `errSecAuthFailed` after ad-hoc development rebuilds).
+            let deleteStatus = SecItemDelete(baseQuery(account: account) as CFDictionary)
+            if deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound {
+                let readdStatus = SecItemAdd(addQuery as CFDictionary, nil)
+                if readdStatus == errSecSuccess {
+                    return
+                }
+                throw Self.mapStatus(readdStatus, operation: "SecItemAdd(replace)")
+            }
             let matchQuery = baseQuery(account: account)
             let updateAttributes = makeUpdateAttributes(data: data)
             let updateStatus = SecItemUpdate(

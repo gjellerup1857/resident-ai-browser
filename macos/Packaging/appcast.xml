@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"
+     xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"
+     xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Project Prism for macOS Updates</title>
+    <link>https://releases.projectprism.app/macos/appcast.xml</link>
+    <description>Official signed macOS Apple Silicon (arm64) release feed for Project Prism.</description>
+    <language>en</language>
+    <!--
+      Release Checklist:
+      Before publishing a notarized release DMG, generate the real Ed25519 signature and exact
+      byte length via Sparkle 2 `sign_update ProjectPrism-macOS-arm64.dmg` and update
+      `sparkle:edSignature` and `length` below.
+    -->
+    <item>
+      <title>Project Prism 1.0.0-alpha.1</title>
+      <pubDate>Sun, 27 Dec 2026 08:00:00 +0000</pubDate>
+      <sparkle:version>100</sparkle:version>
+      <sparkle:shortVersionString>1.0.0-alpha.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <h2>Project Prism 1.0.0-alpha.1 (macOS arm64 Alpha)</h2>
+        <ul>
+          <li>Pure native Swift 6 / AppKit browser shell powered by a single Rust core (<code>prism-core</code>) via Mozilla UniFFI.</li>
+          <li>Built-in Prism Shields (<code>adblock-rust</code>) network/cosmetic/YouTube ad blocking with 4x livestream protection.</li>
+          <li>Toggleable 44px native Side Panel Rail with Dual-Target CDP (<code>@sidepanel</code>) and physical teardown when disabled.</li>
+          <li>Two-tier security model: Zero-AI domains, Taint Tracking, unforgeable AppKit Red-Action <code>NSPanel</code>, <code>Esc</code> &lt; 100ms takeover, and Touch ID Security Expert Mode.</li>
+          <li>Bundled local <code>prism-mcp-server</code> (<code>stdio</code> &amp; <code>127.0.0.1</code> Streamable HTTP) for Cursor, Claude Desktop, and Gemini CLI.</li>
+          <li>30-second bookmark &amp; history migration for Chrome, Safari, and Arc (strictly excluding passwords and cookies).</li>
+        </ul>
+      ]]></description>
+      <enclosure
+        url="https://releases.projectprism.app/macos/ProjectPrism-1.0.0-alpha.1-arm64.dmg"
+        sparkle:version="100"
+        sparkle:shortVersionString="1.0.0-alpha.1"
+        sparkle:edSignature="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        sparkle:os="macos"
+        length="12582912"
+        type="application/octet-stream" />
+    </item>
+  </channel>
+</rss>

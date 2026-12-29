@@ -402,9 +402,9 @@ struct TabHibernationAndIntegrationTests {
         #expect(windowController.sidePanelController.state.effectiveTotalWidth == 424)
         #expect(prism_cef_host_active_instance_count() == baselineHosts + 2)
 
-        // Collapse to 6px edge grip -> expand back to 44px rail.
+        // Hidden collapse resolves strictly to 0pt (zero 6px residual edge strip) -> expand back to 44px rail.
         _ = windowController.sidePanelController.setLayoutMode(.collapsedEdge, animated: false)
-        #expect(windowController.sidePanelController.state.effectiveTotalWidth == 6)
+        #expect(windowController.sidePanelController.state.effectiveTotalWidth == 0)
         _ = windowController.sidePanelController.setLayoutMode(.railOnly, animated: false)
         #expect(windowController.sidePanelController.state.effectiveTotalWidth == 44)
         _ = windowController.sidePanelController.setLayoutMode(.expanded, animated: false)

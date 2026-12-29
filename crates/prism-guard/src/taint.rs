@@ -1,6 +1,12 @@
+use std::collections::VecDeque;
+
 use url::Url;
 
 use crate::types::{GuardActionKind, GuardError, SecurityPolicyConfig, TargetKind};
+
+/// Default upper bound on tracked session taint read sources to prevent unbounded memory growth
+/// under long-running, high-frequency MCP sessions.
+pub const DEFAULT_MAX_TAINT_RECORDS: usize = 512;
 
 /// Snapshot of the most recent source read by an agent session for stateful taint tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,24 +43,74 @@ impl TaintAssessment {
 }
 
 /// Tracks cross-origin (`source_origin != target_origin`) and cross-pane (`MainTab <-> @sidepanel`)
-/// untrusted data flow.
-#[derive(Debug, Clone, Default)]
+/// untrusted data flow using a bounded, recency-ordered ring buffer.
+#[derive(Debug, Clone)]
 pub struct TaintTracker {
-    recent_sources: Vec<TaintSourceRecord>,
+    recent_sources: VecDeque<TaintSourceRecord>,
+    max_records: usize,
+}
+
+impl Default for TaintTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TaintTracker {
+    /// Creates a `TaintTracker` with the default capacity limit ([`DEFAULT_MAX_TAINT_RECORDS`]).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_records(DEFAULT_MAX_TAINT_RECORDS)
+    }
+
+    /// Creates a `TaintTracker` bounded to at most `max_records` distinct `(pane, origin)` entries
+    /// (clamped to `>= 1` so stateful taint tracking can never be silently disabled).
+    pub fn with_max_records(max_records: usize) -> Self {
+        let bounded = max_records.max(1);
+        Self {
+            recent_sources: VecDeque::with_capacity(bounded.min(64)),
+            max_records: bounded,
+        }
+    }
+
+    /// Returns the configured maximum number of tracked source records.
+    pub const fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    /// Returns the current number of tracked source records.
+    pub fn len(&self) -> usize {
+        self.recent_sources.len()
+    }
+
+    /// Returns `true` if no read sources are currently recorded.
+    pub fn is_empty(&self) -> bool {
+        self.recent_sources.is_empty()
     }
 
     /// Records that the agent read content from `(pane, url)` during the current session.
+    ///
+    /// - Duplicate `(pane, origin)` records are refreshed to the most-recent tail position without
+    ///   increasing memory usage.
+    /// - When full (`len >= max_records`), the oldest entry at the front is evicted first.
     pub fn record_read(&mut self, pane: TargetKind, url: &str) {
         let origin = canonical_origin(url);
         let entry = TaintSourceRecord { pane, origin };
-        if !self.recent_sources.contains(&entry) {
-            self.recent_sources.push(entry);
+
+        if let Some(existing_idx) = self.recent_sources.iter().position(|rec| rec == &entry) {
+            if existing_idx + 1 != self.recent_sources.len() {
+                if let Some(existing) = self.recent_sources.remove(existing_idx) {
+                    self.recent_sources.push_back(existing);
+                }
+                self.recent_sources.make_contiguous();
+            }
+            return;
         }
+
+        while self.recent_sources.len() >= self.max_records {
+            self.recent_sources.pop_front();
+        }
+        self.recent_sources.push_back(entry);
+        self.recent_sources.make_contiguous();
     }
 
     /// Clears recorded session read sources (e.g., when a new user task begins).
@@ -62,9 +118,14 @@ impl TaintTracker {
         self.recent_sources.clear();
     }
 
-    /// Returns recorded session read sources (read-only).
+    /// Returns recorded session read sources in oldest-to-most-recent order (read-only).
     pub fn recent_sources(&self) -> &[TaintSourceRecord] {
-        &self.recent_sources
+        let (head, tail) = self.recent_sources.as_slices();
+        debug_assert!(
+            tail.is_empty(),
+            "TaintTracker maintains a contiguous VecDeque slice after every mutation"
+        );
+        head
     }
 
     /// Evaluates whether an action carries cross-origin or cross-pane taint.
@@ -249,5 +310,101 @@ pub fn canonical_origin(raw: &str) -> String {
             }
         }
         Err(_) => format!("opaque:{}", trimmed.to_ascii_lowercase()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_tracker_uses_bounded_capacity_and_clamps_zero() {
+        let default_tracker = TaintTracker::default();
+        assert_eq!(default_tracker.max_records(), DEFAULT_MAX_TAINT_RECORDS);
+        assert_eq!(default_tracker.max_records(), 512);
+        assert!(default_tracker.is_empty());
+
+        let min_tracker = TaintTracker::with_max_records(0);
+        assert_eq!(min_tracker.max_records(), 1);
+    }
+
+    #[test]
+    fn evicts_oldest_records_and_refreshes_duplicates_without_unbounded_growth() {
+        let mut tracker = TaintTracker::with_max_records(3);
+
+        tracker.record_read(TargetKind::MainTab, "https://a.example.com/1");
+        tracker.record_read(TargetKind::MainTab, "https://b.example.com/2");
+        tracker.record_read(TargetKind::SidePanel, "https://c.example.com/3");
+        assert_eq!(tracker.len(), 3);
+
+        // Re-reading an existing `(pane, origin)` refreshes it to the tail without growing.
+        tracker.record_read(TargetKind::MainTab, "https://a.example.com/other-path");
+        assert_eq!(tracker.len(), 3);
+        let origins: Vec<&str> = tracker
+            .recent_sources()
+            .iter()
+            .map(|r| r.origin.as_str())
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                "https://b.example.com",
+                "https://c.example.com",
+                "https://a.example.com"
+            ]
+        );
+
+        // Adding a 4th distinct source evicts the oldest (`b.example.com`), keeping `a.example.com`.
+        tracker.record_read(TargetKind::MainTab, "https://d.example.com/4");
+        assert_eq!(tracker.len(), 3);
+        let origins_after: Vec<&str> = tracker
+            .recent_sources()
+            .iter()
+            .map(|r| r.origin.as_str())
+            .collect();
+        assert_eq!(
+            origins_after,
+            vec![
+                "https://c.example.com",
+                "https://a.example.com",
+                "https://d.example.com"
+            ]
+        );
+
+        // Stress test: 2,000 unique origins MUST remain strictly bounded to `max_records`.
+        let mut stress = TaintTracker::with_max_records(64);
+        for i in 0..2_000usize {
+            stress.record_read(
+                if i % 2 == 0 {
+                    TargetKind::MainTab
+                } else {
+                    TargetKind::SidePanel
+                },
+                &format!("https://site-{i}.example.test/page"),
+            );
+            assert!(stress.len() <= 64);
+        }
+        assert_eq!(stress.len(), 64);
+        assert_eq!(stress.recent_sources().len(), 64);
+        assert_eq!(
+            stress.recent_sources().first().unwrap().origin,
+            "https://site-1936.example.test"
+        );
+        assert_eq!(
+            stress.recent_sources().last().unwrap().origin,
+            "https://site-1999.example.test"
+        );
+
+        // Cross-origin taint detection continues to work cleanly after wrap-around eviction.
+        let policy = SecurityPolicyConfig::safe_default();
+        let assessment = stress.evaluate_action_taint(
+            GuardActionKind::Type,
+            "https://destination.example.org/form",
+            TargetKind::MainTab,
+            None,
+            None,
+            &policy,
+        );
+        assert!(assessment.is_cross_origin_taint);
     }
 }

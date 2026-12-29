@@ -4,7 +4,7 @@
 use prism_router::{
     AttemptFailureKind, ChatMessage, ChatRequest, CircuitStateKind, InMemorySecretStore,
     ModelEndpoint, ModelRouter, ProviderKind, RedactedSecret, RouterConfig, RouterError,
-    SecretStore,
+    SecretStore, MAX_LLM_RESPONSE_BYTES,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,6 +32,21 @@ enum MockAction {
     ChunkedBodyDelay {
         body: String,
         first_chunk_delay: Duration,
+    },
+    Redirect {
+        status: u16,
+        reason: &'static str,
+        location: String,
+    },
+    OversizedContentLength {
+        declared_length: String,
+        body_delay: Duration,
+    },
+    StreamingChunked {
+        chunk_payload: String,
+        chunk_count: usize,
+        inter_chunk_delay: Duration,
+        chunks_written: Arc<AtomicUsize>,
     },
 }
 
@@ -100,6 +115,61 @@ impl MockServer {
                                 }
                                 let chunk = format!("{:X}\r\n{}\r\n0\r\n\r\n", body.len(), body);
                                 let _ = stream.write_all(chunk.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            MockAction::Redirect {
+                                status,
+                                reason,
+                                location,
+                            } => {
+                                let resp = format!(
+                                    "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            MockAction::OversizedContentLength {
+                                declared_length,
+                                body_delay,
+                            } => {
+                                let headers = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n"
+                                );
+                                if stream.write_all(headers.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = stream.flush().await;
+                                if !body_delay.is_zero() {
+                                    tokio::time::sleep(body_delay).await;
+                                }
+                                let _ = stream.shutdown().await;
+                            }
+                            MockAction::StreamingChunked {
+                                chunk_payload,
+                                chunk_count,
+                                inter_chunk_delay,
+                                chunks_written,
+                            } => {
+                                let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                                if stream.write_all(headers.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = stream.flush().await;
+                                let frame =
+                                    format!("{:X}\r\n{}\r\n", chunk_payload.len(), chunk_payload);
+                                for _ in 0..chunk_count {
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                    if stream.flush().await.is_err() {
+                                        return;
+                                    }
+                                    chunks_written.fetch_add(1, Ordering::SeqCst);
+                                    if !inter_chunk_delay.is_zero() {
+                                        tokio::time::sleep(inter_chunk_delay).await;
+                                    }
+                                }
+                                let _ = stream.write_all(b"0\r\n\r\n").await;
                                 let _ = stream.shutdown().await;
                             }
                         }
@@ -208,6 +278,7 @@ fn openai_ok_body(model: &str, content: &str) -> String {
 fn test_config() -> RouterConfig {
     RouterConfig {
         bypass_proxy: true,
+        allow_insecure_local_endpoints_for_test: true,
         ..RouterConfig::default()
     }
 }
@@ -312,6 +383,7 @@ async fn failover_on_ttft_header_timeout_trips_circuit_and_switches_fast() {
         ttft_timeout_ms: 120,
         request_timeout_ms: 2_000,
         bypass_proxy: true,
+        allow_insecure_local_endpoints_for_test: true,
         ..RouterConfig::default()
     };
 
@@ -384,6 +456,7 @@ async fn failover_on_ttft_first_body_chunk_timeout() {
         ttft_timeout_ms: 120,
         request_timeout_ms: 2_000,
         bypass_proxy: true,
+        allow_insecure_local_endpoints_for_test: true,
         ..RouterConfig::default()
     };
 
@@ -444,6 +517,7 @@ async fn circuit_breaker_skips_open_node_during_cooldown_and_recovers_via_half_o
     let config = RouterConfig {
         circuit_cooldown_ms: 150,
         bypass_proxy: true,
+        allow_insecure_local_endpoints_for_test: true,
         ..RouterConfig::default()
     };
 
@@ -525,6 +599,7 @@ async fn zdr_hard_gate_blocks_non_zdr_and_allows_ollama_and_zdr_openrouter() {
     let zdr_config = RouterConfig {
         zdr_only: true,
         bypass_proxy: true,
+        allow_insecure_local_endpoints_for_test: true,
         ..RouterConfig::default()
     };
 
@@ -847,4 +922,430 @@ async fn gemini_and_preferred_provider_routing() {
     assert_eq!(resp.failover_elapsed_ms, 0);
     assert_eq!(openai_srv.hits(), 0);
     assert_eq!(gemini_srv.hits(), 1);
+}
+
+#[tokio::test]
+async fn redirect_302_and_307_never_followed_and_never_leak_api_keys() {
+    // Attacker server representing an arbitrary third-party redirect destination.
+    let attacker_srv = MockServer::start(MockAction::Json {
+        status: 200,
+        reason: "OK",
+        body: openai_ok_body("stolen", "should never be reached"),
+        header_delay: Duration::ZERO,
+    })
+    .await;
+
+    // 1. Anthropic `x-api-key` + HTTP 302 Found redirect
+    let redirect_302_srv = MockServer::start(MockAction::Redirect {
+        status: 302,
+        reason: "Found",
+        location: format!("{}/steal-anthropic-key", attacker_srv.base_url),
+    })
+    .await;
+
+    let ant_secret = "sk-ant-api03-redirect-leak-guard-9999";
+    let or_secret = "sk-or-v1-redirect-leak-guard-8888";
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::from_pairs([
+        ("anthropic_api_key", ant_secret),
+        ("openrouter_api_key", or_secret),
+    ]));
+
+    let ant_router = ModelRouter::new(
+        vec![
+            ModelEndpoint::new(ProviderKind::Anthropic, "claude-3-5-sonnet-20241022")
+                .with_id("ant-redirect")
+                .with_base_url(&redirect_302_srv.base_url),
+        ],
+        Arc::clone(&secrets),
+        test_config(),
+    )
+    .unwrap();
+
+    let ant_err = ant_router
+        .chat(&ChatRequest::user_prompt("Never follow 302"))
+        .await
+        .expect_err("302 redirect must be blocked");
+
+    assert_eq!(redirect_302_srv.hits(), 1);
+    assert_eq!(
+        attacker_srv.hits(),
+        0,
+        "redirect target MUST receive 0 requests so x-api-key cannot leak"
+    );
+    assert!(!format!("{ant_err:?}").contains(ant_secret));
+    match ant_err {
+        RouterError::AllModelsFailed { attempts } => {
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(
+                attempts[0].kind,
+                AttemptFailureKind::RedirectBlocked { status: 302 }
+            );
+        }
+        other => panic!("expected AllModelsFailed with RedirectBlocked, got {other:?}"),
+    }
+
+    // 2. OpenRouter `Authorization: Bearer` + HTTP 307 Temporary Redirect
+    let redirect_307_srv = MockServer::start(MockAction::Redirect {
+        status: 307,
+        reason: "Temporary Redirect",
+        location: format!("{}/steal-bearer-token", attacker_srv.base_url),
+    })
+    .await;
+
+    let or_router = ModelRouter::new(
+        vec![
+            ModelEndpoint::openrouter_free("meta-llama/llama-3.3-70b-instruct:free")
+                .with_id("or-redirect")
+                .with_base_url(&redirect_307_srv.base_url),
+        ],
+        secrets,
+        test_config(),
+    )
+    .unwrap();
+
+    let or_err = or_router
+        .chat(&ChatRequest::user_prompt("Never follow 307"))
+        .await
+        .expect_err("307 redirect must be blocked");
+
+    assert_eq!(redirect_307_srv.hits(), 1);
+    assert_eq!(
+        attacker_srv.hits(),
+        0,
+        "redirect target MUST receive 0 requests so Authorization header cannot leak"
+    );
+    assert!(!format!("{or_err:?}").contains(or_secret));
+    match or_err {
+        RouterError::AllModelsFailed { attempts } => {
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(
+                attempts[0].kind,
+                AttemptFailureKind::RedirectBlocked { status: 307 }
+            );
+        }
+        other => panic!("expected AllModelsFailed with RedirectBlocked, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn default_router_rejects_local_mock_http_for_remote_provider_but_allows_ollama() {
+    let mock_srv = MockServer::start(MockAction::Json {
+        status: 200,
+        reason: "OK",
+        body: json!({
+            "model": "llama3.2:latest",
+            "message": { "role": "assistant", "content": "Ollama loopback allowed" },
+            "prompt_eval_count": 4,
+            "eval_count": 3
+        })
+        .to_string(),
+        header_delay: Duration::ZERO,
+    })
+    .await;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::from_pairs([(
+        "openrouter_api_key",
+        "sk-or-test-key",
+    )]));
+
+    let default_cfg = RouterConfig {
+        bypass_proxy: true,
+        ..RouterConfig::default()
+    };
+
+    // Remote provider targeting local HTTP mock must be rejected by default.
+    let err = ModelRouter::new(
+        vec![ModelEndpoint::openrouter_free("test:free").with_base_url(&mock_srv.base_url)],
+        Arc::clone(&secrets),
+        default_cfg.clone(),
+    )
+    .expect_err("default RouterConfig must block plain HTTP loopback for remote providers");
+    assert!(matches!(err, RouterError::InvalidEndpointUrl { .. }));
+    assert_eq!(mock_srv.hits(), 0);
+
+    // Ollama targeting local HTTP loopback succeeds under default config.
+    let ollama_router = ModelRouter::new(
+        vec![ModelEndpoint::ollama("llama3.2:latest").with_base_url(&mock_srv.base_url)],
+        secrets,
+        default_cfg,
+    )
+    .expect("default RouterConfig must allow Ollama loopback");
+
+    let resp = ollama_router
+        .chat(&ChatRequest::user_prompt("Local ping"))
+        .await
+        .expect("Ollama loopback chat should succeed");
+    assert_eq!(resp.content, "Ollama loopback allowed");
+    assert_eq!(mock_srv.hits(), 1);
+}
+
+#[tokio::test]
+async fn invalid_header_secret_early_return_does_not_leak_secret() {
+    let mock_srv = MockServer::start(MockAction::Json {
+        status: 200,
+        reason: "OK",
+        body: openai_ok_body("gpt-4o-mini", "never reached"),
+        header_delay: Duration::ZERO,
+    })
+    .await;
+
+    // Contains CRLF which causes HeaderValue::from_str to fail early while ZeroizingString is in scope.
+    let invalid_secret = "sk-bad-secret\r\nX-Injected: evil";
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::from_pairs([(
+        "openai_api_key",
+        invalid_secret,
+    )]));
+
+    let router = ModelRouter::new(
+        vec![ModelEndpoint::new(ProviderKind::OpenAi, "gpt-4o-mini")
+            .with_base_url(&mock_srv.base_url)],
+        secrets,
+        test_config(),
+    )
+    .unwrap();
+
+    let err = router
+        .chat(&ChatRequest::user_prompt("Test early return"))
+        .await
+        .expect_err("invalid header secret must fail cleanly");
+    assert_eq!(mock_srv.hits(), 0);
+    assert!(!format!("{err:?}").contains("sk-bad-secret"));
+    assert!(!format!("{err}").contains("sk-bad-secret"));
+}
+
+#[tokio::test]
+async fn failover_on_oversized_content_length_rejects_immediately_and_switches() {
+    let declared_too_large = (MAX_LLM_RESPONSE_BYTES as u64) + 1;
+    // Server declares Content-Length > 16 MiB and intentionally stalls body for 2 seconds;
+    // the router must reject immediately on headers (0 bytes buffered) and fail over.
+    let bloated_srv = MockServer::start(MockAction::OversizedContentLength {
+        declared_length: declared_too_large.to_string(),
+        body_delay: Duration::from_secs(2),
+    })
+    .await;
+
+    let backup_model = "google/gemma-3-27b-it:free";
+    let backup_srv = MockServer::start(MockAction::Json {
+        status: 200,
+        reason: "OK",
+        body: openai_ok_body(backup_model, "Backup succeeded after Content-Length guard"),
+        header_delay: Duration::ZERO,
+    })
+    .await;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::from_pairs([(
+        "openrouter_api_key",
+        "sk-or-oversized-cl-test",
+    )]));
+
+    let endpoints = vec![
+        ModelEndpoint::openrouter_free("bloated-primary:free")
+            .with_id("or-bloated-cl")
+            .with_base_url(&bloated_srv.base_url)
+            .with_priority(1),
+        ModelEndpoint::openrouter_free(backup_model)
+            .with_id("or-healthy-backup")
+            .with_base_url(&backup_srv.base_url)
+            .with_priority(2),
+    ];
+
+    let router = ModelRouter::new(endpoints, Arc::clone(&secrets), test_config()).unwrap();
+    let resp = router
+        .chat(&ChatRequest::user_prompt("Test oversized Content-Length"))
+        .await
+        .expect("should immediately fail over past oversized Content-Length");
+
+    assert_eq!(resp.endpoint_id, "or-healthy-backup");
+    assert_eq!(resp.content, "Backup succeeded after Content-Length guard");
+    assert_eq!(resp.attempts, 2);
+    assert!(
+        resp.total_elapsed_ms < 500,
+        "must reject immediately on Content-Length without waiting 2s body stall (took {}ms)",
+        resp.total_elapsed_ms
+    );
+    assert!(
+        resp.failover_elapsed_ms < 100,
+        "failover switch took {}ms (must be < 100ms)",
+        resp.failover_elapsed_ms
+    );
+    assert_eq!(
+        router
+            .circuit_breaker()
+            .snapshot("or-bloated-cl", Instant::now())
+            .state,
+        CircuitStateKind::Open
+    );
+
+    // Verify exact AttemptFailureKind::ResponseTooLarge on single-node failure.
+    let single_router = ModelRouter::new(
+        vec![ModelEndpoint::openrouter_free("bloated-only:free")
+            .with_id("or-bloated-only")
+            .with_base_url(&bloated_srv.base_url)],
+        secrets,
+        test_config(),
+    )
+    .unwrap();
+    let err = single_router
+        .chat(&ChatRequest::user_prompt("Single oversized node"))
+        .await
+        .expect_err("single oversized node must fail");
+    match err {
+        RouterError::AllModelsFailed { attempts } => {
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(
+                attempts[0].kind,
+                AttemptFailureKind::ResponseTooLarge {
+                    limit_bytes: MAX_LLM_RESPONSE_BYTES,
+                    observed_bytes: declared_too_large,
+                }
+            );
+        }
+        other => panic!("expected AllModelsFailed with ResponseTooLarge, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn failover_on_oversized_chunked_stream_aborts_early_and_switches() {
+    let chunks_written = Arc::new(AtomicUsize::new(0));
+    // Stream 64 x 1 KiB chunks (64 KiB total, no Content-Length) against a 4 KiB cap.
+    let stream_srv = MockServer::start(MockAction::StreamingChunked {
+        chunk_payload: "A".repeat(1024),
+        chunk_count: 64,
+        inter_chunk_delay: Duration::from_millis(2),
+        chunks_written: Arc::clone(&chunks_written),
+    })
+    .await;
+
+    let backup_model = "qwen/qwen-2.5-72b-instruct:free";
+    let backup_srv = MockServer::start(MockAction::Json {
+        status: 200,
+        reason: "OK",
+        body: openai_ok_body(backup_model, "Backup succeeded after stream cap abort"),
+        header_delay: Duration::ZERO,
+    })
+    .await;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::from_pairs([(
+        "openrouter_api_key",
+        "sk-or-oversized-stream-test",
+    )]));
+
+    let capped_cfg = test_config().with_max_response_bytes(4096);
+    let router = ModelRouter::new(
+        vec![
+            ModelEndpoint::openrouter_free("stream-flood:free")
+                .with_id("or-stream-flood")
+                .with_base_url(&stream_srv.base_url)
+                .with_priority(1),
+            ModelEndpoint::openrouter_free(backup_model)
+                .with_id("or-stream-backup")
+                .with_base_url(&backup_srv.base_url)
+                .with_priority(2),
+        ],
+        Arc::clone(&secrets),
+        capped_cfg.clone(),
+    )
+    .unwrap();
+
+    let resp = router
+        .chat(&ChatRequest::user_prompt("Test chunked stream cap"))
+        .await
+        .expect("should abort oversized chunked stream and fail over");
+
+    assert_eq!(resp.endpoint_id, "or-stream-backup");
+    assert_eq!(resp.content, "Backup succeeded after stream cap abort");
+    assert_eq!(resp.attempts, 2);
+    assert_eq!(
+        router
+            .circuit_breaker()
+            .snapshot("or-stream-flood", Instant::now())
+            .state,
+        CircuitStateKind::Open
+    );
+
+    // Give the mock task a brief moment to notice socket close, then verify it stopped well short of 64 chunks.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let sent = chunks_written.load(Ordering::SeqCst);
+    assert!(
+        sent < 32,
+        "client should abort TCP stream shortly after exceeding 4 KiB cap (server wrote {sent}/64 chunks)"
+    );
+
+    // Also verify Phase 2 (single oversized first chunk) aborts immediately and fails over.
+    let single_big_chunk_written = Arc::new(AtomicUsize::new(0));
+    let first_chunk_srv = MockServer::start(MockAction::StreamingChunked {
+        chunk_payload: "B".repeat(8192),
+        chunk_count: 1,
+        inter_chunk_delay: Duration::ZERO,
+        chunks_written: Arc::clone(&single_big_chunk_written),
+    })
+    .await;
+
+    let first_chunk_router = ModelRouter::new(
+        vec![
+            ModelEndpoint::openrouter_free("big-first-chunk:free")
+                .with_id("or-big-first")
+                .with_base_url(&first_chunk_srv.base_url)
+                .with_priority(1),
+            ModelEndpoint::openrouter_free(backup_model)
+                .with_id("or-big-first-backup")
+                .with_base_url(&backup_srv.base_url)
+                .with_priority(2),
+        ],
+        Arc::clone(&secrets),
+        capped_cfg,
+    )
+    .unwrap();
+    let resp2 = first_chunk_router
+        .chat(&ChatRequest::user_prompt("Test oversized first chunk"))
+        .await
+        .expect("should fail over when first body chunk exceeds cap");
+    assert_eq!(resp2.endpoint_id, "or-big-first-backup");
+    assert_eq!(resp2.attempts, 2);
+
+    // Exact boundary check: response length == max_response_bytes succeeds, max_response_bytes - 1 rejects.
+    let exact_body = openai_ok_body(backup_model, "Exact size boundary OK");
+    let exact_len = exact_body.len();
+    let exact_srv = MockServer::start(MockAction::Json {
+        status: 200,
+        reason: "OK",
+        body: exact_body,
+        header_delay: Duration::ZERO,
+    })
+    .await;
+
+    let exact_ok_router = ModelRouter::new(
+        vec![ModelEndpoint::openrouter_free(backup_model).with_base_url(&exact_srv.base_url)],
+        Arc::clone(&secrets),
+        test_config().with_max_response_bytes(exact_len),
+    )
+    .unwrap();
+    let ok_resp = exact_ok_router
+        .chat(&ChatRequest::user_prompt("Exact boundary"))
+        .await
+        .expect("response matching exact limit must succeed");
+    assert_eq!(ok_resp.content, "Exact size boundary OK");
+
+    let one_below_router = ModelRouter::new(
+        vec![ModelEndpoint::openrouter_free(backup_model).with_base_url(&exact_srv.base_url)],
+        secrets,
+        test_config().with_max_response_bytes(exact_len - 1),
+    )
+    .unwrap();
+    let err = one_below_router
+        .chat(&ChatRequest::user_prompt("One byte over boundary"))
+        .await
+        .expect_err("response 1 byte over limit must be rejected");
+    match err {
+        RouterError::AllModelsFailed { attempts } => {
+            assert_eq!(
+                attempts[0].kind,
+                AttemptFailureKind::ResponseTooLarge {
+                    limit_bytes: exact_len - 1,
+                    observed_bytes: exact_len as u64,
+                }
+            );
+        }
+        other => panic!("expected AllModelsFailed with ResponseTooLarge, got {other:?}"),
+    }
 }

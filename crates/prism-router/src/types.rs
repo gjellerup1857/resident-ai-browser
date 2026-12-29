@@ -1,5 +1,6 @@
 //! Core domain types, endpoint definitions, configuration, and errors for `prism-router`.
 
+use crate::router::MAX_LLM_RESPONSE_BYTES;
 use crate::secret::SecretStoreError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -16,6 +17,10 @@ pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 
 /// Default circuit-breaker open cooldown in milliseconds.
 pub const DEFAULT_CIRCUIT_COOLDOWN_MS: u64 = 30_000;
+
+fn default_max_response_bytes() -> usize {
+    MAX_LLM_RESPONSE_BYTES
+}
 
 /// Supported LLM providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -351,6 +356,18 @@ pub struct RouterConfig {
     pub openrouter_title: String,
     /// Bypass system/env HTTP proxies (useful for loopback-only tests or direct connections).
     pub bypass_proxy: bool,
+    /// Maximum HTTP response body size (in bytes) accepted from an upstream LLM endpoint
+    /// before aborting the stream and failing over (default & hard ceiling: [`MAX_LLM_RESPONSE_BYTES`]).
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
+    /// Test-only escape hatch permitting plain HTTP loopback (`127.0.0.1`,
+    /// `localhost`, `[::1]`) base URLs for remote providers when exercising
+    /// local mock servers.
+    ///
+    /// Always defaults to `false` and is excluded from serde deserialization
+    /// so external configuration cannot weaken HTTPS / anti-SSRF enforcement.
+    #[serde(skip)]
+    pub allow_insecure_local_endpoints_for_test: bool,
 }
 
 impl Default for RouterConfig {
@@ -364,6 +381,34 @@ impl Default for RouterConfig {
             openrouter_referer: "https://projectprism.app".to_string(),
             openrouter_title: "Project Prism".to_string(),
             bypass_proxy: false,
+            max_response_bytes: MAX_LLM_RESPONSE_BYTES,
+            allow_insecure_local_endpoints_for_test: false,
+        }
+    }
+}
+
+impl RouterConfig {
+    /// Explicitly toggles the test-only loopback HTTP exception for remote
+    /// providers. Production callers MUST leave this `false` (the default).
+    pub fn with_allow_insecure_local_endpoints_for_test(mut self, allow: bool) -> Self {
+        self.allow_insecure_local_endpoints_for_test = allow;
+        self
+    }
+
+    /// Overrides the maximum response body size in bytes (clamped to `1..=MAX_LLM_RESPONSE_BYTES`
+    /// at runtime; `0` falls back to [`MAX_LLM_RESPONSE_BYTES`]).
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Returns the effective response size limit enforced during HTTP streaming,
+    /// guaranteed never to be `0` and never to exceed [`MAX_LLM_RESPONSE_BYTES`].
+    pub const fn effective_max_response_bytes(&self) -> usize {
+        if self.max_response_bytes == 0 || self.max_response_bytes > MAX_LLM_RESPONSE_BYTES {
+            MAX_LLM_RESPONSE_BYTES
+        } else {
+            self.max_response_bytes
         }
     }
 }
@@ -371,14 +416,34 @@ impl Default for RouterConfig {
 /// Categorized reason why a single candidate endpoint failed or was skipped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptFailureKind {
-    CircuitOpen { remaining_ms: u64 },
+    CircuitOpen {
+        remaining_ms: u64,
+    },
     RateLimited429,
-    ServerError5xx { status: u16 },
-    ClientError4xx { status: u16 },
-    TtftTimeout { elapsed_ms: u64, timeout_ms: u64 },
-    RequestTimeout { timeout_ms: u64 },
+    ServerError5xx {
+        status: u16,
+    },
+    ClientError4xx {
+        status: u16,
+    },
+    RedirectBlocked {
+        status: u16,
+    },
+    TtftTimeout {
+        elapsed_ms: u64,
+        timeout_ms: u64,
+    },
+    RequestTimeout {
+        timeout_ms: u64,
+    },
+    ResponseTooLarge {
+        limit_bytes: usize,
+        observed_bytes: u64,
+    },
     ConnectionError,
-    MissingSecret { secret_key: String },
+    MissingSecret {
+        secret_key: String,
+    },
     InvalidResponse,
 }
 
@@ -409,6 +474,9 @@ pub enum RouterError {
 
     #[error("secret store error: {0}")]
     SecretStore(#[from] SecretStoreError),
+
+    #[error("invalid endpoint URL for '{endpoint_id}': {reason}")]
+    InvalidEndpointUrl { endpoint_id: String, reason: String },
 
     #[error("failed to initialize HTTP client: {0}")]
     HttpClientInit(String),

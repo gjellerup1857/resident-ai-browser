@@ -10,8 +10,9 @@ import PrismCoreService
 // Manages an isolated `PrismCefHostHandle` (`target_kind = .sidePanel`,
 // `target_id = "@sidepanel"`), synchronous `OnBeforeResourceLoad` Prism Shields
 // interception, physical teardown on close/disable (zero retained RAM),
-// Rust `PrismCoreService.controlSidepanel` synchronization, and dual
-// macOS Window + YouTube Video full-screen auto-hide.
+// Rust `PrismCoreService.controlSidepanel` synchronization, Ora AI custom slot
+// switching, `+` active-tab pinning with persistence, `>` vs `X` (reset-to-Google)
+// lifecycle semantics, and dual macOS Window + YouTube Video full-screen auto-hide.
 
 private final class SidePanelInterceptorContext: Sendable {
     let coreService: PrismCoreService
@@ -203,6 +204,7 @@ private final class SidePanelObserverBox: @unchecked Sendable {
 
 /// Coordinates the macOS Native 44px Side Panel Rail (`@sidepanel`), owning its independent
 /// `PrismCefHostHandle` lifecycle, Rust `PrismCoreService` synchronization, AI Read gating,
+/// Ora AI custom view slot, pinned shortcut persistence, `>` vs `X` reset semantics,
 /// and full-screen auto-hide behavior.
 @MainActor
 public final class SidePanelController: SidePanelSlotProviding, SidePanelRailViewDelegate {
@@ -211,6 +213,8 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
 
     private let notificationCenter: NotificationCenter
     private let observerBox: SidePanelObserverBox
+    private let pinnedAppsStore: UserDefaults?
+    private let pinnedAppsStorageKey: String
 
     private var cefHostBox: SidePanelCefHostBox?
     private var modeBeforeCollapse: SidePanelLayoutMode = .expanded
@@ -226,10 +230,16 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
 
     /// Invoked whenever `state` mutates so `BrowserWindowController` or tests can observe updates.
     public var onStateChanged: ((SidePanelState) -> Void)?
-    /// Invoked when the user presses `Esc` inside the side-panel address field.
+    /// Invoked when the user presses `Esc` inside the side panel.
     public var onEmergencyCancelAgent: (() -> Void)?
     /// Invoked when `@agent-ui` requests highlighting a cited excerpt inside `@sidepanel`.
     public var onHighlightExcerpt: ((String) -> Void)?
+    /// Optional integration hook invoked when the user clicks `+` to pin the active main browser tab.
+    public var onAddActiveMainTabToPanel: (() -> Void)?
+    /// Optional pull-based provider used when `+` is clicked and `onAddActiveMainTabToPanel` is `nil`.
+    public var activeMainTabProvider: (() -> SidePanelMainTabSnapshot?)?
+    /// Optional integration hook invoked when the user selects the Ora AI entry button on the 44px rail.
+    public var onSelectOraAI: (() -> Void)?
 
     // MARK: - SidePanelSlotProviding
 
@@ -246,8 +256,22 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
             if !state.isFeatureEnabled {
                 state.isFeatureEnabled = true
             }
-            let targetMode = (lastNonDisabledMode == .disabled) ? .railOnly : lastNonDisabledMode
-            if !hasLiveWebContents {
+            let targetMode: SidePanelLayoutMode
+            if lastNonDisabledMode == .disabled || lastNonDisabledMode == .collapsedEdge {
+                targetMode = .expanded
+            } else {
+                targetMode = lastNonDisabledMode
+            }
+            if state.shouldResetToGoogleOnNextOpen && targetMode == .expanded {
+                _ = try? open(
+                    url: SidePanelMetrics.resetToGoogleURL,
+                    layoutMode: .expanded,
+                    aiReadEnabled: state.isAiReadEnabled,
+                    animated: animated
+                )
+            } else if state.activeContentKind == .oraAI {
+                _ = setLayoutMode(targetMode, animated: animated)
+            } else if !hasLiveWebContents {
                 _ = try? open(
                     url: state.currentUrl ?? defaultOpenURL(),
                     layoutMode: targetMode,
@@ -277,6 +301,11 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     public var hostView: NSView? {
         guard let handle = cefHostHandle else { return nil }
         return prism_cef_host_get_view(handle)
+    }
+
+    /// Currently mounted custom native panel view (e.g. Ora AI), if any.
+    public var customPanelView: NSView? {
+        railView.mountedCustomPanelView
     }
 
     public var currentUrl: String? {
@@ -319,6 +348,14 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         state.pinnedApps
     }
 
+    public var activeContentKind: SidePanelContentKind {
+        state.activeContentKind
+    }
+
+    public var shouldResetToGoogleOnNextOpen: Bool {
+        state.shouldResetToGoogleOnNextOpen
+    }
+
     // MARK: - Initialization
 
     public init(
@@ -327,13 +364,42 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         initialLayoutMode: SidePanelLayoutMode = .disabled,
         initialAiReadEnabled: Bool = true,
         contentWidth: CGFloat = SidePanelMetrics.defaultContentWidth,
-        pinnedApps: [SidePanelPinnedApp] = SidePanelPinnedApp.defaultBuiltInApps,
-        notificationCenter: NotificationCenter = .default
+        pinnedApps: [SidePanelPinnedApp]? = nil,
+        notificationCenter: NotificationCenter = .default,
+        pinnedAppsStore: UserDefaults? = .standard,
+        pinnedAppsStorageKey: String = SidePanelPinnedAppsPersistence.defaultStorageKey,
+        faviconCache: FaviconCache = .shared
     ) {
         self.coreService = coreService
-        self.railView = SidePanelRailView()
+        self.railView = SidePanelRailView(faviconCache: faviconCache)
         self.notificationCenter = notificationCenter
         self.observerBox = SidePanelObserverBox(center: notificationCenter)
+
+        // Respect explicit `nil` and custom test suites; avoid polluting `.standard` for ephemeral `:memory:` cores.
+        let effectiveStore: UserDefaults?
+        if let pinnedAppsStore {
+            if pinnedAppsStore === UserDefaults.standard
+                && (coreService.dataDirectoryPath == ":memory:" || coreService.dataDirectoryPath.isEmpty)
+            {
+                effectiveStore = nil
+            } else {
+                effectiveStore = pinnedAppsStore
+            }
+        } else {
+            effectiveStore = nil
+        }
+        self.pinnedAppsStore = effectiveStore
+        self.pinnedAppsStorageKey = pinnedAppsStorageKey
+
+        let resolvedPinnedApps: [SidePanelPinnedApp]
+        if let explicitApps = pinnedApps {
+            resolvedPinnedApps = explicitApps
+        } else if let persisted = SidePanelPinnedAppsPersistence.load(from: effectiveStore, key: pinnedAppsStorageKey) {
+            resolvedPinnedApps = persisted
+        } else {
+            resolvedPinnedApps = SidePanelPinnedApp.defaultBuiltInApps
+        }
+
         self.state = SidePanelState(
             isFeatureEnabled: isFeatureEnabled,
             layoutMode: .disabled,
@@ -345,12 +411,14 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
             isAiReadEnabled: initialAiReadEnabled,
             hasLiveWebContents: false,
             activePinnedAppID: nil,
-            pinnedApps: pinnedApps,
+            pinnedApps: resolvedPinnedApps,
             blockedRequestCount: 0,
             canGoBack: false,
             canGoForward: false,
             isLoading: false,
-            lastNavigationErrorMessage: nil
+            lastNavigationErrorMessage: nil,
+            activeContentKind: .web,
+            shouldResetToGoogleOnNextOpen: false
         )
 
         self.railView.delegate = self
@@ -359,7 +427,7 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
 
         if isFeatureEnabled && initialLayoutMode != .disabled {
             _ = try? open(
-                url: pinnedApps.first?.url ?? SidePanelMetrics.defaultInitialURL,
+                url: resolvedPinnedApps.first?.url ?? SidePanelMetrics.defaultInitialURL,
                 layoutMode: initialLayoutMode,
                 aiReadEnabled: initialAiReadEnabled,
                 animated: false
@@ -380,7 +448,7 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     ) -> Bool {
         if !enabled {
             state.isFeatureEnabled = false
-            performPhysicalTeardown(animated: animated)
+            performPhysicalTeardown(animated: animated, preserveResetFlag: false)
             return true
         }
 
@@ -388,7 +456,9 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         if openLayoutMode != .disabled && !hasLiveWebContents {
             do {
                 _ = try open(
-                    url: state.currentUrl ?? defaultOpenURL(),
+                    url: state.shouldResetToGoogleOnNextOpen
+                        ? SidePanelMetrics.resetToGoogleURL
+                        : (state.currentUrl ?? defaultOpenURL()),
                     layoutMode: openLayoutMode,
                     aiReadEnabled: state.isAiReadEnabled,
                     animated: animated
@@ -404,11 +474,61 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         return true
     }
 
-    // MARK: - Lifecycle: Open, Close (Physical Teardown), and Window Cleanup
+    // MARK: - Custom Native Panel Slot (Ora AI)
+
+    /// Mounts or clears a custom native `NSView` (such as `OraAISidebarView`) inside the Side Panel's
+    /// opaque custom slot without disturbing the independent CEF webpage view.
+    public func setCustomPanelView(_ view: NSView?) {
+        railView.setCustomPanelView(view)
+    }
+
+    /// Expands the Side Panel and switches the content pane to the native Ora AI slot.
+    /// Does not unnecessarily allocate an extra CEF host if none is running.
+    public func showOraAIPanel(animated: Bool = false) {
+        state.isFeatureEnabled = true
+        state.shouldResetToGoogleOnNextOpen = false
+        state.activeContentKind = .oraAI
+        state.activePinnedAppID = nil
+        state.layoutMode = .expanded
+        lastNonDisabledMode = .expanded
+        modeBeforeCollapse = .expanded
+        clearNavigationError()
+        onSelectOraAI?()
+        commitState(animated: animated)
+    }
+
+    /// Toggles the native Ora AI panel between expanded and collapsed 44px rail.
+    public func toggleOraAIPanel(animated: Bool = false) {
+        if state.layoutMode == .expanded && state.activeContentKind == .oraAI {
+            _ = setLayoutMode(.railOnly, animated: animated)
+        } else {
+            showOraAIPanel(animated: animated)
+        }
+    }
+
+    /// Switches the expanded content pane back to the isolated CEF webpage view.
+    public func showWebPanel(animated: Bool = false) {
+        state.activeContentKind = .web
+        if state.layoutMode == .expanded && (!hasLiveWebContents || state.shouldResetToGoogleOnNextOpen) {
+            _ = try? open(
+                url: nil,
+                layoutMode: .expanded,
+                aiReadEnabled: state.isAiReadEnabled,
+                animated: animated
+            )
+            return
+        }
+        commitState(animated: animated)
+    }
+
+    // MARK: - Lifecycle: Open, Close (Physical Teardown), Reset to Google, and Window Cleanup
 
     /// Opens the Native Side Panel Rail, allocates an independent `PrismCefHostHandle`
     /// (`target_kind = .sidePanel`, `target_id = "@sidepanel"`), registers synchronous
     /// `OnBeforeResourceLoad` Prism Shields interception, and synchronizes Rust `PrismCoreService`.
+    ///
+    /// If `url == nil` and `shouldResetToGoogleOnNextOpen == true` (set by the bottom `X` button),
+    /// automatically loads `https://www.google.com/` and clears the reset flag.
     @discardableResult
     public func open(
         url: String? = nil,
@@ -425,9 +545,15 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
             )
         }
 
-        let targetURL = AddressBarInputResolver.resolve(
-            url ?? state.currentUrl ?? defaultOpenURL()
-        )
+        let rawTargetURL: String
+        if let explicitURL = url {
+            rawTargetURL = explicitURL
+        } else if state.shouldResetToGoogleOnNextOpen {
+            rawTargetURL = SidePanelMetrics.resetToGoogleURL
+        } else {
+            rawTargetURL = state.currentUrl ?? defaultOpenURL()
+        }
+        let targetURL = AddressBarInputResolver.resolve(rawTargetURL)
         let desiredAiRead = aiReadEnabled ?? state.isAiReadEnabled
 
         // Gate via Rust PrismEngine FIRST so Zero-AI / Taint rejections never load or leak a CEF host.
@@ -474,7 +600,7 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
                 }
                 if !accepted {
                     syncBlockedCountFromHost()
-                    shieldsBlockedMessage = "Blocked by Prism Shields: \(authoritativeURL)"
+                    shieldsBlockedMessage = "已封鎖資源：\(authoritativeURL)"
                 }
                 prism_cef_host_refresh_view_display(existingHandle)
             }
@@ -501,6 +627,8 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         clearNavigationError()
         state.lastNavigationErrorMessage = shieldsBlockedMessage
         state.isFeatureEnabled = true
+        state.activeContentKind = .web
+        state.shouldResetToGoogleOnNextOpen = false
         state.layoutMode = layoutMode
         lastNonDisabledMode = layoutMode
         if layoutMode == .railOnly || layoutMode == .expanded {
@@ -514,10 +642,48 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         return rustResult
     }
 
-    /// Closes the Side Panel and physically destroys its independent `PrismCefHostHandle`
-    /// (`prism_cef_host_teardown_webcontents` + `prism_cef_host_destroy`) so zero RAM remains.
+    /// Closes the active side-panel webpage/content (bottom `X` button behavior):
+    /// physically tears down the current CEF host, clears cached page state, marks
+    /// `shouldResetToGoogleOnNextOpen = true`, and collapses the content pane back to the 44px rail.
+    /// When reopened (`<` or toolbar toggle), automatically loads `https://www.google.com/`.
+    ///
+    /// Clicking `X` a second time while already reset in `.railOnly` hides the 44px rail to `0pt`
+    /// while preserving `shouldResetToGoogleOnNextOpen = true`.
+    public func closeContentAndReset(animated: Bool = false) {
+        let alreadyResetInRail = state.layoutMode == .railOnly
+            && !hasLiveWebContents
+            && state.activeContentKind == .web
+            && state.shouldResetToGoogleOnNextOpen
+
+        teardownLiveWebContentsOnly()
+
+        state.currentUrl = nil
+        state.currentTitle = "Side Panel"
+        state.hasLiveWebContents = false
+        state.activePinnedAppID = nil
+        state.activeContentKind = .web
+        state.blockedRequestCount = 0
+        state.canGoBack = false
+        state.canGoForward = false
+        state.isLoading = false
+        state.shouldResetToGoogleOnNextOpen = true
+        clearNavigationError()
+
+        if alreadyResetInRail {
+            state.layoutMode = .disabled
+        } else {
+            state.layoutMode = .railOnly
+            lastNonDisabledMode = .railOnly
+            modeBeforeCollapse = .railOnly
+        }
+        commitState(animated: animated)
+    }
+
+    /// Closes the Side Panel completely (`0pt` width) and physically destroys its independent
+    /// `PrismCefHostHandle` (`prism_cef_host_teardown_webcontents` + `prism_cef_host_destroy`)
+    /// so zero RAM remains.
     public func close(animated: Bool = false) {
-        performPhysicalTeardown(animated: animated)
+        performPhysicalTeardown(animated: animated, preserveResetFlag: true)
     }
 
     /// Releases notification observers and physically tears down the Side Panel host when the window closes.
@@ -526,12 +692,17 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         onStateChanged = nil
         onEmergencyCancelAgent = nil
         onHighlightExcerpt = nil
-        performPhysicalTeardown(animated: false)
+        onAddActiveMainTabToPanel = nil
+        activeMainTabProvider = nil
+        onSelectOraAI = nil
+        railView.setCustomPanelView(nil)
+        performPhysicalTeardown(animated: false, preserveResetFlag: false)
     }
 
     // MARK: - Layout Mode & Resizing
 
-    /// Transitions between `.disabled`, `.collapsedEdge` (6px), `.railOnly` (44px), and `.expanded` (44px + 280...640pt).
+    /// Transitions between `.disabled` (`0pt`), `.collapsedEdge` / `.hidden` (`0pt`, session preserved),
+    /// `.railOnly` (`44pt`), and `.expanded` (`44pt + 280...640pt`).
     @discardableResult
     public func setLayoutMode(_ mode: SidePanelLayoutMode, animated: Bool = false) -> Bool {
         if mode == .disabled {
@@ -541,6 +712,43 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
 
         guard state.isFeatureEnabled else {
             return false
+        }
+
+        // Expanding after a bottom `X` close/reset ALWAYS opens Google and clears the reset flag.
+        if mode == .expanded && state.shouldResetToGoogleOnNextOpen {
+            do {
+                _ = try open(
+                    url: SidePanelMetrics.resetToGoogleURL,
+                    layoutMode: .expanded,
+                    aiReadEnabled: state.isAiReadEnabled,
+                    animated: animated
+                )
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        // Pure native Ora AI panel can expand/collapse without allocating an extra CEF host.
+        if state.activeContentKind == .oraAI {
+            if mode == .collapsedEdge && (state.layoutMode == .railOnly || state.layoutMode == .expanded) {
+                modeBeforeCollapse = state.layoutMode
+            } else if mode == .railOnly || mode == .expanded {
+                modeBeforeCollapse = mode
+            }
+            state.layoutMode = mode
+            lastNonDisabledMode = mode
+            commitState(animated: animated)
+            return true
+        }
+
+        // Staying in `.railOnly` right after `X` reset does not eagerly boot Google until expanded.
+        if mode == .railOnly && !hasLiveWebContents && state.shouldResetToGoogleOnNextOpen {
+            state.layoutMode = .railOnly
+            lastNonDisabledMode = .railOnly
+            modeBeforeCollapse = .railOnly
+            commitState(animated: animated)
+            return true
         }
 
         if !hasLiveWebContents {
@@ -569,7 +777,7 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         return true
     }
 
-    /// Toggles between the `6px` right-edge handle and the previous active mode (`44px` rail or expanded content pane).
+    /// Toggles between `0pt` hidden mode (`.collapsedEdge`) and the previous active mode (`44pt` rail or expanded pane).
     public func toggleCollapsedEdge(animated: Bool = false) {
         guard state.isFeatureEnabled else { return }
         if state.layoutMode == .collapsedEdge {
@@ -591,6 +799,11 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         guard state.contentWidth != clamped else { return }
         state.contentWidth = clamped
         commitState(animated: animated)
+    }
+
+    /// Updates horizontal docking side (`.right` default or `.left`) for the 44px rail and content pane.
+    public func setPosition(_ position: SidePanelPosition) {
+        railView.setPosition(position)
     }
 
     // MARK: - Navigation & AI Read Authorization
@@ -639,12 +852,14 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
 
         if accepted {
             clearNavigationError()
+            state.activeContentKind = .web
+            state.shouldResetToGoogleOnNextOpen = false
             state.activePinnedAppID = matchingPinnedAppID(for: effectiveURL)
             syncNavigationMetadataFromHost(fallbackURL: effectiveURL)
         } else {
             state.isLoading = false
             syncBlockedCountFromHost()
-            state.lastNavigationErrorMessage = "Blocked by Prism Shields: \(effectiveURL)"
+            state.lastNavigationErrorMessage = "已封鎖資源：\(effectiveURL)"
         }
 
         prism_cef_host_refresh_view_display(handle)
@@ -788,11 +1003,18 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         return decision
     }
 
-    // MARK: - Pinned Apps (Built-in & Custom Website Shortcuts)
+    public func dismissNavigationError() {
+        guard state.lastNavigationErrorMessage != nil else { return }
+        clearNavigationError()
+        commitState(animated: false)
+    }
+
+    // MARK: - Pinned Apps (Built-in, Custom Shortcuts, and `+` Active Tab Pinning)
 
     public func addPinnedApp(_ app: SidePanelPinnedApp) {
         guard !state.pinnedApps.contains(where: { $0.id == app.id }) else { return }
         state.pinnedApps.append(app)
+        persistPinnedApps()
         commitState(animated: false)
     }
 
@@ -800,18 +1022,89 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     public func addCustomPinnedApp(
         title: String,
         url: String,
-        symbolName: String = "globe"
+        symbolName: String = "globe",
+        faviconURL: String? = nil
     ) -> SidePanelPinnedApp {
-        let app = SidePanelPinnedApp.custom(title: title, url: url, symbolName: symbolName)
+        let app = SidePanelPinnedApp.custom(
+            title: title,
+            url: url,
+            symbolName: symbolName,
+            faviconURL: faviconURL
+        )
         addPinnedApp(app)
         return app
     }
 
+    /// Pins the active main browser tab's title, URL, and optional favicon URL into the 44px rail.
+    /// Rejects internal pages (`prism://*`) and `about:blank`, deduplicates existing URLs,
+    /// and persists changes immediately.
+    @discardableResult
+    public func addPinnedAppFromMainTab(
+        title: String,
+        url: String,
+        faviconURL: String? = nil,
+        symbolName: String = "globe"
+    ) -> SidePanelPinnedApp? {
+        let trimmedRawURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRawURL.isEmpty else { return nil }
+
+        let resolvedURL = AddressBarInputResolver.resolve(trimmedRawURL)
+        guard !AddressBarInputResolver.isInternalPageURL(resolvedURL),
+              resolvedURL.caseInsensitiveCompare(AddressBarInputResolver.blankURL) != .orderedSame
+        else {
+            return nil
+        }
+
+        let normalizedKey = Self.canonicalURLComparisonKey(resolvedURL)
+        if let existingIndex = state.pinnedApps.firstIndex(where: {
+            Self.canonicalURLComparisonKey($0.url) == normalizedKey
+        }) {
+            var existing = state.pinnedApps[existingIndex]
+            if !existing.isBuiltIn {
+                let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedTitle.isEmpty {
+                    existing.title = trimmedTitle
+                }
+                let trimmedFavicon = faviconURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let trimmedFavicon, !trimmedFavicon.isEmpty {
+                    existing.faviconURL = trimmedFavicon
+                }
+                state.pinnedApps[existingIndex] = existing
+                persistPinnedApps()
+                commitState(animated: false)
+            }
+            return existing
+        }
+
+        let app = SidePanelPinnedApp.custom(
+            title: title,
+            url: resolvedURL,
+            symbolName: symbolName,
+            faviconURL: faviconURL
+        )
+        state.pinnedApps.append(app)
+        persistPinnedApps()
+        commitState(animated: false)
+        return app
+    }
+
+    @discardableResult
+    public func addPinnedAppFromMainTab(_ snapshot: SidePanelMainTabSnapshot) -> SidePanelPinnedApp? {
+        addPinnedAppFromMainTab(
+            title: snapshot.title,
+            url: snapshot.url,
+            faviconURL: snapshot.faviconURL
+        )
+    }
+
     public func removePinnedApp(id: String) {
+        let beforeCount = state.pinnedApps.count
         state.pinnedApps.removeAll { $0.id == id }
+        guard state.pinnedApps.count != beforeCount else { return }
         if state.activePinnedAppID == id {
             state.activePinnedAppID = nil
         }
+        persistPinnedApps()
         commitState(animated: false)
     }
 
@@ -823,6 +1116,8 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         let result: SidePanelResult
         if hasLiveWebContents {
             result = try navigate(to: app.url)
+            state.activeContentKind = .web
+            state.shouldResetToGoogleOnNextOpen = false
             state.layoutMode = .expanded
             lastNonDisabledMode = .expanded
             modeBeforeCollapse = .expanded
@@ -864,8 +1159,11 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     /// Reveals and expands `@sidepanel` when the user clicks a `[來源 N]` citation belonging to `@sidepanel`.
     public func revealForCitation(excerpt: String? = nil, animated: Bool = false) {
         guard state.isFeatureEnabled && hasLiveWebContents else { return }
+        state.activeContentKind = .web
         if state.layoutMode != .expanded {
             _ = setLayoutMode(.expanded, animated: animated)
+        } else {
+            commitState(animated: animated)
         }
         if let excerpt, !excerpt.isEmpty {
             lastHighlightedExcerpt = excerpt
@@ -887,8 +1185,10 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         guard state.isFeatureEnabled else { return }
         switch state.layoutMode {
         case .expanded:
+            // `>` collapses content pane to 44px rail while preserving live page / Ora AI state.
             _ = setLayoutMode(.railOnly, animated: true)
         case .railOnly, .collapsedEdge, .disabled:
+            // `<` expands back to previous page (or Google if closed earlier via bottom `X`).
             _ = setLayoutMode(.expanded, animated: true)
         }
     }
@@ -922,12 +1222,34 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     }
 
     public func sidePanelRailViewDidRequestClose(_ view: SidePanelRailView) {
-        close(animated: true)
+        // Bottom `X` closes active page, collapses to 44px rail, and marks reset-to-Google on next open.
+        closeContentAndReset(animated: true)
     }
 
     public func sidePanelRailViewDidTriggerEmergencyCancel(_ view: SidePanelRailView) {
         coreService.cancelActiveAgent()
         onEmergencyCancelAgent?()
+    }
+
+    public func sidePanelRailViewDidClickOraAI(_ view: SidePanelRailView) {
+        toggleOraAIPanel(animated: true)
+    }
+
+    public func sidePanelRailViewDidClickAddActiveTab(_ view: SidePanelRailView) {
+        if let onAddActiveMainTabToPanel {
+            onAddActiveMainTabToPanel()
+        } else if let snapshot = activeMainTabProvider?() {
+            _ = addPinnedAppFromMainTab(snapshot)
+        }
+    }
+
+    public func sidePanelRailView(_ view: SidePanelRailView, didRequestRemovePinnedApp app: SidePanelPinnedApp) {
+        guard !app.isBuiltIn else { return }
+        removePinnedApp(id: app.id)
+    }
+
+    public func sidePanelRailViewDidDismissErrorBanner(_ view: SidePanelRailView) {
+        dismissNavigationError()
     }
 
     // MARK: - Internal Callback & Physical Teardown Mechanics
@@ -1005,7 +1327,7 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         )
     }
 
-    private func performPhysicalTeardown(animated: Bool) {
+    private func teardownLiveWebContentsOnly() {
         railView.mountWebContentView(nil)
 
         if let box = cefHostBox {
@@ -1014,18 +1336,34 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         }
 
         _ = try? coreService.controlSidepanel(command: .close, url: nil, aiReadEnabled: nil)
+    }
+
+    private func performPhysicalTeardown(animated: Bool, preserveResetFlag: Bool) {
+        teardownLiveWebContentsOnly()
 
         state.layoutMode = .disabled
         state.currentUrl = nil
         state.currentTitle = "Side Panel"
         state.hasLiveWebContents = false
         state.activePinnedAppID = nil
+        state.activeContentKind = .web
         state.blockedRequestCount = 0
         state.canGoBack = false
         state.canGoForward = false
         state.isLoading = false
+        if !preserveResetFlag {
+            state.shouldResetToGoogleOnNextOpen = false
+        }
         clearNavigationError()
         commitState(animated: animated)
+    }
+
+    private func persistPinnedApps() {
+        SidePanelPinnedAppsPersistence.save(
+            state.pinnedApps,
+            to: pinnedAppsStore,
+            key: pinnedAppsStorageKey
+        )
     }
 
     private func subscribeToPreferenceBroadcasts() {
@@ -1095,16 +1433,16 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         switch error {
         case .ZeroAiDomain(let message):
             state.lastNavigationErrorMessage = message.isEmpty
-                ? "Blocked: Zero-AI protected domain cannot be loaded in @sidepanel."
-                : "Blocked (Zero-AI): \(message)"
+                ? "受保護網域無法在側邊欄開啟。"
+                : "受保護網域：\(message)"
         case .TaintCrossOrigin(let message):
             state.lastNavigationErrorMessage = message.isEmpty
-                ? "Blocked: Cross-origin / cross-pane taint protection rejected navigation."
-                : "Blocked (Taint): \(message)"
+                ? "跨來源保護已攔截此導航。"
+                : "跨來源保護：\(message)"
         case .UserRejectedRedAction(let message):
             state.lastNavigationErrorMessage = message.isEmpty
-                ? "Navigation cancelled by user confirmation policy."
-                : "Cancelled: \(message)"
+                ? "已取消此導航。"
+                : "已取消：\(message)"
         default:
             state.lastNavigationErrorMessage = String(describing: error)
         }
@@ -1120,10 +1458,22 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     }
 
     private func matchingPinnedAppID(for url: String) -> String? {
+        let targetKey = Self.canonicalURLComparisonKey(url)
+        if let exact = state.pinnedApps.first(where: { Self.canonicalURLComparisonKey($0.url) == targetKey }) {
+            return exact.id
+        }
         let targetOrigin = AddressBarInputResolver.origin(for: url)
         return state.pinnedApps.first {
-            $0.url == url || AddressBarInputResolver.origin(for: $0.url) == targetOrigin
+            AddressBarInputResolver.origin(for: $0.url) == targetOrigin
         }?.id
+    }
+
+    private static func canonicalURLComparisonKey(_ rawURL: String) -> String {
+        var normalized = AddressBarInputResolver.resolve(rawURL).lowercased()
+        while normalized.hasSuffix("/") && normalized.count > 1 {
+            normalized.removeLast()
+        }
+        return normalized
     }
 
     private func commitState(animated: Bool) {

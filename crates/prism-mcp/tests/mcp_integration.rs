@@ -1005,3 +1005,1094 @@ async fn http_framing_hardening_chunked_smuggling_and_jsonrpc_errors() {
 
     handle.shutdown().await;
 }
+
+/// Sends ONLY the raw HTTP headers (keeping the write half open without sending any body bytes)
+/// and expects an immediate HTTP response within `max_wait`.
+async fn send_headers_only_expect_fast_response(
+    addr: std::net::SocketAddr,
+    raw_headers: &str,
+    max_wait: std::time::Duration,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw_headers.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    // Deliberately keep `stream` open without writing the declared body bytes.
+    let mut raw_resp = Vec::new();
+    tokio::time::timeout(max_wait, stream.read_to_end(&mut raw_resp))
+        .await
+        .expect("server must reject request immediately without waiting for body")
+        .unwrap();
+
+    let text = String::from_utf8(raw_resp).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status_line = head.lines().next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, head.to_owned(), body.to_owned())
+}
+
+#[tokio::test]
+async fn sec05_two_phase_auth_rejects_huge_declared_body_without_waiting_or_allocating() {
+    use prism_mcp::{RemoteMcpOAuthConfig, RemoteOAuthManager};
+    use std::time::Duration;
+
+    let backend = Arc::new(StubBackend::new());
+    let server = Arc::new(McpServer::new(backend));
+    let token_path = temp_token_path("sec05-two-phase");
+
+    let oauth_cfg = RemoteMcpOAuthConfig::new("prism.example.com").unwrap();
+    let oauth_mgr = Arc::new(RemoteOAuthManager::new(oauth_cfg));
+    let mut http_cfg = HttpServerConfig::new(0, &token_path);
+    http_cfg.remote_oauth = Some(oauth_mgr);
+
+    let handle = start_http_server(server, http_cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let port = addr.port();
+    let valid_token = handle.token().as_str().to_owned();
+    let fast_deadline = Duration::from_millis(500);
+
+    // 1. Missing Bearer + 4 MiB Content-Length with NO body sent -> immediate 401.
+    let req_no_auth = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 4194304\r\n\
+         \r\n"
+    );
+    let (status, _, _) =
+        send_headers_only_expect_fast_response(addr, &req_no_auth, fast_deadline).await;
+    assert_eq!(status, 401);
+
+    // 2. Invalid Bearer + 4 MiB Content-Length with NO body sent -> immediate 401.
+    let wrong_token = "f".repeat(64);
+    let req_bad_auth = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {wrong_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 4194304\r\n\
+         \r\n"
+    );
+    let (status, _, _) =
+        send_headers_only_expect_fast_response(addr, &req_bad_auth, fast_deadline).await;
+    assert_eq!(status, 401);
+
+    // 3. Invalid Host (even WITH valid Bearer) + 4 MiB Content-Length with NO body -> immediate 403.
+    let req_bad_host = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: evil.example:{port}\r\n\
+         Authorization: Bearer {valid_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 4194304\r\n\
+         \r\n"
+    );
+    let (status, _, _) =
+        send_headers_only_expect_fast_response(addr, &req_bad_host, fast_deadline).await;
+    assert_eq!(status, 403);
+
+    // 4. Invalid Origin (even WITH valid Host & Bearer) + 4 MiB Content-Length -> immediate 403.
+    let req_bad_origin = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Origin: https://attacker.example\r\n\
+         Authorization: Bearer {valid_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 4194304\r\n\
+         \r\n"
+    );
+    let (status, _, _) =
+        send_headers_only_expect_fast_response(addr, &req_bad_origin, fast_deadline).await;
+    assert_eq!(status, 403);
+
+    // 5. Public OAuth endpoints enforce strict 64 KiB body cap without reading/allocating 4 MiB.
+    for path in ["/oauth/register", "/oauth/token", "/oauth/revoke"] {
+        let req_public_oversize = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 4194304\r\n\
+             \r\n"
+        );
+        let (status, _, _) =
+            send_headers_only_expect_fast_response(addr, &req_public_oversize, fast_deadline).await;
+        assert_eq!(status, 413, "public endpoint {path} must reject >64 KiB");
+    }
+
+    // 6. CORS OPTIONS with oversize Content-Length -> immediate 413 without reading body.
+    let req_options_oversize = format!(
+        "OPTIONS /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Content-Length: 4194304\r\n\
+         \r\n"
+    );
+    let (status, _, _) =
+        send_headers_only_expect_fast_response(addr, &req_options_oversize, fast_deadline).await;
+    assert_eq!(status, 413);
+
+    // 7. Authenticated POST /mcp declaring >4 MiB -> immediate 413 without reading body.
+    let req_auth_oversize = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {valid_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 4194305\r\n\
+         \r\n"
+    );
+    let (status, _, _) =
+        send_headers_only_expect_fast_response(addr, &req_auth_oversize, fast_deadline).await;
+    assert_eq!(status, 413);
+
+    // 8. Small valid public OAuth register request still succeeds (201 Created).
+    let dcr_body = r#"{"client_name":"TestClient","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#;
+    let req_dcr_ok = format!(
+        "POST /oauth/register HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {dcr_body}",
+        dcr_body.len()
+    );
+    let (status, _, _) = send_raw_http(addr, &req_dcr_ok).await;
+    assert_eq!(status, 201);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn sec05_overload_503_is_offloaded_and_does_not_block_accept_loop() {
+    use std::time::Duration;
+
+    let backend = Arc::new(StubBackend::new());
+    let server = Arc::new(McpServer::new(backend));
+    let token_path = temp_token_path("sec05-overload-503");
+
+    let handle = start_http_server(server, HttpServerConfig::new(0, &token_path))
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    // Saturate all 64 concurrent connection permits with half-sent headers so handlers stay busy.
+    let mut holders = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"POST /mcp HTTP/1.1\r\n").await.unwrap();
+        s.flush().await.unwrap();
+        holders.push(s);
+    }
+
+    // Give the accept loop a moment to dispatch all 64 connections and acquire every permit.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Open several silent slow clients at overload capacity that never read the 503 response.
+    let mut silent_overload_clients = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let s = TcpStream::connect(addr).await.unwrap();
+        silent_overload_clients.push(s);
+    }
+
+    // Subsequent clients must STILL be accepted immediately and receive 503 Service Unavailable
+    // without waiting for the silent clients above.
+    for idx in 0..4 {
+        let mut probe = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr))
+            .await
+            .unwrap_or_else(|_| panic!("accept loop blocked on probe {idx}"))
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_millis(500), probe.read_to_end(&mut resp))
+            .await
+            .unwrap_or_else(|_| panic!("503 response stalled on probe {idx}"))
+            .unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "expected 503 on probe {idx}, got: {text}"
+        );
+    }
+
+    drop(silent_overload_clients);
+    drop(holders);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn core_six_tools_expose_exact_mcp_2026_annotations_and_read_page_prompt_isolation() {
+    use prism_mcp::UNTRUSTED_WEB_DATA_SECURITY_NOTICE;
+
+    let backend = Arc::new(StubBackend::new());
+    let server = McpServer::new(backend);
+
+    let list_resp = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list"
+        }))
+        .await
+        .unwrap();
+    let tools = list_resp.result.unwrap()["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tools.len(), 6);
+
+    let expected_annotations = [
+        ("prism_list_targets", true, false, true, false),
+        ("prism_read_page", true, false, true, true),
+        ("prism_act", false, false, false, true),
+        ("prism_sidepanel_control", false, false, false, true),
+        ("prism_shields_control", false, false, true, false),
+        ("prism_run_dsl", false, true, false, true),
+    ];
+
+    for (name, read_only, destructive, idempotent, open_world) in expected_annotations {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing core tool {name}"));
+        let ann = tool["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("missing annotations on {name}"));
+        assert_eq!(ann["readOnlyHint"], json!(read_only), "{name} readOnlyHint");
+        assert_eq!(
+            ann["destructiveHint"],
+            json!(destructive),
+            "{name} destructiveHint"
+        );
+        assert_eq!(
+            ann["idempotentHint"],
+            json!(idempotent),
+            "{name} idempotentHint"
+        );
+        assert_eq!(
+            ann["openWorldHint"],
+            json!(open_world),
+            "{name} openWorldHint"
+        );
+    }
+
+    // Verify `prism_read_page` attaches Prompt Injection isolation fields to `structuredContent`
+    // WITHOUT breaking the original `ReadPageOutput` JSON inside `content[0].text`.
+    let read_resp = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "prism_read_page",
+                "arguments": { "target_id": "@active_tab", "mode": "reader" }
+            }
+        }))
+        .await
+        .unwrap();
+    let res = read_resp.result.unwrap();
+    assert_eq!(res["isError"], json!(false));
+    assert_eq!(
+        res["structuredContent"]["untrusted_web_content"],
+        json!(true)
+    );
+    assert_eq!(
+        res["structuredContent"]["security_notice"],
+        json!(UNTRUSTED_WEB_DATA_SECURITY_NOTICE)
+    );
+    let raw_text_payload: ReadPageOutput =
+        serde_json::from_str(res["content"][0]["text"].as_str().unwrap())
+            .expect("content[0].text must remain backward-compatible ReadPageOutput JSON");
+    assert_eq!(raw_text_payload.axtree_rev, 3);
+    assert_eq!(raw_text_payload.target_id, "@active_tab");
+
+    // Non-web-read tools like `prism_list_targets` must NOT carry untrusted_web_content.
+    let list_call = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "prism_list_targets", "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    assert!(list_call.result.unwrap()["structuredContent"]
+        .get("untrusted_web_content")
+        .is_none());
+}
+
+#[tokio::test]
+async fn cr02_mcp_server_blocks_enabling_sidepanel_ai_read_fail_closed() {
+    let backend = Arc::new(StubBackend::new());
+    let server = McpServer::new(backend.clone());
+
+    // Attempting `toggle_ai_read(true)` via MCP MUST return ERR_SIDEPANEL_AI_DISABLED.
+    let resp_toggle_true = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "prism_sidepanel_control",
+                "arguments": { "action": "toggle_ai_read", "ai_read_enabled": true }
+            }
+        }))
+        .await
+        .unwrap();
+    let res = resp_toggle_true.result.unwrap();
+    assert_eq!(res["isError"], json!(true));
+    assert_eq!(
+        res["structuredContent"]["error_code"],
+        json!("ERR_SIDEPANEL_AI_DISABLED")
+    );
+
+    // Attempting `open` with `ai_read_enabled: true` MUST also be blocked fail-closed.
+    let resp_open_true = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "prism_sidepanel_control",
+                "arguments": { "action": "open", "ai_read_enabled": true }
+            }
+        }))
+        .await
+        .unwrap();
+    let res2 = resp_open_true.result.unwrap();
+    assert_eq!(res2["isError"], json!(true));
+    assert_eq!(
+        res2["structuredContent"]["error_code"],
+        json!("ERR_SIDEPANEL_AI_DISABLED")
+    );
+
+    // Privilege-downgrading `toggle_ai_read(false)` MUST still succeed.
+    let resp_toggle_false = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "prism_sidepanel_control",
+                "arguments": { "action": "toggle_ai_read", "ai_read_enabled": false }
+            }
+        }))
+        .await
+        .unwrap();
+    let res3 = resp_toggle_false.result.unwrap();
+    assert_eq!(res3["isError"], json!(false));
+    assert_eq!(res3["structuredContent"]["ai_read_enabled"], json!(false));
+}
+
+#[tokio::test]
+async fn http_sliding_window_rate_limit_returns_429_with_retry_after_and_supports_unlimited_zero() {
+    let backend = Arc::new(StubBackend::new());
+    let server = Arc::new(McpServer::new(backend));
+    let token_path = temp_token_path("http-rate-limit");
+
+    let http_cfg = HttpServerConfig::new(0, &token_path).with_max_requests_per_minute(3);
+    let handle = start_http_server(Arc::clone(&server), http_cfg)
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+    let port = addr.port();
+    let tok = handle.token().as_str().to_owned();
+    let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    // Unauthenticated 401 requests MUST NOT consume authenticated rate-limit quota.
+    for _ in 0..5 {
+        let req_unauth = format!(
+            "POST /mcp HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Length: {}\r\n\
+             \r\n\
+             {ping_body}",
+            ping_body.len()
+        );
+        let (status, _, _) = send_raw_http(addr, &req_unauth).await;
+        assert_eq!(status, 401);
+    }
+
+    // First 3 authenticated requests succeed.
+    for _ in 0..3 {
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {tok}\r\n\
+             Content-Length: {}\r\n\
+             \r\n\
+             {ping_body}",
+            ping_body.len()
+        );
+        let (status, _, _) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 200);
+    }
+
+    // 4th authenticated request hits 429 Too Many Requests with Retry-After and JSON error payload.
+    let req_4th = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {tok}\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {ping_body}",
+        ping_body.len()
+    );
+    let (status, head, body) = send_raw_http(addr, &req_4th).await;
+    assert_eq!(status, 429);
+    assert!(
+        head.lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("retry-after:")),
+        "429 response must include Retry-After header, got: {head}"
+    );
+    let err_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err_json["error"], json!("rate_limit_exceeded"));
+
+    handle.shutdown().await;
+
+    // `max_requests_per_minute = 0` disables rate limiting cleanly for load tests.
+    let unlimited_token_path = temp_token_path("http-rate-unlimited");
+    let unlimited_cfg =
+        HttpServerConfig::new(0, &unlimited_token_path).with_max_requests_per_minute(0);
+    let handle2 = start_http_server(server, unlimited_cfg).await.unwrap();
+    let addr2 = handle2.local_addr();
+    let port2 = addr2.port();
+    let tok2 = handle2.token().as_str().to_owned();
+    for _ in 0..6 {
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port2}\r\n\
+             Authorization: Bearer {tok2}\r\n\
+             Content-Length: {}\r\n\
+             \r\n\
+             {ping_body}",
+            ping_body.len()
+        );
+        let (status, _, _) = send_raw_http(addr2, &req).await;
+        assert_eq!(status, 200);
+    }
+    handle2.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_run_dsl_emits_sse_progress_notifications_when_accept_event_stream_and_keeps_json_unchanged(
+) {
+    let backend = Arc::new(StubBackend::new());
+    let server = Arc::new(McpServer::new(backend));
+    let token_path = temp_token_path("http-dsl-sse");
+    let handle = start_http_server(server, HttpServerConfig::new(0, &token_path))
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+    let port = addr.port();
+    let tok = handle.token().as_str().to_owned();
+
+    let dsl_req_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 501,
+        "method": "tools/call",
+        "params": {
+            "name": "prism_run_dsl",
+            "arguments": { "dsl_source": "read @active_tab mode=axtree;", "max_steps": 5 },
+            "_meta": { "progressToken": "tok-dsl-progress-501" }
+        }
+    }))
+    .unwrap();
+
+    // 1. Accept: text/event-stream -> SSE with start progress, completion progress, and final JSON-RPC result.
+    let sse_req = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {tok}\r\n\
+         Accept: text/event-stream\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {dsl_req_body}",
+        dsl_req_body.len()
+    );
+    let (status, head, body) = send_raw_http(addr, &sse_req).await;
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Type: text/event-stream"));
+
+    let events: Vec<Value> = body
+        .split("\n\n")
+        .filter(|chunk| !chunk.trim().is_empty())
+        .map(|chunk| {
+            let data_line = chunk
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .unwrap_or_else(|| panic!("missing SSE data line in frame: {chunk}"));
+            serde_json::from_str::<Value>(data_line).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        events.len(),
+        3,
+        "expected start progress, completion progress, and final result events; got: {events:?}"
+    );
+    assert_eq!(events[0]["method"], json!("notifications/progress"));
+    assert_eq!(
+        events[0]["params"]["progressToken"],
+        json!("tok-dsl-progress-501")
+    );
+    assert_eq!(events[0]["params"]["progress"], json!(0));
+    assert_eq!(events[0]["params"]["total"], json!(100));
+
+    assert_eq!(events[1]["method"], json!("notifications/progress"));
+    assert_eq!(
+        events[1]["params"]["progressToken"],
+        json!("tok-dsl-progress-501")
+    );
+    assert_eq!(events[1]["params"]["progress"], json!(100));
+    assert_eq!(events[1]["params"]["total"], json!(100));
+
+    assert_eq!(events[2]["id"], json!(501));
+    assert_eq!(events[2]["result"]["isError"], json!(false));
+    assert_eq!(
+        events[2]["result"]["structuredContent"]["steps_executed"],
+        json!(2)
+    );
+
+    // 2. Accept: application/json -> stays plain single JSON response with zero SSE framing.
+    let json_req = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {tok}\r\n\
+         Accept: application/json\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {dsl_req_body}",
+        dsl_req_body.len()
+    );
+    let (status, head, body) = send_raw_http(addr, &json_req).await;
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Type: application/json"));
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["id"], json!(501));
+    assert_eq!(parsed["result"]["isError"], json!(false));
+    assert_eq!(
+        parsed["result"]["structuredContent"]["steps_executed"],
+        json!(2)
+    );
+
+    // 3. CR-09 integration check: Content-Length: +5 and chunk size +5 rejected with 400 Bad Request.
+    let plus_cl_req = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {tok}\r\n\
+         Content-Length: +5\r\n\
+         \r\n\
+         hello"
+    );
+    let (status, _, _) = send_raw_http(addr, &plus_cl_req).await;
+    assert_eq!(status, 400);
+
+    let plus_chunk_req = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {tok}\r\n\
+         Transfer-Encoding: chunked\r\n\
+         \r\n\
+         +5\r\nhello\r\n0\r\n\r\n"
+    );
+    let (status, _, _) = send_raw_http(addr, &plus_chunk_req).await;
+    assert_eq!(status, 400);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn blk01_remote_oauth_with_loopback_host_header_marks_request_remote_and_forwards_remote_header(
+) {
+    use prism_mcp::{
+        is_current_request_remote, pkce_s256_challenge, AuthenticatedSessionBridgeClient,
+        HybridSessionBackend, McpServerConfig, OAuthScope, PrismExtensionBackend,
+        RemoteMcpOAuthConfig, RemoteOAuthManager, SessionBridgeEndpoint,
+    };
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[derive(Debug, Clone)]
+    struct BridgeCapture {
+        path: String,
+        source_header: Option<String>,
+        body: Value,
+    }
+
+    let captures: Arc<Mutex<Vec<BridgeCapture>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge_addr = listener.local_addr().unwrap();
+    let bridge_token = "blk01_bridge_token_0123456789abcdef";
+
+    let captures_ref = Arc::clone(&captures);
+    let mock_bridge = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let cap_inner = Arc::clone(&captures_ref);
+            let expected_auth = format!("Bearer {bridge_token}");
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.split();
+                let mut reader = BufReader::new(read_half);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let mut auth_ok = false;
+                let mut content_len = 0usize;
+                let mut source_header = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty()
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") && v.trim() == expected_auth {
+                            auth_ok = true;
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("x-prism-request-source") {
+                            source_header = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                let req_json: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                cap_inner.lock().unwrap().push(BridgeCapture {
+                    path: path.clone(),
+                    source_header,
+                    body: req_json.clone(),
+                });
+
+                let (status, resp_body) = if !auth_ok {
+                    (401u16, json!({ "error": "unauthorized" }))
+                } else {
+                    match path.as_str() {
+                        "/bridge/v1/list_targets" => (
+                            200,
+                            json!({
+                                "targets": [{
+                                    "target_id": "tab-tunnel",
+                                    "kind": "main_tab",
+                                    "url": "https://ide.example.com",
+                                    "title": "Tunnel IDE",
+                                    "is_active": true,
+                                    "is_zero_ai_blocked": false,
+                                    "ai_read_enabled": true
+                                }]
+                            }),
+                        ),
+                        "/bridge/v1/editor_write" => (
+                            200,
+                            json!({
+                                "target_id": req_json["target_id"],
+                                "executed": true,
+                                "mode": req_json["mode"],
+                                "bytes_written": req_json["content"].as_str().unwrap_or("").len(),
+                                "new_axtree_rev": 2,
+                                "message": "ok"
+                            }),
+                        ),
+                        _ => (404, json!({ "error": "not found" })),
+                    }
+                };
+                let bytes = serde_json::to_vec(&resp_body).unwrap();
+                let head = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = write_half.write_all(head.as_bytes()).await;
+                let _ = write_half.write_all(&bytes).await;
+                let _ = write_half.flush().await;
+            });
+        }
+    });
+
+    struct TunnelObserverBackend {
+        inner: Arc<HybridSessionBackend>,
+        observed_remote: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl PrismBackend for TunnelObserverBackend {
+        fn list_targets(&self) -> Result<ListTargetsOutput, McpBackendError> {
+            self.observed_remote
+                .lock()
+                .unwrap()
+                .push(is_current_request_remote());
+            self.inner.list_targets()
+        }
+        fn read_page(&self, input: ReadPageInput) -> Result<ReadPageOutput, McpBackendError> {
+            self.inner.read_page(input)
+        }
+        fn act(&self, input: ActInput) -> Result<ActOutput, McpBackendError> {
+            self.inner.act(input)
+        }
+        fn sidepanel_control(
+            &self,
+            input: SidePanelControlInput,
+        ) -> Result<SidePanelControlOutput, McpBackendError> {
+            self.inner.sidepanel_control(input)
+        }
+        fn shields_control(
+            &self,
+            input: ShieldsControlInput,
+        ) -> Result<ShieldsControlOutput, McpBackendError> {
+            self.inner.shields_control(input)
+        }
+        fn run_dsl(&self, input: RunDslInput) -> Result<RunDslOutput, McpBackendError> {
+            self.inner.run_dsl(input)
+        }
+    }
+
+    let endpoint = SessionBridgeEndpoint::new(
+        &format!("http://127.0.0.1:{}", bridge_addr.port()),
+        bridge_token,
+    )
+    .unwrap();
+    let bridge_client = AuthenticatedSessionBridgeClient::from_endpoint(endpoint)
+        .with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+    let fallback = Arc::new(StubBackend::new());
+    let hybrid = Arc::new(HybridSessionBackend::new(bridge_client, fallback, None));
+    let observed_remote = Arc::new(Mutex::new(Vec::new()));
+    let observer = Arc::new(TunnelObserverBackend {
+        inner: Arc::clone(&hybrid),
+        observed_remote: Arc::clone(&observed_remote),
+    });
+
+    let server = Arc::new(
+        McpServer::with_config(observer, McpServerConfig::with_extensions())
+            .with_extension_backend(Arc::clone(&hybrid) as Arc<dyn PrismExtensionBackend>),
+    );
+
+    let oauth_cfg = RemoteMcpOAuthConfig::new("tunnel.prism.example.com").unwrap();
+    let oauth_mgr = Arc::new(RemoteOAuthManager::new(oauth_cfg));
+    let reg = oauth_mgr
+        .register_client(
+            "Cloudflare Tunnel Client",
+            vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+        )
+        .unwrap();
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = pkce_s256_challenge(verifier);
+    let pending = oauth_mgr
+        .create_pending_authorization(
+            &reg.client_id,
+            "https://claude.ai/api/mcp/auth_callback",
+            "prism:read prism:act",
+            &challenge,
+            "S256",
+            None,
+        )
+        .unwrap();
+    let (auth_code, _, _) = oauth_mgr
+        .approve_authorization(
+            &pending.request_id,
+            vec![OAuthScope::PrismRead, OAuthScope::PrismAct],
+        )
+        .unwrap();
+    let oauth_access_token = oauth_mgr
+        .exchange_code_for_token(
+            &reg.client_id,
+            &auth_code,
+            "https://claude.ai/api/mcp/auth_callback",
+            verifier,
+        )
+        .unwrap()
+        .access_token;
+
+    let token_path = temp_token_path("blk01-tunnel-host");
+    let mut http_cfg = HttpServerConfig::new(0, &token_path);
+    http_cfg.remote_oauth = Some(oauth_mgr);
+    let handle = start_http_server(server, http_cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let port = addr.port();
+    let local_bearer = handle.token().as_str().to_owned();
+
+    // 1. Simulate Cloudflare Tunnel (`--http-host-header localhost:<port>`) carrying a Remote OAuth 2.1 token.
+    let editor_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 701,
+        "method": "tools/call",
+        "params": {
+            "name": "prism_editor_write",
+            "arguments": {
+                "target_id": "tab-tunnel",
+                "axtree_rev": 1,
+                "content": "pub const VIA_TUNNEL: bool = true;",
+                "mode": "replace_all"
+            }
+        }
+    }))
+    .unwrap();
+    let tunnel_req = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: localhost:{port}\r\n\
+         Authorization: Bearer {oauth_access_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {editor_body}",
+        editor_body.len()
+    );
+    let (status, _, body) = send_raw_http(addr, &tunnel_req).await;
+    assert_eq!(status, 200, "unexpected status {status}: {body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["result"]["isError"], json!(false));
+
+    // Must observe `is_current_request_remote() == true` despite `Host: localhost:<port>`!
+    assert_eq!(
+        observed_remote.lock().unwrap().last().copied(),
+        Some(true),
+        "OAuth 2.1 remote request with rewritten Host: localhost:<port> MUST set is_current_request_remote() == true"
+    );
+
+    // 2. Contrast with local 0600 bearer token on `Host: localhost:<port>` -> MUST stay local (`false`).
+    let local_editor_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 702,
+        "method": "tools/call",
+        "params": {
+            "name": "prism_editor_write",
+            "arguments": {
+                "target_id": "tab-tunnel",
+                "axtree_rev": 2,
+                "content": "pub const LOCAL: bool = true;",
+                "mode": "insert_at_cursor"
+            }
+        }
+    }))
+    .unwrap();
+    let local_req = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: localhost:{port}\r\n\
+         Authorization: Bearer {local_bearer}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {local_editor_body}",
+        local_editor_body.len()
+    );
+    let (status, _, body) = send_raw_http(addr, &local_req).await;
+    assert_eq!(status, 200, "unexpected status {status}: {body}");
+    assert_eq!(
+        observed_remote.lock().unwrap().last().copied(),
+        Some(false),
+        "local 0600 bearer request on localhost:<port> must remain local"
+    );
+
+    // Inspect recorded Session Bridge headers and payloads.
+    let cap_snapshot = captures.lock().unwrap().clone();
+    let tunnel_ed = cap_snapshot
+        .iter()
+        .find(|c| c.path == "/bridge/v1/editor_write" && c.body["mode"] == "replace_all")
+        .expect("tunnel editor_write captured");
+    assert_eq!(tunnel_ed.source_header.as_deref(), Some("remote"));
+    assert_eq!(tunnel_ed.body["is_remote_mcp"], json!(true));
+
+    let local_ed = cap_snapshot
+        .iter()
+        .find(|c| c.path == "/bridge/v1/editor_write" && c.body["mode"] == "insert_at_cursor")
+        .expect("local editor_write captured");
+    assert_eq!(local_ed.source_header.as_deref(), Some("local"));
+    assert_eq!(local_ed.body["is_remote_mcp"], json!(false));
+
+    mock_bridge.abort();
+    handle.shutdown().await;
+}
+
+async fn send_raw_http_bytes(
+    addr: std::net::SocketAddr,
+    raw_request: &str,
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw_request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).await.unwrap();
+    let split_pos = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response must contain CRLFCRLF header terminator");
+    let head = String::from_utf8(raw_resp[..split_pos].to_vec()).unwrap();
+    let body = raw_resp[split_pos + 4..].to_vec();
+    let status_line = head.lines().next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, head, body)
+}
+
+#[tokio::test]
+async fn initialize_advertises_server_info_title_and_icons_for_local_and_remote_modes() {
+    use prism_mcp::{PRISM_ICON_DATA_URI, PRISM_ICON_DATA_URI_SIZE};
+
+    // 1. Default local mode (no public_icon_url): advertises embedded Data URI icon.
+    let local_server = McpServer::new(Arc::new(StubBackend::new()));
+    assert_eq!(local_server.public_icon_url(), None);
+
+    let local_init = local_server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 801,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .await
+        .expect("initialize response");
+    assert!(local_init.error.is_none());
+
+    let local_info = &local_init.result.unwrap()["serverInfo"];
+    assert_eq!(local_info["name"], json!("prism-mcp"));
+    assert_eq!(local_info["title"], json!("Project Prism Browser"));
+    let local_icons = local_info["icons"]
+        .as_array()
+        .expect("serverInfo.icons must be an array");
+    assert_eq!(local_icons.len(), 1);
+    assert_eq!(local_icons[0]["src"], json!(PRISM_ICON_DATA_URI));
+    assert_eq!(local_icons[0]["mimeType"], json!("image/png"));
+    assert_eq!(local_icons[0]["sizes"], json!([PRISM_ICON_DATA_URI_SIZE]));
+
+    // 2. Remote mode with public_icon_url: public 128x128 PNG + same-host 32x32 ICO + embedded fallback.
+    let remote_icon = "https://prism-mcp-relay.example.workers.dev/icon.png";
+    let remote_server =
+        McpServer::new(Arc::new(StubBackend::new())).with_public_icon_url(remote_icon);
+    assert_eq!(remote_server.public_icon_url(), Some(remote_icon));
+
+    let remote_init = remote_server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 802,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .await
+        .expect("initialize response");
+    assert!(remote_init.error.is_none());
+
+    let remote_info = &remote_init.result.unwrap()["serverInfo"];
+    assert_eq!(remote_info["title"], json!("Project Prism Browser"));
+    let remote_icons = remote_info["icons"]
+        .as_array()
+        .expect("remote serverInfo.icons must be an array");
+    assert_eq!(remote_icons.len(), 3);
+    assert_eq!(remote_icons[0]["src"], json!(remote_icon));
+    assert_eq!(remote_icons[0]["mimeType"], json!("image/png"));
+    assert_eq!(remote_icons[0]["sizes"], json!(["128x128"]));
+
+    assert_eq!(
+        remote_icons[1]["src"],
+        json!("https://prism-mcp-relay.example.workers.dev/favicon.ico")
+    );
+    assert_eq!(remote_icons[1]["mimeType"], json!("image/x-icon"));
+    assert_eq!(remote_icons[1]["sizes"], json!(["32x32"]));
+
+    assert_eq!(remote_icons[2]["src"], json!(PRISM_ICON_DATA_URI));
+    assert_eq!(remote_icons[2]["mimeType"], json!("image/png"));
+    assert_eq!(remote_icons[2]["sizes"], json!([PRISM_ICON_DATA_URI_SIZE]));
+}
+
+#[tokio::test]
+async fn http_serves_unauthenticated_static_icons_and_oauth_consent_page_logo() {
+    use prism_mcp::{
+        pkce_s256_challenge, RemoteMcpOAuthConfig, RemoteOAuthManager, PRISM_FAVICON_ICO_BYTES,
+        PRISM_ICON_DATA_URI, PRISM_ICON_PNG_BYTES,
+    };
+
+    let public_host = "relay.prism.example.com";
+    let oauth_cfg = RemoteMcpOAuthConfig::new(public_host).unwrap();
+    let oauth_mgr = Arc::new(RemoteOAuthManager::new(oauth_cfg));
+    let reg = oauth_mgr
+        .register_client(
+            "Claude Desktop Test",
+            vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+        )
+        .unwrap();
+
+    let server = Arc::new(
+        McpServer::new(Arc::new(StubBackend::new()))
+            .with_public_icon_url(format!("https://{public_host}/icon.png")),
+    );
+    let token_path = temp_token_path("icons-oauth-logo");
+    let mut http_cfg = HttpServerConfig::new(0, &token_path);
+    http_cfg.remote_oauth = Some(oauth_mgr);
+    let handle = start_http_server(server, http_cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let port = addr.port();
+
+    // 1. GET /icon.png without Authorization header succeeds with valid PNG magic bytes.
+    let (status, head, body) = send_raw_http_bytes(
+        addr,
+        &format!("GET /icon.png HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Type: image/png"));
+    assert!(head.contains("Cache-Control: public, max-age=86400"));
+    assert!(!head.contains("Cache-Control: no-store"));
+    assert!(head.contains("Access-Control-Allow-Origin: *"));
+    assert!(head.contains("X-Content-Type-Options: nosniff"));
+    assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(body.as_slice(), PRISM_ICON_PNG_BYTES);
+
+    // 2. HEAD /icon.png via allowed public tunnel host returns Content-Length with empty body.
+    let (status, head, body) = send_raw_http_bytes(
+        addr,
+        &format!("HEAD /icon.png HTTP/1.1\r\nHost: {public_host}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(head.contains(&format!("Content-Length: {}", PRISM_ICON_PNG_BYTES.len())));
+    assert!(body.is_empty());
+
+    // 3. GET /favicon.ico without Authorization header returns valid 32x32 ICO bytes.
+    let (status, head, body) = send_raw_http_bytes(
+        addr,
+        &format!("GET /favicon.ico HTTP/1.1\r\nHost: {public_host}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Type: image/x-icon"));
+    assert!(head.contains("Cache-Control: public, max-age=86400"));
+    assert_eq!(
+        &body[..14],
+        &[0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x20, 0x20, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00]
+    );
+    assert_eq!(body.as_slice(), PRISM_FAVICON_ICO_BYTES);
+
+    // 4. DNS Rebinding defense still blocks foreign Host on static icon endpoints.
+    let (status, _, _) = send_raw_http_bytes(
+        addr,
+        "GET /icon.png HTTP/1.1\r\nHost: evil.attacker.example\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // 5. OAuth consent HTML page includes favicon links and embedded 44x44 Prism browser logo.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = pkce_s256_challenge(verifier);
+    let authorize_req = format!(
+        "GET /oauth/authorize?client_id={}&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&scope=prism%3Aread&code_challenge={challenge}&code_challenge_method=S256 HTTP/1.1\r\n\
+         Host: {public_host}\r\n\
+         Accept: text/html\r\n\
+         \r\n",
+        reg.client_id
+    );
+    let (status, head, html) = send_raw_http(addr, &authorize_req).await;
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(html.contains(r#"<link rel="icon" type="image/png" href="/icon.png" />"#));
+    assert!(html.contains(r#"<link rel="shortcut icon" href="/favicon.ico" />"#));
+    assert!(html.contains(PRISM_ICON_DATA_URI));
+    assert!(html.contains(r#"width="44" height="44""#));
+
+    handle.shutdown().await;
+}

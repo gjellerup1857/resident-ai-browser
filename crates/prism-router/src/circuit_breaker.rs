@@ -12,8 +12,15 @@ use std::time::{Duration, Instant};
 pub enum TripReason {
     RateLimited429,
     ServerError5xx(u16),
-    TtftTimeout { elapsed_ms: u64, timeout_ms: u64 },
+    TtftTimeout {
+        elapsed_ms: u64,
+        timeout_ms: u64,
+    },
     ConnectionError(String),
+    ResponseTooLarge {
+        limit_bytes: usize,
+        observed_bytes: u64,
+    },
 }
 
 /// High-level circuit state for observability and tests.
