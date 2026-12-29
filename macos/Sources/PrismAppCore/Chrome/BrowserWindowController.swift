@@ -326,6 +326,8 @@ public final class BrowserWindowController: NSWindowController,
     private var lastSessionHistoryKeyByTabID: [UUID: (url: String, title: String)] = [:]
     private var lastMemoryHintsKey: (tabID: UUID, url: String, loadEndCount: Int)?
     private var memoryHintsTask: Task<Void, Never>?
+    private var omniboxSuggestionsTask: Task<Void, Never>?
+    private var omniboxQueryGeneration: UInt64 = 0
     private var lastNewTabBlockedCountRendered: Int = -1
     private var observedDebugHostAddresses: Set<UInt> = []
     private var recorderNodeIDByTabAndSelector: [UUID: [String: UInt32]] = [:]
@@ -737,6 +739,14 @@ public final class BrowserWindowController: NSWindowController,
         SuppressedChromeWindowRouter.shared.register(self)
         tabManager.createTab(url: initialURL, select: true)
         applyEffectiveBookmarksBarVisibility(animated: false)
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            && NSClassFromString("XCTestCase") == nil
+        {
+            searchAndOmniboxApplier.prewarmIndexInBackground(
+                store: self.bookmarkHistoryStore,
+                isIncognito: isIncognito
+            )
+        }
     }
 
     @available(*, unavailable)
@@ -3912,6 +3922,9 @@ public final class BrowserWindowController: NSWindowController,
 
         memoryHintsTask?.cancel()
         memoryHintsTask = nil
+        omniboxSuggestionsTask?.cancel()
+        omniboxSuggestionsTask = nil
+        omniboxQueryGeneration &+= 1
         bookmarkHistoryStore.flushPendingPersistence()
 
         observerBox.removeAll()
@@ -5230,6 +5243,10 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     public func toolbar(_ toolbar: UnifiedToolbarView, didSubmitAddressInput input: String) {
+        omniboxQueryGeneration &+= 1
+        omniboxSuggestionsTask?.cancel()
+        omniboxSuggestionsTask = nil
+
         var resolved = searchAndOmniboxApplier.resolveNavigationInput(input, isIncognito: isIncognito)
         let httpsDecision = shieldsPolicyApplier.evaluateHttpsUpgrade(for: resolved)
         if httpsDecision.action == .upgrade, let upgraded = httpsDecision.upgradedURL {
@@ -5243,22 +5260,60 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     public func toolbar(_ toolbar: UnifiedToolbarView, didChangeAddressDraft draft: String) {
+        omniboxQueryGeneration &+= 1
+        let generation = omniboxQueryGeneration
+        omniboxSuggestionsTask?.cancel()
+        omniboxSuggestionsTask = nil
+
         guard searchAndOmniboxApplier.showOmniboxSuggestions else {
             toolbar.updateOmniboxSuggestions([], show: false)
             return
         }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            toolbar.updateOmniboxSuggestions([], show: false)
+            return
+        }
+
         let openTabs = tabManager.tabs.map { (id: $0.id, title: $0.title, url: $0.url) }
-        let items = searchAndOmniboxApplier.suggestions(
-            for: draft,
-            store: bookmarkHistoryStore,
-            openTabs: openTabs,
-            isIncognito: isIncognito,
-            limit: 6
-        )
-        toolbar.updateOmniboxSuggestions(items, show: true)
+        let store = bookmarkHistoryStore
+        let applier = searchAndOmniboxApplier
+        let incognito = isIncognito
+
+        omniboxSuggestionsTask = Task { @MainActor [weak self, weak toolbar] in
+            // Short 18ms coalescing window absorbs rapid key bursts without perceivable lag,
+            // while executing the entire history/bookmark scan off the main thread.
+            try? await Task.sleep(nanoseconds: 18_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  self.omniboxQueryGeneration == generation
+            else {
+                return
+            }
+
+            let items = await applier.suggestionsAsync(
+                for: trimmed,
+                store: store,
+                openTabs: openTabs,
+                isIncognito: incognito,
+                limit: 6
+            )
+            guard !Task.isCancelled,
+                  self.omniboxQueryGeneration == generation,
+                  let toolbar,
+                  toolbar.isAddressFieldFocused
+            else {
+                return
+            }
+            toolbar.updateOmniboxSuggestions(items, show: true)
+        }
     }
 
     public func toolbar(_ toolbar: UnifiedToolbarView, didSelectOmniboxSuggestion item: OmniboxSuggestionItem) {
+        omniboxQueryGeneration &+= 1
+        omniboxSuggestionsTask?.cancel()
+        omniboxSuggestionsTask = nil
+
         if item.kind == .openTab, let tabID = item.tabID {
             toolbar.commitOrEndAddressEditing()
             _ = tabManager.selectTab(id: tabID)
@@ -5274,7 +5329,15 @@ public final class BrowserWindowController: NSWindowController,
     public func toolbar(_ toolbar: UnifiedToolbarView, didChangeAddressBarFocus focused: Bool) {
         if focused {
             webContentContainer.unfocusActiveTabView()
+            // Warm up the versioned Omnibox search index off-main-thread as soon as the user focuses the address bar.
+            searchAndOmniboxApplier.prewarmIndexInBackground(
+                store: bookmarkHistoryStore,
+                isIncognito: isIncognito
+            )
         } else {
+            omniboxQueryGeneration &+= 1
+            omniboxSuggestionsTask?.cancel()
+            omniboxSuggestionsTask = nil
             toolbar.dismissOmniboxSuggestions()
         }
     }

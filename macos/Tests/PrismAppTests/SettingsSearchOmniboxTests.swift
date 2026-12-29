@@ -1,5 +1,7 @@
 import Foundation
+import os
 import PrismAppCore
+import PrismCoreBindings
 import PrismCoreService
 import Testing
 
@@ -496,5 +498,251 @@ struct SettingsSearchOmniboxTests {
         #expect(incognitoFromStore.contains { $0.kind == .openTab && $0.tabID == tabID })
         #expect(incognitoFromStore.contains { $0.kind == .bookmark && $0.url == "https://swift.org/blog" })
         #expect(incognitoFromStore.contains { $0.kind == .search })
+    }
+
+    // MARK: - 7. Large History (35,000+ entries) Omnibox Typing Latency, Cache Invalidation & Non-Blocking Async Typing
+
+    @Test("Omnibox suggestions stay fast, leak-free, and cache-coherent on 35,000+ history entries across consecutive keystrokes")
+    func largeHistoryOmniboxLatencyAndCacheInvalidation() async throws {
+        let suiteName = "com.projectprism.tests.set06.perf.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let center = NotificationCenter()
+        let policyBox = OSAllocatedUnfairLock<SecurityPolicyConfig>(initialState: .safeDefault)
+        let applier = SearchAndOmniboxApplier(
+            preferencesStore: defaults,
+            notificationCenter: center,
+            securityPolicyProvider: {
+                policyBox.withLock { $0 }
+            }
+        )
+
+        let now = Date()
+        var bookmarks: [ImportedBookmark] = []
+        bookmarks.reserveCapacity(168)
+        for i in 0..<168 {
+            bookmarks.append(
+                ImportedBookmark(
+                    url: "https://bookmark-\(i).example.org/workspace/\(i)",
+                    title: i == 42 ? "Muse AI Workspace" : "開發書籤項目 \(i)",
+                    folderPath: ["Work"],
+                    sourceBrowser: .brave,
+                    dateAdded: now
+                )
+            )
+        }
+
+        var history: [ImportedHistoryEntry] = []
+        history.reserveCapacity(35_134)
+        for i in 0..<35_134 {
+            let isMuse = (i == 12_345)
+            let isSensitive = (i == 20_000)
+            let url = isMuse
+                ? "https://muse.ai/chat/session-main"
+                : (isSensitive ? "https://www.esunbank.com.tw/muse-account" : "https://site-\(i % 4000).example.com/articles/topic-\(i)?ref=feed")
+            let title = isMuse
+                ? "Muse AI 對話平台"
+                : (isSensitive ? "Muse 玉山銀行網銀" : "文章紀錄編號 \(i) - 技術筆記")
+            history.append(
+                ImportedHistoryEntry(
+                    url: url,
+                    title: title,
+                    visitCount: isMuse ? 85 : ((i % 20) + 1),
+                    lastVisitedAt: now.addingTimeInterval(-Double(i * 60)),
+                    sourceBrowser: .brave
+                )
+            )
+        }
+
+        let store = BookmarkHistoryStore(storageURL: nil)
+        try store.merge(bookmarks: bookmarks, history: history)
+
+        // 1. Prewarm the version-stamped index off-main-thread (simulating window launch / address bar focus).
+        await applier.prewarmIndex(store: store, isIncognito: false)
+
+        let queries = ["m", "mu", "mus", "muse", "museu"]
+        var warmKeystrokeMs: [Double] = []
+        var museResults: [OmniboxSuggestionItem] = []
+
+        for q in queries {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let results = applier.suggestions(
+                for: q,
+                store: store,
+                openTabs: [],
+                isIncognito: false,
+                limit: 6
+            )
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0
+            warmKeystrokeMs.append(elapsedMs)
+            if q == "muse" {
+                museResults = results
+            }
+        }
+
+        print("[OmniboxBench 35134 history WARM] per-keystroke ms = \(warmKeystrokeMs.map { String(format: "%.2f", $0) }.joined(separator: ", "))")
+
+        // Every warm keystroke across 35,134 entries MUST stay fast (even under unoptimized Debug builds).
+        for elapsed in warmKeystrokeMs {
+            #expect(elapsed < 120.0)
+        }
+
+        // Exact accuracy & Zero-AI protection preserved.
+        #expect(museResults.contains { $0.kind == .bookmark && $0.url.contains("bookmark-42.example.org") })
+        #expect(museResults.contains { $0.kind == .history && $0.url == "https://muse.ai/chat/session-main" })
+        #expect(museResults.allSatisfy { !$0.url.contains("esunbank.com.tw") })
+
+        // 2. Incognito queries MUST NEVER leak normal history even when normal index is warm.
+        let incognitoMuse = await applier.suggestionsAsync(
+            for: "muse",
+            store: store,
+            openTabs: [],
+            isIncognito: true,
+            limit: 6
+        )
+        #expect(incognitoMuse.allSatisfy { $0.kind != .history })
+        #expect(incognitoMuse.contains { $0.kind == .bookmark && $0.url.contains("bookmark-42.example.org") })
+
+        // 3. History mutation bumps `historyVersion`, invalidating stale index immediately.
+        let prevVersion = store.historyVersion
+        store.recordVisitAsync(url: "https://brandnew-muse-portal.dev/home", title: "Brandnew Muse Portal")
+        #expect(store.historyVersion == prevVersion &+ 1)
+        let afterVisit = await applier.suggestionsAsync(
+            for: "brandnew-muse-portal",
+            store: store,
+            openTabs: [],
+            isIncognito: false,
+            limit: 6
+        )
+        #expect(afterVisit.contains { $0.kind == .history && $0.url == "https://brandnew-muse-portal.dev/home" })
+
+        // 4. Security policy change (allowlisting a Zero-AI domain) invalidates cached index immediately.
+        // Exact domain `"esunbank.com.tw"` must NOT over-allowlist subdomain `www.esunbank.com.tw`.
+        policyBox.withLock {
+            $0 = SecurityPolicyConfig(
+                zeroAiDomainsEnabled: true,
+                userAllowlistDomains: ["esunbank.com.tw"],
+                redActionPolicy: .strict,
+                crossPaneTaintTrackingEnabled: true,
+                maxAgentSteps: 15,
+                autoRevertMinutes: 30,
+                autoRevertOnWindowClose: true
+            )
+        }
+        let afterExactDomainOnly = await applier.suggestionsAsync(
+            for: "esunbank",
+            store: store,
+            openTabs: [],
+            isIncognito: false,
+            limit: 6
+        )
+        #expect(afterExactDomainOnly.allSatisfy { !$0.url.contains("esunbank.com.tw") })
+
+        // Wildcard subdomain `"*.esunbank.com.tw"` explicitly allowlists `www.esunbank.com.tw` immediately.
+        policyBox.withLock {
+            $0 = SecurityPolicyConfig(
+                zeroAiDomainsEnabled: true,
+                userAllowlistDomains: ["*.esunbank.com.tw"],
+                redActionPolicy: .strict,
+                crossPaneTaintTrackingEnabled: true,
+                maxAgentSteps: 15,
+                autoRevertMinutes: 30,
+                autoRevertOnWindowClose: true
+            )
+        }
+
+        let afterAllowlist = await applier.suggestionsAsync(
+            for: "esunbank",
+            store: store,
+            openTabs: [],
+            isIncognito: false,
+            limit: 6
+        )
+        #expect(afterAllowlist.contains { $0.url.contains("esunbank.com.tw") })
+
+        // Reverting policy back to safeDefault immediately re-blocks esunbank.com.tw.
+        policyBox.withLock { $0 = .safeDefault }
+        let afterRevert = await applier.suggestionsAsync(
+            for: "esunbank",
+            store: store,
+            openTabs: [],
+            isIncognito: false,
+            limit: 6
+        )
+        #expect(afterRevert.allSatisfy { !$0.url.contains("esunbank.com.tw") })
+    }
+
+    @Test("BrowserWindowController typing into Omnibox returns immediately on main thread and cancels stale drafts")
+    func browserWindowControllerNonBlockingOmniboxDraftUpdates() async throws {
+        let suiteName = "com.projectprism.tests.set06.bwc.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-set06-bwc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = BookmarkHistoryStore(storageURL: nil)
+        try store.merge(
+            bookmarks: [
+                ImportedBookmark(
+                    url: "https://muse.ai/workspace",
+                    title: "Muse AI Workspace",
+                    folderPath: [],
+                    sourceBrowser: .brave,
+                    dateAdded: Date()
+                ),
+                ImportedBookmark(
+                    url: "https://github.com/swiftlang/swift",
+                    title: "Swift Programming Language",
+                    folderPath: [],
+                    sourceBrowser: .brave,
+                    dateAdded: Date()
+                ),
+            ],
+            history: []
+        )
+
+        let center = NotificationCenter()
+        let coreService = PrismCoreService(dataDir: tempDir.path)
+        let controller = BrowserWindowController(
+            coreService: coreService,
+            initialURL: "https://example.com",
+            notificationCenter: center,
+            preferencesStore: defaults,
+            bookmarkHistoryStore: store
+        )
+        defer { controller.performCleanupOnClose() }
+
+        // Focus address bar and fire a rapid burst of keystrokes: main thread MUST return immediately.
+        let window = try #require(controller.window)
+        window.contentView?.layoutSubtreeIfNeeded()
+        controller.toolbarView.focusAddressBar()
+        _ = window.makeFirstResponder(controller.toolbarView.addressInputControl)
+        if !controller.toolbarView.isAddressFieldFocused {
+            _ = controller.toolbarView.addressInputControl.becomeFirstResponder()
+        }
+        #expect(controller.toolbarView.isAddressFieldFocused == true)
+
+        let burstStart = DispatchTime.now().uptimeNanoseconds
+        controller.toolbar(controller.toolbarView, didChangeAddressDraft: "g")
+        controller.toolbar(controller.toolbarView, didChangeAddressDraft: "gi")
+        controller.toolbar(controller.toolbarView, didChangeAddressDraft: "m")
+        controller.toolbar(controller.toolbarView, didChangeAddressDraft: "mu")
+        controller.toolbar(controller.toolbarView, didChangeAddressDraft: "muse")
+        let burstElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - burstStart) / 1_000_000.0
+        #expect(burstElapsedMs < 25.0)
+
+        // Wait briefly for the 18ms coalescing window + background query to settle on the latest draft ("muse").
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        #expect(controller.toolbarView.displayedOmniboxSuggestions.contains { $0.url == "https://muse.ai/workspace" })
+        #expect(controller.toolbarView.displayedOmniboxSuggestions.allSatisfy { !$0.url.contains("github.com") })
+
+        // Clearing draft hides suggestions immediately.
+        controller.toolbar(controller.toolbarView, didChangeAddressDraft: "")
+        #expect(controller.toolbarView.displayedOmniboxSuggestions.isEmpty)
     }
 }

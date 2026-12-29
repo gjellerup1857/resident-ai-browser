@@ -119,7 +119,7 @@ public final class UnifiedToolbarView: NSView, NSTextFieldDelegate {
     private var isMultiAiRelayActive = false
     private var isRemoteMcpActive = false
     private var isExtensionStoreInstallAvailable = false
-    private var isAddressFieldFocused = false
+    public private(set) var isAddressFieldFocused = false
     private var currentURL: String = ""
     private let omniboxSuggestionsController = OmniboxSuggestionsDropdownController()
     public private(set) var displayedOmniboxSuggestions: [OmniboxSuggestionItem] = []
@@ -2070,10 +2070,14 @@ private final class OmniboxSuggestionsDropdownController {
     private(set) var isShown: Bool = false
 
     private var panel: OmniboxSuggestionsPanel?
+    private var containerView: NSView?
+    private var stackView: NSStackView?
     private weak var parentWindow: NSWindow?
     private var items: [OmniboxSuggestionItem] = []
     private var selectedIndex: Int?
     private var rowButtons: [OmniboxSuggestionRowButton] = []
+    private var lastIsDark: Bool?
+    private var lastRenderedFrame: NSRect = .zero
 
     var selectedSuggestion: OmniboxSuggestionItem? {
         guard let idx = selectedIndex, items.indices.contains(idx) else { return nil }
@@ -2085,8 +2089,6 @@ private final class OmniboxSuggestionsDropdownController {
             close()
             return
         }
-        self.items = items
-        self.selectedIndex = nil
 
         let rowHeight: CGFloat = 38
         let verticalPadding: CGFloat = 6
@@ -2102,67 +2104,108 @@ private final class OmniboxSuggestionsDropdownController {
             height: floor(panelHeight)
         )
 
-        let targetPanel: OmniboxSuggestionsPanel
-        if let existing = panel {
-            targetPanel = existing
-        } else {
-            let created = OmniboxSuggestionsPanel(contentRect: frame)
-            panel = created
-            targetPanel = created
-        }
-
-        targetPanel.appearance = hostWindow.effectiveAppearance
         let isDark = hostWindow.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
 
-        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 10
-        container.layer?.masksToBounds = true
-        container.layer?.borderWidth = 1
-        container.layer?.backgroundColor = (isDark
-            ? NSColor(srgbRed: 0x1E / 255.0, green: 0x1F / 255.0, blue: 0x26 / 255.0, alpha: 1.0)
-            : NSColor.white).cgColor
-        container.layer?.borderColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.12)
-            : NSColor.black.withAlphaComponent(0.10)).cgColor
+        // Zero-work fast-path when identical suggestions, theme, and geometry are already shown.
+        if isShown,
+           self.items == items,
+           lastIsDark == isDark,
+           lastRenderedFrame == frame,
+           parentWindow === hostWindow
+        {
+            return
+        }
 
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 0
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: verticalPadding),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -verticalPadding),
-        ])
+        self.items = items
+        self.selectedIndex = nil
 
-        rowButtons.removeAll()
-        for (idx, item) in items.enumerated() {
-            let row = OmniboxSuggestionRowButton(item: item, isDark: isDark)
-            row.onClick = { [weak self] in
-                self?.onSelectSuggestion?(item)
-            }
+        let targetPanel: OmniboxSuggestionsPanel
+        let container: NSView
+        let stack: NSStackView
+        if let existingPanel = panel, let existingContainer = containerView, let existingStack = stackView {
+            targetPanel = existingPanel
+            container = existingContainer
+            stack = existingStack
+        } else {
+            let createdPanel = OmniboxSuggestionsPanel(contentRect: frame)
+            let createdContainer = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            createdContainer.wantsLayer = true
+            createdContainer.layer?.cornerRadius = 10
+            createdContainer.layer?.masksToBounds = true
+            createdContainer.layer?.borderWidth = 1
+
+            let createdStack = NSStackView()
+            createdStack.orientation = .vertical
+            createdStack.alignment = .leading
+            createdStack.spacing = 0
+            createdStack.detachesHiddenViews = true
+            createdStack.translatesAutoresizingMaskIntoConstraints = false
+            createdContainer.addSubview(createdStack)
+            NSLayoutConstraint.activate([
+                createdStack.leadingAnchor.constraint(equalTo: createdContainer.leadingAnchor, constant: 4),
+                createdStack.trailingAnchor.constraint(equalTo: createdContainer.trailingAnchor, constant: -4),
+                createdStack.topAnchor.constraint(equalTo: createdContainer.topAnchor, constant: verticalPadding),
+                createdStack.bottomAnchor.constraint(equalTo: createdContainer.bottomAnchor, constant: -verticalPadding),
+            ])
+
+            createdPanel.contentView = createdContainer
+            panel = createdPanel
+            containerView = createdContainer
+            stackView = createdStack
+            targetPanel = createdPanel
+            container = createdContainer
+            stack = createdStack
+        }
+
+        if lastIsDark != isDark {
+            targetPanel.appearance = hostWindow.effectiveAppearance
+            container.layer?.backgroundColor = (isDark
+                ? NSColor(srgbRed: 0x1E / 255.0, green: 0x1F / 255.0, blue: 0x26 / 255.0, alpha: 1.0)
+                : NSColor.white).cgColor
+            container.layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.12)
+                : NSColor.black.withAlphaComponent(0.10)).cgColor
+            lastIsDark = isDark
+        }
+
+        // Reuse existing row views in-place to eliminate per-keystroke view allocation & AutoLayout churn.
+        while rowButtons.count < items.count {
+            let row = OmniboxSuggestionRowButton(item: items[rowButtons.count], isDark: isDark)
             stack.addArrangedSubview(row)
             NSLayoutConstraint.activate([
                 row.widthAnchor.constraint(equalTo: stack.widthAnchor),
                 row.heightAnchor.constraint(equalToConstant: rowHeight),
             ])
-            row.setHighlighted(idx == selectedIndex)
             rowButtons.append(row)
         }
 
-        targetPanel.contentView = container
+        for (idx, row) in rowButtons.enumerated() {
+            if idx < items.count {
+                let item = items[idx]
+                row.isHidden = false
+                row.update(item: item, isDark: isDark, highlighted: idx == selectedIndex)
+                row.onClick = { [weak self] in
+                    self?.onSelectSuggestion?(item)
+                }
+            } else {
+                row.isHidden = true
+                row.onClick = nil
+            }
+        }
+
         if parentWindow !== hostWindow {
             parentWindow?.removeChildWindow(targetPanel)
             hostWindow.addChildWindow(targetPanel, ordered: .above)
             parentWindow = hostWindow
         }
-        targetPanel.setFrame(frame, display: true)
-        targetPanel.orderFront(nil)
-        isShown = true
+        if lastRenderedFrame != frame {
+            targetPanel.setFrame(frame, display: !isShown)
+            lastRenderedFrame = frame
+        }
+        if !isShown {
+            targetPanel.orderFront(nil)
+            isShown = true
+        }
     }
 
     func moveSelection(delta: Int) {
@@ -2173,22 +2216,23 @@ private final class OmniboxSuggestionsDropdownController {
         } else {
             selectedIndex = delta >= 0 ? 0 : (items.count - 1)
         }
-        for (idx, row) in rowButtons.enumerated() {
-            row.setHighlighted(idx == selectedIndex)
+        for idx in 0..<items.count where idx < rowButtons.count {
+            rowButtons[idx].setHighlighted(idx == selectedIndex)
         }
     }
 
     func close() {
-        if let panel {
+        if let panel, isShown {
             parentWindow?.removeChildWindow(panel)
             panel.orderOut(nil)
-            panel.contentView = nil
         }
-        self.panel = nil
+        for row in rowButtons {
+            row.onClick = nil
+        }
         self.parentWindow = nil
         self.items = []
         self.selectedIndex = nil
-        self.rowButtons.removeAll()
+        self.lastRenderedFrame = .zero
         self.isShown = false
     }
 }
@@ -2196,8 +2240,12 @@ private final class OmniboxSuggestionsDropdownController {
 @MainActor
 private final class OmniboxSuggestionRowButton: NSButton {
     var onClick: (() -> Void)?
-    private let isDark: Bool
+    private var isDark: Bool
     private var isSelectedRow = false
+    private var currentKind: OmniboxSuggestionKind?
+    private let iconView = NSImageView()
+    private let titleField = NSTextField(labelWithString: "")
+    private let subtitleField = NSTextField(labelWithString: "")
 
     init(item: OmniboxSuggestionItem, isDark: Bool) {
         self.isDark = isDark
@@ -2210,48 +2258,27 @@ private final class OmniboxSuggestionRowButton: NSButton {
         target = self
         action = #selector(handleClick)
 
-        let icon = NSImageView()
-        let symbolName: String
-        switch item.kind {
-        case .openTab: symbolName = "macwindow"
-        case .bookmark: symbolName = "bookmark.fill"
-        case .history: symbolName = "clock"
-        case .search: symbolName = "magnifyingglass"
-        }
-        icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: item.title)?
-            .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
-        icon.contentTintColor = isDark
-            ? NSColor(srgbRed: 0x9C / 255.0, green: 0xA2 / 255.0, blue: 0xB2 / 255.0, alpha: 1.0)
-            : NSColor(srgbRed: 0x5E / 255.0, green: 0x64 / 255.0, blue: 0x70 / 255.0, alpha: 1.0)
-        icon.translatesAutoresizingMaskIntoConstraints = false
+        iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        let titleField = NSTextField(labelWithString: item.title)
         titleField.font = .systemFont(ofSize: 12.5, weight: .medium)
-        titleField.textColor = isDark
-            ? NSColor(srgbRed: 0xEE / 255.0, green: 0xF0 / 255.0, blue: 0xF5 / 255.0, alpha: 1.0)
-            : NSColor(srgbRed: 0x1C / 255.0, green: 0x1E / 255.0, blue: 0x24 / 255.0, alpha: 1.0)
         titleField.lineBreakMode = .byTruncatingTail
         titleField.translatesAutoresizingMaskIntoConstraints = false
 
-        let subtitleField = NSTextField(labelWithString: item.subtitle)
         subtitleField.font = .systemFont(ofSize: 11)
-        subtitleField.textColor = isDark
-            ? NSColor(srgbRed: 0x8F / 255.0, green: 0x95 / 255.0, blue: 0xA5 / 255.0, alpha: 1.0)
-            : NSColor(srgbRed: 0x62 / 255.0, green: 0x67 / 255.0, blue: 0x73 / 255.0, alpha: 1.0)
         subtitleField.lineBreakMode = .byTruncatingTail
         subtitleField.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(icon)
+        addSubview(iconView)
         addSubview(titleField)
         addSubview(subtitleField)
 
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 15),
-            icon.heightAnchor.constraint(equalToConstant: 15),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 15),
+            iconView.heightAnchor.constraint(equalToConstant: 15),
 
-            titleField.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            titleField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
             titleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             titleField.topAnchor.constraint(equalTo: topAnchor, constant: 4),
 
@@ -2259,11 +2286,55 @@ private final class OmniboxSuggestionRowButton: NSButton {
             subtitleField.trailingAnchor.constraint(equalTo: titleField.trailingAnchor),
             subtitleField.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 1),
         ])
+
+        applyThemeColors(isDark: isDark)
+        update(item: item, isDark: isDark, highlighted: false)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    func update(item: OmniboxSuggestionItem, isDark: Bool, highlighted: Bool) {
+        let themeChanged = (self.isDark != isDark)
+        if themeChanged {
+            self.isDark = isDark
+            applyThemeColors(isDark: isDark)
+        }
+        if currentKind != item.kind {
+            currentKind = item.kind
+            let symbolName: String
+            switch item.kind {
+            case .openTab: symbolName = "macwindow"
+            case .bookmark: symbolName = "bookmark.fill"
+            case .history: symbolName = "clock"
+            case .search: symbolName = "magnifyingglass"
+            }
+            iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: item.title)?
+                .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+        }
+        if titleField.stringValue != item.title {
+            titleField.stringValue = item.title
+        }
+        if subtitleField.stringValue != item.subtitle {
+            subtitleField.stringValue = item.subtitle
+        }
+        if isSelectedRow != highlighted || themeChanged {
+            setHighlighted(highlighted)
+        }
+    }
+
+    private func applyThemeColors(isDark: Bool) {
+        iconView.contentTintColor = isDark
+            ? NSColor(srgbRed: 0x9C / 255.0, green: 0xA2 / 255.0, blue: 0xB2 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0x5E / 255.0, green: 0x64 / 255.0, blue: 0x70 / 255.0, alpha: 1.0)
+        titleField.textColor = isDark
+            ? NSColor(srgbRed: 0xEE / 255.0, green: 0xF0 / 255.0, blue: 0xF5 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0x1C / 255.0, green: 0x1E / 255.0, blue: 0x24 / 255.0, alpha: 1.0)
+        subtitleField.textColor = isDark
+            ? NSColor(srgbRed: 0x8F / 255.0, green: 0x95 / 255.0, blue: 0xA5 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0x62 / 255.0, green: 0x67 / 255.0, blue: 0x73 / 255.0, alpha: 1.0)
     }
 
     func setHighlighted(_ highlighted: Bool) {

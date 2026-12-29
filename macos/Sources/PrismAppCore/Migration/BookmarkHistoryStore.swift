@@ -37,6 +37,7 @@ public final class BookmarkHistoryStore: Sendable {
         var customFolders: [[String]] = []
         var updatedAt: Date = Date(timeIntervalSince1970: 0)
         var bookmarksVersion: UInt64 = 1
+        var historyVersion: UInt64 = 1
     }
 
     private struct PendingPersistState: @unchecked Sendable {
@@ -64,6 +65,16 @@ public final class BookmarkHistoryStore: Sendable {
     /// Monotonically increasing version counter bumped whenever bookmarks, folders, or favicons mutate.
     public var bookmarksVersion: UInt64 {
         stateLock.withLock { $0.bookmarksVersion }
+    }
+
+    /// Monotonically increasing version counter bumped whenever browsing history entries mutate.
+    public var historyVersion: UInt64 {
+        stateLock.withLock { $0.historyVersion }
+    }
+
+    /// O(1) combined version tuple used by Omnibox suggestion caches to detect mutations without copying arrays.
+    public var dataVersion: (bookmarks: UInt64, history: UInt64) {
+        stateLock.withLock { ($0.bookmarksVersion, $0.historyVersion) }
     }
 
     /// On-disk directory for migrated website favicon bitmaps alongside `bookmarks-history.json`
@@ -135,6 +146,25 @@ public final class BookmarkHistoryStore: Sendable {
         stateLock.withLock { state in
             let bookmarks = state.bookmarkOrder.compactMap { state.bookmarksByKey[$0] }
             return (bookmarks: bookmarks, customFolders: state.customFolders, version: state.bookmarksVersion)
+        }
+    }
+
+    /// Snapshot tailored for Omnibox search index builds: skips copying tens of thousands of history
+    /// entries completely when `includeHistory == false` (incognito mode) and returns exact version stamps.
+    public func omniboxSourceSnapshot(
+        includeHistory: Bool
+    ) -> (bookmarks: [ImportedBookmark], history: [ImportedHistoryEntry], bookmarksVersion: UInt64, historyVersion: UInt64) {
+        stateLock.withLock { state in
+            let bookmarks = state.bookmarkOrder.compactMap { state.bookmarksByKey[$0] }
+            let history = includeHistory
+                ? state.historyOrder.compactMap { state.historyByKey[$0] }
+                : []
+            return (
+                bookmarks: bookmarks,
+                history: history,
+                bookmarksVersion: state.bookmarksVersion,
+                historyVersion: state.historyVersion
+            )
         }
     }
 
@@ -308,6 +338,9 @@ public final class BookmarkHistoryStore: Sendable {
             state.updatedAt = Date()
             if importedBookmarksCount > 0 || deduplicatedBookmarksCount > 0 {
                 state.bookmarksVersion &+= 1
+            }
+            if importedHistoryCount > 0 || mergedHistoryCount > 0 {
+                state.historyVersion &+= 1
             }
 
             let currentSnapshot = Self.makeSnapshot(from: state)
@@ -949,6 +982,7 @@ public final class BookmarkHistoryStore: Sendable {
             }
             state.historyOrder.removeAll { $0 == key }
             state.updatedAt = Date()
+            state.historyVersion &+= 1
             return Self.makeSnapshot(from: state)
         }
 
@@ -1003,6 +1037,7 @@ public final class BookmarkHistoryStore: Sendable {
             }
 
             state.updatedAt = Date()
+            state.historyVersion &+= 1
             return (removed, Self.makeSnapshot(from: state))
         }
 
@@ -1058,6 +1093,7 @@ public final class BookmarkHistoryStore: Sendable {
             }
 
             state.updatedAt = Date()
+            state.historyVersion &+= 1
             return Self.makeSnapshot(from: state)
         }
 
@@ -1109,6 +1145,7 @@ public final class BookmarkHistoryStore: Sendable {
                 state.historyOrder.insert(key, at: 0)
             }
             state.updatedAt = Date()
+            state.historyVersion &+= 1
         }
 
         scheduleCoalescedBackgroundPersist(delaySeconds: 1.5)
@@ -1199,6 +1236,7 @@ public final class BookmarkHistoryStore: Sendable {
         stateLock.withLock { state in
             var updated = finalState
             updated.bookmarksVersion = state.bookmarksVersion &+ 1
+            updated.historyVersion = state.historyVersion &+ 1
             state = updated
         }
     }
@@ -1211,9 +1249,11 @@ public final class BookmarkHistoryStore: Sendable {
             state.isDirty = false
         }
         stateLock.withLock { state in
-            let nextVersion = state.bookmarksVersion &+ 1
+            let nextBookmarksVersion = state.bookmarksVersion &+ 1
+            let nextHistoryVersion = state.historyVersion &+ 1
             state = StoreState()
-            state.bookmarksVersion = nextVersion
+            state.bookmarksVersion = nextBookmarksVersion
+            state.historyVersion = nextHistoryVersion
         }
         if let storageURL, FileManager.default.fileExists(atPath: storageURL.path) {
             do {

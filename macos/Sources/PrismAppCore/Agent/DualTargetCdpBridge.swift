@@ -347,11 +347,47 @@ public struct ZeroAiPolicyEvaluator: Sendable {
     ]
 
     private let rules: [PatternRule]
+    private let exactHostRules: [String: [PatternRule]]
+    private let suffixHostRules: [String: [PatternRule]]
 
     public init(zeroAiConfigPath: String) {
         let parsed = Self.loadPatterns(fromPath: zeroAiConfigPath)
         let effective = parsed.isEmpty ? Self.embeddedFallbackPatterns : parsed
-        self.rules = effective.compactMap { Self.compileRule($0, rejectBroadWildcard: false) }
+        let compiled = effective.compactMap { Self.compileRule($0, rejectBroadWildcard: false) }
+        self.rules = compiled
+
+        var exactMap: [String: [PatternRule]] = [:]
+        var suffixMap: [String: [PatternRule]] = [:]
+        for rule in compiled {
+            if rule.includeSubdomains {
+                suffixMap[rule.hostBase, default: []].append(rule)
+            } else {
+                exactMap[rule.hostBase, default: []].append(rule)
+            }
+        }
+        self.exactHostRules = exactMap
+        self.suffixHostRules = suffixMap
+    }
+
+    /// O(labels) host-indexed Zero-AI check for already-parsed `http`/`https` URLs.
+    /// Semantically identical to `isBlocked(url:policy:)` without redundant `URLComponents` parsing.
+    public func isBlockedParsed(
+        host rawHost: String,
+        percentEncodedPath rawPath: String,
+        policy: SecurityPolicyConfig
+    ) -> Bool {
+        guard policy.zeroAiDomainsEnabled else {
+            return false
+        }
+        let host = Self.stripTrailingDots(rawHost.lowercased())
+        guard !host.isEmpty else {
+            return true
+        }
+        return matchesAnyRuleAndNotAllowlisted(
+            normalizedHost: host,
+            percentEncodedPath: rawPath,
+            policy: policy
+        )
     }
 
     public func isBlocked(url rawURL: String, policy: SecurityPolicyConfig) -> Bool {
@@ -373,17 +409,83 @@ public struct ZeroAiPolicyEvaluator: Sendable {
             return false
         }
 
-        guard rules.contains(where: { $0.matches(host: parsed.host, normalizedPath: parsed.normalizedPath) }) else {
+        return matchesAnyRuleAndNotAllowlisted(
+            normalizedHost: parsed.host,
+            preNormalizedPath: parsed.normalizedPath,
+            policy: policy
+        )
+    }
+
+    private func matchesAnyRuleAndNotAllowlisted(
+        normalizedHost host: String,
+        percentEncodedPath rawPath: String? = nil,
+        preNormalizedPath: String? = nil,
+        policy: SecurityPolicyConfig
+    ) -> Bool {
+        var matchedHostRule = false
+        var cachedNormalizedPath: String? = preNormalizedPath
+
+        func resolvedNormalizedPath() -> String {
+            if let existing = cachedNormalizedPath {
+                return existing
+            }
+            let computed = Self.normalizePath(rawPath ?? "")
+            cachedNormalizedPath = computed
+            return computed
+        }
+
+        func checkRuleList(_ list: [PatternRule]) -> Bool {
+            for rule in list {
+                if rule.pathRule == nil {
+                    return true
+                }
+                if rule.matches(host: host, normalizedPath: resolvedNormalizedPath()) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if let exactList = exactHostRules[host], checkRuleList(exactList) {
+            matchedHostRule = true
+        }
+
+        if !matchedHostRule {
+            // Walk domain suffixes from full host down to registrable suffix (`a.b.c` -> `b.c` -> `c`).
+            if let directSuffixList = suffixHostRules[host], checkRuleList(directSuffixList) {
+                matchedHostRule = true
+            } else {
+                var idx = host.startIndex
+                while idx < host.endIndex {
+                    if host[idx] == "." {
+                        let next = host.index(after: idx)
+                        if next < host.endIndex {
+                            let suffix = String(host[next...])
+                            if let suffixList = suffixHostRules[suffix], checkRuleList(suffixList) {
+                                matchedHostRule = true
+                                break
+                            }
+                        }
+                    }
+                    idx = host.index(after: idx)
+                }
+            }
+        }
+
+        guard matchedHostRule else {
             return false
         }
 
         // Respect user-configured allowlist domains from native Settings -> Security & Expert Mode,
         // applying the same trailing-dot & broad-wildcard rejection as Rust `prism-guard`.
-        for allowEntry in policy.userAllowlistDomains {
-            if let allowRule = Self.compileRule(allowEntry, rejectBroadWildcard: true),
-               allowRule.matches(host: parsed.host, normalizedPath: parsed.normalizedPath)
-            {
-                return false
+        if !policy.userAllowlistDomains.isEmpty {
+            let normPath = resolvedNormalizedPath()
+            for allowEntry in policy.userAllowlistDomains {
+                if let allowRule = Self.compileRule(allowEntry, rejectBroadWildcard: true),
+                   allowRule.matches(host: host, normalizedPath: normPath)
+                {
+                    return false
+                }
             }
         }
 
