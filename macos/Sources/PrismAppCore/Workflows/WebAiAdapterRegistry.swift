@@ -29,6 +29,22 @@ public struct WebAiDomAdapter: Identifiable, Codable, Sendable, Equatable, Hasha
     /// Whether pressing `Enter` (without Shift) submits the prompt if no send button is clickable.
     public let submitWithEnterKey: Bool
 
+    /// Whether `buildObserveResponseScript` may fall back to generic main-container block scanning
+    /// when `responseContainerSelectors` match nothing.
+    ///
+    /// Strictly `false` for known first-party platforms (Gemini, ChatGPT, Claude, DeepSeek) so
+    /// an empty thinking state NEVER falls back to scraping left history sidebars, full multi-turn
+    /// scroll wrappers, or footer disclaimers. Enabled only for Muse / custom adapters whose DOM
+    /// class names vary dynamically.
+    public var allowGenericDomFallback: Bool {
+        switch provider {
+        case .museWeb, .customRecorded:
+            return true
+        case .geminiWeb, .chatgptWeb, .claudeWeb, .deepseekWeb:
+            return false
+        }
+    }
+
     public init(
         id: String,
         provider: WebAiProviderKind,
@@ -99,16 +115,19 @@ public final class WebAiAdapterRegistry: ObservableObject {
                 "button[aria-label*='Stop response']",
                 "button[aria-label*='Stop']",
                 "button[aria-label*='停止']",
-                "mat-progress-bar",
-                ".loading-indicator",
+                "model-response mat-progress-bar",
+                "model-response .avatar_spinner_animation",
+                ".pending-response",
             ],
             responseContainerSelectors: [
+                "model-response message-content .markdown",
+                "model-response .model-response-text .markdown",
                 "model-response message-content",
-                "model-response .markdown",
+                "model-response .model-response-text",
+                ".response-container-content message-content",
+                "structured-content-container .markdown",
                 "message-content .markdown",
                 "message-content",
-                ".model-response-text",
-                "article",
             ],
             submitWithEnterKey: true
         ),
@@ -141,9 +160,9 @@ public final class WebAiAdapterRegistry: ObservableObject {
             ],
             responseContainerSelectors: [
                 "[data-message-author-role='assistant'] .markdown",
+                "article[data-testid^='conversation-turn-'] [data-message-author-role='assistant'] .markdown",
                 "[data-message-author-role='assistant']",
                 "article[data-testid^='conversation-turn-'] [data-message-author-role='assistant']",
-                "article[data-testid^='conversation-turn-'] .markdown",
             ],
             submitWithEnterKey: true
         ),

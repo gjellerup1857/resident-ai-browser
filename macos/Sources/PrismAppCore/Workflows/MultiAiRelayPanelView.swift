@@ -101,17 +101,31 @@ public struct MultiAiRelayPanelView: View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    participantsSection
-                    configurationSection
-                    if case .awaitingHumanApproval(let pending) = engine.state {
-                        approvalCard(pending)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        participantsSection
+                        configurationSection
+                        if case .awaitingHumanApproval(let pending) = engine.state {
+                            approvalCard(pending)
+                        }
+                        transcriptSection
+                        Color.clear
+                            .frame(height: 1)
+                            .id("relay-transcript-bottom")
                     }
-                    transcriptSection
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
+                .onChange(of: engine.transcript.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("relay-transcript-bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: engine.liveStreamingPreview?.partialText) { _, newText in
+                    guard newText != nil else { return }
+                    proxy.scrollTo("relay-transcript-bottom", anchor: .bottom)
+                }
             }
             Divider()
             footerControls
@@ -167,9 +181,20 @@ public struct MultiAiRelayPanelView: View {
                         .disabled(engine.state.isActive)
 
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(tab.title.isEmpty ? tab.url : tab.title)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Text(tab.title.isEmpty ? tab.url : tab.title)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                if tab.targetID == "@sidepanel" {
+                                    Text("側邊欄")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.accentColor.opacity(0.18))
+                                        .foregroundStyle(Color.accentColor)
+                                        .clipShape(Capsule())
+                                }
+                            }
                             Text(provider.displayName)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -200,6 +225,12 @@ public struct MultiAiRelayPanelView: View {
                 in: 1...MultiAiRelayGuardrails.hardMaxRounds
             )
             .disabled(engine.state.isActive)
+
+            Toggle("背景靜默轉發（不切換分頁、不搶焦點）", isOn: $engine.guardrails.silentBackgroundMode)
+                .disabled(engine.state.isActive)
+            Text("AI 在背景分頁自動收發訊息，轉發內容直接即時呈現於下方側邊欄，不影響您瀏覽其他分頁。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
 
             Toggle("每輪轉發前人工確認", isOn: $engine.guardrails.requireHumanApprovalPerTurn)
                 .disabled(engine.state.isActive)
@@ -271,17 +302,37 @@ public struct MultiAiRelayPanelView: View {
                 }
             }
 
-            if engine.transcript.isEmpty {
-                Text("啟動後將即時顯示各網頁 AI 的回覆內容。")
+            if engine.transcript.isEmpty && engine.liveStreamingPreview == nil {
+                Text("啟動後將即時在此側邊欄顯示各網頁 AI 的轉發對話與串流回覆。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(engine.transcript) { entry in
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                        HStack(spacing: 4) {
                             Text("R\(entry.round) · \(entry.senderDisplayName)")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            if let receiver = entry.receiverDisplayName {
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(receiver)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                             Spacer()
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(entry.messageText, forType: .string)
+                                statusBanner = "已複製 R\(entry.round) \(entry.senderDisplayName) 的回覆。"
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 10))
+                            }
+                            .buttonStyle(.borderless)
+                            .help("複製此則回覆")
                             Text("\(entry.durationMs) ms")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -292,6 +343,38 @@ public struct MultiAiRelayPanelView: View {
                     }
                     .padding(8)
                     .background(Color.secondary.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if let live = engine.liveStreamingPreview {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("R\(live.round) · \(live.senderDisplayName)")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            if let receiver = live.receiverDisplayName {
+                                Text("➔ \(receiver)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text(live.isStreaming ? "生成中" : "確認穩定中")
+                                .font(.caption2)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(live.partialText)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                    }
+                    .padding(8)
+                    .background(Color.accentColor.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.accentColor.opacity(0.28), lineWidth: 1)
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
             }

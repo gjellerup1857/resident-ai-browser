@@ -294,8 +294,8 @@ struct CefLocaleAndLiveRelayTests {
         #expect(engine.transcript[0].messageText.contains("穩定幣清結算"))
         #expect(engine.transcript[1].senderDisplayName == "Google Gemini")
         #expect(engine.transcript[1].messageText.contains("合規清結算方向"))
-        #expect(activatedTargets.contains("tab-chatgpt"))
-        #expect(activatedTargets.contains("tab-gemini"))
+        // Default `silentBackgroundMode == true` MUST relay completely in background without switching tabs.
+        #expect(activatedTargets.isEmpty)
 
         // Verify Gemini received the sanitized relay message containing ChatGPT's reply.
         let geminiInsertedChatgptReply = geminiMock.calls.contains { call in

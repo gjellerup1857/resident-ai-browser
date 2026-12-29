@@ -80,19 +80,42 @@ public struct MultiAiRelayGuardrails: Codable, Sendable, Equatable, Hashable {
     public var domStabilityWindowMs: Int
     public var maxForwardedChars: Int
     public var requireHumanApprovalPerTurn: Bool
+    /// When `true` (default), Relay sends prompts and reads replies directly via each background
+    /// tab's isolated CDP channel without switching the user's active tab or stealing window focus.
+    public var silentBackgroundMode: Bool
 
     public init(
         maxRounds: Int = 5,
         perTurnTimeoutSeconds: Int = 90,
         domStabilityWindowMs: Int = 1500,
         maxForwardedChars: Int = 8000,
-        requireHumanApprovalPerTurn: Bool = false
+        requireHumanApprovalPerTurn: Bool = false,
+        silentBackgroundMode: Bool = true
     ) {
         self.maxRounds = Self.clampRounds(maxRounds)
         self.perTurnTimeoutSeconds = Self.clampTimeout(perTurnTimeoutSeconds)
         self.domStabilityWindowMs = Self.clampStabilityWindow(domStabilityWindowMs)
         self.maxForwardedChars = Self.clampForwardedChars(maxForwardedChars)
         self.requireHumanApprovalPerTurn = requireHumanApprovalPerTurn
+        self.silentBackgroundMode = silentBackgroundMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let maxRounds = try container.decodeIfPresent(Int.self, forKey: .maxRounds) ?? 5
+        let timeout = try container.decodeIfPresent(Int.self, forKey: .perTurnTimeoutSeconds) ?? 90
+        let stability = try container.decodeIfPresent(Int.self, forKey: .domStabilityWindowMs) ?? 1500
+        let maxChars = try container.decodeIfPresent(Int.self, forKey: .maxForwardedChars) ?? 8000
+        let approval = try container.decodeIfPresent(Bool.self, forKey: .requireHumanApprovalPerTurn) ?? false
+        let silent = try container.decodeIfPresent(Bool.self, forKey: .silentBackgroundMode) ?? true
+        self.init(
+            maxRounds: maxRounds,
+            perTurnTimeoutSeconds: timeout,
+            domStabilityWindowMs: stability,
+            maxForwardedChars: maxChars,
+            requireHumanApprovalPerTurn: approval,
+            silentBackgroundMode: silent
+        )
     }
 
     public static func clampRounds(_ value: Int) -> Int {
@@ -186,6 +209,35 @@ public struct MultiAiRelayTranscriptEntry: Identifiable, Codable, Sendable, Equa
         self.status = status
         self.durationMs = durationMs
         self.createdAt = createdAt
+    }
+}
+
+/// Live partial-response snapshot streamed into the Side Panel while a background AI tab is generating.
+public struct MultiAiRelayStreamingPreview: Sendable, Equatable {
+    public let round: Int
+    public let senderTargetID: String
+    public let senderDisplayName: String
+    public let senderProvider: WebAiProviderKind
+    public let receiverDisplayName: String?
+    public let partialText: String
+    public let isStreaming: Bool
+
+    public init(
+        round: Int,
+        senderTargetID: String,
+        senderDisplayName: String,
+        senderProvider: WebAiProviderKind,
+        receiverDisplayName: String?,
+        partialText: String,
+        isStreaming: Bool
+    ) {
+        self.round = round
+        self.senderTargetID = senderTargetID
+        self.senderDisplayName = senderDisplayName
+        self.senderProvider = senderProvider
+        self.receiverDisplayName = receiverDisplayName
+        self.partialText = partialText
+        self.isStreaming = isStreaming
     }
 }
 

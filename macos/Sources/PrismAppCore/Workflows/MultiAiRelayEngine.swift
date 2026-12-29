@@ -56,10 +56,27 @@ public protocol MultiAiRelayTabTransport: AnyObject {
         text: String,
         adapter: WebAiDomAdapter
     ) async throws
+    func sendPrompt(
+        to targetID: String,
+        text: String,
+        adapter: WebAiDomAdapter,
+        silentBackground: Bool
+    ) async throws
     func observeLatestResponse(
         on targetID: String,
         adapter: WebAiDomAdapter
     ) async throws -> RelayResponseObservation
+}
+
+public extension MultiAiRelayTabTransport {
+    func sendPrompt(
+        to targetID: String,
+        text: String,
+        adapter: WebAiDomAdapter,
+        silentBackground: Bool
+    ) async throws {
+        try await sendPrompt(to: targetID, text: text, adapter: adapter)
+    }
 }
 
 /// Live transport backed by `DualTargetCdpBridge` (reading/acting on real non-incognito tabs).
@@ -90,7 +107,14 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
         guard let bridge = bridgeProvider() else { return [] }
         let targets = try bridge.listTargets()
         return targets
-            .filter { $0.kind == .mainTab && !$0.isZeroAiBlocked }
+            .filter { target in
+                guard !target.isZeroAiBlocked else { return false }
+                let allowedKind = (target.kind == .mainTab)
+                    || (target.kind == .sidePanel && target.aiReadEnabled)
+                guard allowedKind else { return false }
+                let lower = target.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            }
             .map {
                 RelayTabInspectionSnapshot(
                     targetID: $0.targetId,
@@ -106,15 +130,52 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
         text: String,
         adapter: WebAiDomAdapter
     ) async throws {
+        try await sendPrompt(to: targetID, text: text, adapter: adapter, silentBackground: true)
+    }
+
+    public func sendPrompt(
+        to targetID: String,
+        text: String,
+        adapter: WebAiDomAdapter,
+        silentBackground: Bool
+    ) async throws {
         guard let bridge = bridgeProvider() else {
             throw MultiAiRelayError.transportFailure(targetID: targetID, detail: "無使用中的瀏覽器視窗")
         }
 
-        // Bring target tab active so Chromium renderer timers & React/Angular composers stay unthrottled.
-        _ = bridge.activateTarget(targetID: targetID)
+        if !silentBackground {
+            // Legacy foreground mode: explicitly switch tab focus only when the user opts out of silent background relay.
+            _ = bridge.activateTarget(targetID: targetID)
+        } else {
+            // Silent background mode: emulate document focus solely inside the target tab's isolated
+            // Chromium renderer via CDP without switching the user's active tab or stealing OS focus.
+            _ = try? await bridge.dispatchCdp(
+                targetID: targetID,
+                method: "Emulation.setFocusEmulationEnabled",
+                paramsJSON: Self.encodeJSON(["enabled": true]),
+                timeoutSeconds: 1.5
+            )
+        }
+        defer {
+            if silentBackground {
+                Task { @MainActor [bridgeProvider] in
+                    guard let liveBridge = bridgeProvider() else { return }
+                    _ = try? await liveBridge.dispatchCdp(
+                        targetID: targetID,
+                        method: "Emulation.setFocusEmulationEnabled",
+                        paramsJSON: Self.encodeJSON(["enabled": false]),
+                        timeoutSeconds: 1.0
+                    )
+                }
+            }
+        }
         lastSentPromptByTarget[targetID] = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let focusAndInsertScript = Self.buildFocusAndInsertPromptScript(text: text, adapter: adapter)
+        let focusAndInsertScript = Self.buildFocusAndInsertPromptScript(
+            text: text,
+            adapter: adapter,
+            allowBackgroundHidden: silentBackground
+        )
         let insertEval = try? await bridge.dispatchCdp(
             targetID: targetID,
             method: "Runtime.evaluate",
@@ -142,36 +203,91 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             let cx = (parsed["centerX"] as? NSNumber)?.doubleValue ?? 0
             let cy = (parsed["centerY"] as? NSNumber)?.doubleValue ?? 0
             if !inserted {
-                if cx > 0 && cy > 0 {
-                    _ = try? bridge.dispatchMouseEvent(
+                // Double-check after a short microtask settle so async editors (ProseMirror/Quill)
+                // that already consumed the text are NEVER pasted a second time.
+                try? await Task.sleep(for: .milliseconds(120))
+                let verifyScript = Self.buildCheckInputHasTextScript(text: text, adapter: adapter)
+                let verifyEval = try? await bridge.dispatchCdp(
+                    targetID: targetID,
+                    method: "Runtime.evaluate",
+                    paramsJSON: Self.encodeJSON([
+                        "expression": verifyScript,
+                        "returnByValue": true,
+                        "awaitPromise": false,
+                    ]),
+                    timeoutSeconds: 1.5
+                )
+                let alreadyPresent: Bool
+                if let vPayload = verifyEval?.response?.payloadJSON,
+                   verifyEval?.response?.ok == true,
+                   let vParsed = Self.parseJSONResult(fromCdpPayload: vPayload),
+                   (vParsed["hasText"] as? Bool) == true
+                {
+                    alreadyPresent = true
+                } else {
+                    alreadyPresent = false
+                }
+
+                if !alreadyPresent {
+                    if !silentBackground && cx > 0 && cy > 0 {
+                        _ = try? bridge.dispatchMouseEvent(
+                            targetID: targetID,
+                            type: .mousePressed,
+                            x: cx,
+                            y: cy,
+                            button: .left,
+                            clickCount: 1
+                        )
+                        _ = try? bridge.dispatchMouseEvent(
+                            targetID: targetID,
+                            type: .mouseReleased,
+                            x: cx,
+                            y: cy,
+                            button: .left,
+                            clickCount: 1
+                        )
+                    } else if silentBackground && cx > 0 && cy > 0 {
+                        _ = try? await bridge.dispatchCdp(
+                            targetID: targetID,
+                            method: "Input.dispatchMouseEvent",
+                            paramsJSON: Self.encodeJSON([
+                                "type": "mousePressed",
+                                "x": cx,
+                                "y": cy,
+                                "button": "left",
+                                "clickCount": 1,
+                            ]),
+                            timeoutSeconds: 1.5
+                        )
+                        _ = try? await bridge.dispatchCdp(
+                            targetID: targetID,
+                            method: "Input.dispatchMouseEvent",
+                            paramsJSON: Self.encodeJSON([
+                                "type": "mouseReleased",
+                                "x": cx,
+                                "y": cy,
+                                "button": "left",
+                                "clickCount": 1,
+                            ]),
+                            timeoutSeconds: 1.5
+                        )
+                    }
+                    _ = try? await bridge.dispatchCdp(
                         targetID: targetID,
-                        type: .mousePressed,
-                        x: cx,
-                        y: cy,
-                        button: .left,
-                        clickCount: 1
-                    )
-                    _ = try? bridge.dispatchMouseEvent(
-                        targetID: targetID,
-                        type: .mouseReleased,
-                        x: cx,
-                        y: cy,
-                        button: .left,
-                        clickCount: 1
+                        method: "Input.insertText",
+                        paramsJSON: Self.encodeJSON(["text": text]),
+                        timeoutSeconds: 2.0
                     )
                 }
-                _ = try? await bridge.dispatchCdp(
-                    targetID: targetID,
-                    method: "Input.insertText",
-                    paramsJSON: Self.encodeJSON(["text": text]),
-                    timeoutSeconds: 2.0
-                )
             }
 
             // Allow ProseMirror / Quill / React / Angular state to enable the Send button.
             try? await Task.sleep(for: .milliseconds(220))
 
-            let clickSendScript = Self.buildClickSendButtonScript(adapter: adapter)
+            let clickSendScript = Self.buildClickSendButtonScript(
+                adapter: adapter,
+                allowBackgroundHidden: silentBackground
+            )
             let sendEval = try? await bridge.dispatchCdp(
                 targetID: targetID,
                 method: "Runtime.evaluate",
@@ -195,29 +311,83 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
                     let bx = (sendParsed["centerX"] as? NSNumber)?.doubleValue ?? 0
                     let by = (sendParsed["centerY"] as? NSNumber)?.doubleValue ?? 0
                     if bx > 0 && by > 0 {
-                        _ = try? bridge.dispatchMouseEvent(
-                            targetID: targetID,
-                            type: .mousePressed,
-                            x: bx,
-                            y: by,
-                            button: .left,
-                            clickCount: 1
-                        )
-                        _ = try? bridge.dispatchMouseEvent(
-                            targetID: targetID,
-                            type: .mouseReleased,
-                            x: bx,
-                            y: by,
-                            button: .left,
-                            clickCount: 1
-                        )
+                        if silentBackground {
+                            _ = try? await bridge.dispatchCdp(
+                                targetID: targetID,
+                                method: "Input.dispatchMouseEvent",
+                                paramsJSON: Self.encodeJSON([
+                                    "type": "mousePressed",
+                                    "x": bx,
+                                    "y": by,
+                                    "button": "left",
+                                    "clickCount": 1,
+                                ]),
+                                timeoutSeconds: 1.5
+                            )
+                            _ = try? await bridge.dispatchCdp(
+                                targetID: targetID,
+                                method: "Input.dispatchMouseEvent",
+                                paramsJSON: Self.encodeJSON([
+                                    "type": "mouseReleased",
+                                    "x": bx,
+                                    "y": by,
+                                    "button": "left",
+                                    "clickCount": 1,
+                                ]),
+                                timeoutSeconds: 1.5
+                            )
+                        } else {
+                            _ = try? bridge.dispatchMouseEvent(
+                                targetID: targetID,
+                                type: .mousePressed,
+                                x: bx,
+                                y: by,
+                                button: .left,
+                                clickCount: 1
+                            )
+                            _ = try? bridge.dispatchMouseEvent(
+                                targetID: targetID,
+                                type: .mouseReleased,
+                                x: bx,
+                                y: by,
+                                button: .left,
+                                clickCount: 1
+                            )
+                        }
                         didSubmit = true
                     }
                 }
             }
 
             if !didSubmit && adapter.submitWithEnterKey {
-                _ = try? bridge.dispatchKeyEvent(targetID: targetID, keySpec: "Enter")
+                if silentBackground {
+                    _ = try? await bridge.dispatchCdp(
+                        targetID: targetID,
+                        method: "Input.dispatchKeyEvent",
+                        paramsJSON: Self.encodeJSON([
+                            "type": "rawKeyDown",
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                            "nativeVirtualKeyCode": 13,
+                        ]),
+                        timeoutSeconds: 1.5
+                    )
+                    _ = try? await bridge.dispatchCdp(
+                        targetID: targetID,
+                        method: "Input.dispatchKeyEvent",
+                        paramsJSON: Self.encodeJSON([
+                            "type": "keyUp",
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                            "nativeVirtualKeyCode": 13,
+                        ]),
+                        timeoutSeconds: 1.5
+                    )
+                } else {
+                    _ = try? bridge.dispatchKeyEvent(targetID: targetID, keySpec: "Enter")
+                }
                 didSubmit = true
             }
 
@@ -288,15 +458,15 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let messageCount = (parsed["messageCount"] as? NSNumber)?.intValue ?? 0
             let isStreaming = (parsed["isStreaming"] as? Bool) ?? false
-            // If we already sent a prompt and selector + generic DOM extraction still returned empty,
-            // fall through to `readPageAsync` instead of polling empty strings until the 90s timeout.
-            if !latestText.isEmpty || lastPrompt == nil {
-                return RelayResponseObservation(
-                    latestMessageText: latestText,
-                    messageCount: messageCount,
-                    isStreaming: isStreaming
-                )
-            }
+            // CRITICAL: When live CDP `Runtime.evaluate` succeeded (`ok == true`), NEVER fall through
+            // to whole-page `readPageAsync(mode: .reader)` just because `latestText` is momentarily
+            // empty while the model is still thinking. Whole-page reader extraction scrapes Gemini/
+            // ChatGPT left sidebar conversation history lists and falsely forwards them as AI replies.
+            return RelayResponseObservation(
+                latestMessageText: latestText,
+                messageCount: messageCount,
+                isStreaming: isStreaming
+            )
         }
 
         // Async fallback when DOM adapter script cannot execute or yielded empty text after sending a prompt.
@@ -325,14 +495,17 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
     // MARK: - Live Web AI DOM Script Builders (Zero JS Injection via JSON Serialization)
 
     /// Builds a self-contained script that locates the adapter's prompt input (including inside
-    /// open Shadow DOM roots), focuses it, and inserts `text` using ProseMirror/Quill/React-safe events.
+    /// open Shadow DOM roots and hidden background tabs), focuses it, and inserts `text` using
+    /// ProseMirror/Quill/React/Angular-safe events without requiring OS foreground window focus.
     public static func buildFocusAndInsertPromptScript(
         text: String,
-        adapter: WebAiDomAdapter
+        adapter: WebAiDomAdapter,
+        allowBackgroundHidden: Bool = true
     ) -> String {
         let payloadJSON = encodeJSON([
             "text": text,
             "inputSelectors": adapter.inputSelectors,
+            "allowBackgroundHidden": allowBackgroundHidden,
         ])
         return """
         (function(cfg){
@@ -343,7 +516,18 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               var st=window.getComputedStyle?window.getComputedStyle(el):null;
               if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){return false;}
               var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
-              return r.width>0&&r.height>0;
+              if(r.width>0&&r.height>0){return true;}
+              if(cfg.allowBackgroundHidden&&(document.hidden||((window.innerWidth||0)===0))){
+                var cur=el.parentElement;
+                while(cur&&cur.nodeType===1){
+                  if(cur.hidden||cur.getAttribute('aria-hidden')==='true'){return false;}
+                  var pst=window.getComputedStyle?window.getComputedStyle(cur):null;
+                  if(pst&&(pst.display==='none'||pst.visibility==='hidden')){return false;}
+                  cur=cur.parentElement;
+                }
+                return true;
+              }
+              return false;
             };
             var queryDeepFirst=function(root,sel){
               if(!root||!sel){return null;}
@@ -369,7 +553,7 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               if(el){break;}
             }
             if(!el){return JSON.stringify({found:false,inserted:false});}
-            if(typeof el.scrollIntoView==='function'){
+            if(!cfg.allowBackgroundHidden&&typeof el.scrollIntoView==='function'){
               el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
             }
             if(typeof el.focus==='function'){el.focus({preventScroll:true});}
@@ -378,34 +562,50 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             var cy=rect.top+rect.height/2;
             var tag=String(el.tagName||'').toLowerCase();
             var text=String(cfg.text||'');
+            var probe=text.trim().slice(0,16);
             var inserted=false;
             if(tag==='textarea'||tag==='input'){
               var proto=(tag==='textarea')?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
               var desc=Object.getOwnPropertyDescriptor(proto,'value');
               if(desc&&desc.set){desc.set.call(el,text);}else{el.value=text;}
+              el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,data:text,inputType:'insertText'}));
               el.dispatchEvent(new InputEvent('input',{bubbles:true,cancelable:true,data:text,inputType:'insertText'}));
               el.dispatchEvent(new Event('change',{bubbles:true}));
-              inserted=(String(el.value||'').indexOf(text.slice(0,16))>=0);
+              inserted=(String(el.value||'').indexOf(probe)>=0);
             }else if(el.isContentEditable||el.getAttribute('contenteditable')==='true'){
+              // Atomically clear any stale/stray text first so IME leftovers or prior drafts never merge.
               try{
-                var range=document.createRange();
-                range.selectNodeContents(el);
-                var selection=window.getSelection();
-                if(selection){selection.removeAllRanges();selection.addRange(range);}
+                if(typeof document.createRange==='function'&&typeof window.getSelection==='function'){
+                  var range=document.createRange();
+                  range.selectNodeContents(el);
+                  var selection=window.getSelection();
+                  if(selection){selection.removeAllRanges();selection.addRange(range);}
+                }
               }catch(_e){}
+              el.textContent='';
+              // Single deterministic synchronous strategy (avoid firing async ClipboardEvent('paste')
+              // followed by immediate DOM fallback, which caused duplicate double-paste in ProseMirror).
+              var wroteViaExec=false;
               try{
                 if(typeof document.execCommand==='function'){
-                  document.execCommand('selectAll',false,null);
-                  document.execCommand('insertText',false,text);
+                  wroteViaExec=!!document.execCommand('insertText',false,text);
                 }
               }catch(_e){}
               var cur=String(el.innerText||el.textContent||'').trim();
-              if(!cur||cur.indexOf(text.slice(0,16))<0){
-                el.textContent=text;
+              if(!cur||(probe&&cur.indexOf(probe)<0)){
+                el.textContent='';
+                var lines=text.split('\\n');
+                for(var li=0;li<lines.length;li++){
+                  var p=document.createElement('p');
+                  p.textContent=lines[li]||'\\u00a0';
+                  el.appendChild(p);
+                }
+                el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,data:text,inputType:'insertText'}));
                 el.dispatchEvent(new InputEvent('input',{bubbles:true,cancelable:true,data:text,inputType:'insertText'}));
+                el.dispatchEvent(new Event('change',{bubbles:true}));
               }
               var after=String(el.innerText||el.textContent||'').trim();
-              inserted=after.length>0;
+              inserted=(after.length>0&&(!probe||after.indexOf(probe)>=0))||wroteViaExec;
             }
             return JSON.stringify({found:true,inserted:inserted,centerX:cx,centerY:cy});
           }catch(e){
@@ -415,10 +615,51 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
         """
     }
 
-    /// Builds a self-contained script that finds and clicks the adapter's visible, enabled send button.
-    public static func buildClickSendButtonScript(adapter: WebAiDomAdapter) -> String {
+    /// Verifies whether the adapter's input box already contains `text` so fallback `Input.insertText`
+    /// never double-pastes into async React/ProseMirror/Quill composers.
+    public static func buildCheckInputHasTextScript(
+        text: String,
+        adapter: WebAiDomAdapter
+    ) -> String {
+        let payloadJSON = encodeJSON([
+            "probe": String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24)),
+            "inputSelectors": adapter.inputSelectors,
+        ])
+        return """
+        (function(cfg){
+          try{
+            var probe=String(cfg.probe||'');
+            if(!probe){return JSON.stringify({hasText:false});}
+            var sels=cfg.inputSelectors||[];
+            for(var s=0;s<sels.length;s++){
+              try{
+                var els=document.querySelectorAll(sels[s]);
+                for(var i=0;i<els.length;i++){
+                  var el=els[i];
+                  var val=String(el.value!==undefined&&el.value!==null?el.value:(el.innerText||el.textContent||'')).trim();
+                  if(val.indexOf(probe)>=0){
+                    return JSON.stringify({hasText:true});
+                  }
+                }
+              }catch(_e){}
+            }
+            return JSON.stringify({hasText:false});
+          }catch(e){
+            return JSON.stringify({hasText:false});
+          }
+        })(\(payloadJSON))
+        """
+    }
+
+    /// Builds a self-contained script that finds and clicks the adapter's enabled send button
+    /// (supporting both foreground and background hidden tabs).
+    public static func buildClickSendButtonScript(
+        adapter: WebAiDomAdapter,
+        allowBackgroundHidden: Bool = true
+    ) -> String {
         let payloadJSON = encodeJSON([
             "sendButtonSelectors": adapter.sendButtonSelectors,
+            "allowBackgroundHidden": allowBackgroundHidden,
         ])
         return """
         (function(cfg){
@@ -429,7 +670,11 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               var st=window.getComputedStyle?window.getComputedStyle(el):null;
               if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0'||st.pointerEvents==='none')){return false;}
               var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
-              return r.width>0&&r.height>0;
+              if(r.width>0&&r.height>0){return true;}
+              if(cfg.allowBackgroundHidden&&(document.hidden||((window.innerWidth||0)===0))){
+                return true;
+              }
+              return false;
             };
             var queryDeepFirst=function(root,sel){
               if(!root||!sel){return null;}
@@ -458,6 +703,12 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             var rect=btn.getBoundingClientRect();
             var cx=rect.left+rect.width/2;
             var cy=rect.top+rect.height/2;
+            try{
+              btn.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'mouse'}));
+              btn.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true}));
+              btn.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,cancelable:true,pointerType:'mouse'}));
+              btn.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,cancelable:true}));
+            }catch(_e){}
             if(typeof btn.click==='function'){
               btn.click();
               return JSON.stringify({found:true,clicked:true,centerX:cx,centerY:cy});
@@ -471,8 +722,10 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
     }
 
     /// Builds a self-contained script that extracts the latest assistant message block, count,
-    /// and streaming indicator state using the adapter's response and streaming selectors, with
-    /// an automatic main-conversation DOM fallback when provider CSS classes change (e.g. Muse Web).
+    /// and streaming indicator state using the adapter's response and streaming selectors.
+    /// Strictly strips Gemini/ChatGPT/Claude Angular/React sidebars, conversation history lists,
+    /// user query bubbles, model-thoughts accordions, and action button toolbars, while also
+    /// working reliably inside background hidden tabs without stealing OS focus.
     public static func buildObserveResponseScript(
         adapter: WebAiDomAdapter,
         excludedPromptText: String? = nil
@@ -481,6 +734,7 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             "responseContainerSelectors": adapter.responseContainerSelectors,
             "streamingIndicatorSelectors": adapter.streamingIndicatorSelectors,
             "excludedPromptText": excludedPromptText ?? "",
+            "allowGenericFallback": adapter.allowGenericDomFallback,
         ])
         return """
         (function(cfg){
@@ -491,34 +745,117 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               var st=window.getComputedStyle?window.getComputedStyle(el):null;
               if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){return false;}
               var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
-              return r.width>0&&r.height>0;
+              if(r.width>0&&r.height>0){return true;}
+              // In silent background tabs (`document.hidden`), Chromium may report 0x0 rects while
+              // layout is deferred; walk ancestors to verify no display:none/visibility:hidden hide it.
+              if(document.hidden||((window.innerWidth||0)===0)){
+                var p=el.parentElement;
+                while(p&&p.nodeType===1){
+                  if(p.hidden||p.getAttribute('aria-hidden')==='true'){return false;}
+                  var pst=window.getComputedStyle?window.getComputedStyle(p):null;
+                  if(pst&&(pst.display==='none'||pst.visibility==='hidden')){return false;}
+                  p=p.parentElement;
+                }
+                return true;
+              }
+              return false;
+            };
+            var blockedTags={
+              'nav':1,'aside':1,'header':1,'footer':1,'form':1,'textarea':1,'input':1,'button':1,
+              'bard-sidenav':1,'side-navigation-content':1,'side-navigation-v2':1,
+              'conversations-list':1,'conversation-items-container':1,'sidenav-with-history':1,
+              'mat-sidenav':1,'mat-drawer':1,'side-nav-action-button':1,'my-stuff-recents-preview':1,
+              'user-query':1,'user-query-content':1,'model-thoughts':1,'message-actions':1,
+              'response-footer':1,'chat-sidebar':1
+            };
+            var mainContentAllowTokens=[
+              'mat-sidenav-content','mat-drawer-content','sidebar-inset',
+              'sidenav-content','drawer-content','main-content'
+            ];
+            var sidebarOrNonAssistantTokens=[
+              'sidenav','sidebar','side-nav','side_nav','drawer',
+              'conversations-list','conversation-list','history-list','chat-history',
+              'nav-rail','user-query','user-message','model-thoughts','thoughts-container'
+            ];
+            var isMainContentWrapper=function(tag,ident){
+              if(tag==='mat-sidenav-content'||tag==='mat-drawer-content'||tag==='main'){return true;}
+              for(var a=0;a<mainContentAllowTokens.length;a++){
+                if(ident.indexOf(mainContentAllowTokens[a])>=0){return true;}
+              }
+              return false;
             };
             var isInsideChromeOrComposer=function(el){
               var cur=el;
               while(cur&&cur.nodeType===1){
                 var tag=String(cur.tagName||'').toLowerCase();
-                if(tag==='nav'||tag==='aside'||tag==='header'||tag==='footer'||tag==='form'||tag==='textarea'||tag==='input'||tag==='button'){
-                  return true;
-                }
+                if(blockedTags[tag]){return true;}
                 var role=String(cur.getAttribute?cur.getAttribute('role')||'':'').toLowerCase();
-                if(role==='navigation'||role==='complementary'||role==='banner'||role==='contentinfo'||role==='textbox'){
+                if(role==='navigation'||role==='complementary'||role==='banner'||role==='contentinfo'||role==='textbox'||role==='menubar'||role==='menu'||role==='listbox'||role==='dialog'||role==='alertdialog'){
                   return true;
                 }
-                if(cur.isContentEditable||cur.getAttribute&&cur.getAttribute('contenteditable')==='true'){
+                if(cur.isContentEditable||(cur.getAttribute&&cur.getAttribute('contenteditable')==='true')){
                   return true;
+                }
+                var authorRole=String(cur.getAttribute?cur.getAttribute('data-message-author-role')||cur.getAttribute('data-role')||'':'').toLowerCase();
+                if(authorRole==='user'){return true;}
+                var cls=typeof cur.className==='string'?cur.className:'';
+                var ident=(String(cur.id||'')+' '+cls+' '+String(cur.getAttribute?cur.getAttribute('data-testid')||'':'')+' '+String(cur.getAttribute?cur.getAttribute('data-test-id')||'':'')).toLowerCase();
+                if(ident&&!isMainContentWrapper(tag,ident)){
+                  for(var t=0;t<sidebarOrNonAssistantTokens.length;t++){
+                    if(ident.indexOf(sidebarOrNonAssistantTokens[t])>=0){
+                      return true;
+                    }
+                  }
                 }
                 cur=cur.parentElement;
               }
               return false;
+            };
+            var containsMixedConversationHistory=function(el){
+              if(!el||!el.querySelectorAll){return false;}
+              try{
+                if(el.querySelector('user-query,[data-message-author-role="user"],[data-role="user"]')){return true;}
+                if(el.querySelectorAll('model-response,[data-message-author-role="assistant"]').length>1){return true;}
+              }catch(_e){}
+              return false;
+            };
+            var stripDisclaimerLines=function(raw){
+              var lines=String(raw||'').split('\\n');
+              var kept=[];
+              for(var i=0;i<lines.length;i++){
+                var trimmed=lines[i].trim();
+                var lower=trimmed.toLowerCase();
+                if(trimmed==='顯示較多'||trimmed==='顯示較少'||lower==='show more'||lower==='show less'){continue;}
+                if(trimmed.indexOf('ChatGPT 可能會出錯')>=0||lower.indexOf('chatgpt can make mistakes')>=0){continue;}
+                if(trimmed.indexOf('Gemini 是 AI')>=0||lower.indexOf('gemini can make mistakes')>=0){continue;}
+                kept.push(lines[i]);
+              }
+              return kept.join('\\n').trim();
+            };
+            var extractCleanText=function(node){
+              if(!node){return '';}
+              try{
+                var clone=node.cloneNode(true);
+                if(clone&&clone.querySelectorAll){
+                  var noise=clone.querySelectorAll('model-thoughts,.thoughts-container,[data-test-id*="thought"],message-actions,.response-footer,button,[role="button"],svg,style,script,[aria-hidden="true"],[data-testid*="action"],[data-testid*="copy"],[data-testid*="feedback"]');
+                  for(var n=0;n<noise.length;n++){
+                    if(noise[n]&&noise[n].parentNode){noise[n].parentNode.removeChild(noise[n]);}
+                  }
+                }
+                var t=stripDisclaimerLines(clone.innerText||clone.textContent||'');
+                if(t){return t;}
+              }catch(_e){}
+              return stripDisclaimerLines(node.innerText||node.textContent||'');
             };
             var normalizeText=function(s){
               return String(s||'').replace(/\\s+/g,' ').trim();
             };
             var excludedNorm=normalizeText(cfg.excludedPromptText||'');
             var isSameAsExcludedPrompt=function(txt){
-              if(!excludedNorm){return false;}
               var norm=normalizeText(txt);
               if(!norm){return false;}
+              if(norm.indexOf('[Prism Multi-AI Relay | Round')===0){return true;}
+              if(!excludedNorm){return false;}
               if(norm===excludedNorm){return true;}
               if(excludedNorm.length>=24&&norm.length<=excludedNorm.length+12&&excludedNorm.indexOf(norm)>=0){
                 return true;
@@ -530,7 +867,7 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               try{
                 var direct=root.querySelectorAll(sel);
                 for(var i=0;i<direct.length;i++){
-                  if(isVisible(direct[i])&&(!skipChrome||!isInsideChromeOrComposer(direct[i]))){
+                  if(isVisible(direct[i])&&(!skipChrome||(!isInsideChromeOrComposer(direct[i])&&!containsMixedConversationHistory(direct[i])))){
                     out.push(direct[i]);
                   }
                 }
@@ -547,7 +884,19 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             for(var k=0;k<streamSels.length&&!streaming;k++){
               var hits=[];
               queryDeepAll(document,streamSels[k],hits,false);
-              if(hits.length>0){streaming=true;}
+              for(var h=0;h<hits.length;h++){
+                var sp=hits[h];
+                var inSidebar=false;
+                var sc=sp.parentElement;
+                while(sc&&sc.nodeType===1){
+                  var stg=String(sc.tagName||'').toLowerCase();
+                  if(stg==='nav'||stg==='aside'||stg==='bard-sidenav'||stg==='side-navigation-content'||stg==='conversations-list'||stg==='mat-sidenav'||stg==='mat-drawer'){
+                    inSidebar=true;break;
+                  }
+                  sc=sc.parentElement;
+                }
+                if(!inSidebar){streaming=true;break;}
+              }
             }
             var bestNodes=[];
             var respSels=cfg.responseContainerSelectors||[];
@@ -562,7 +911,7 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             var latestText='';
             var messageCount=0;
             for(var idx=bestNodes.length-1;idx>=0;idx--){
-              var txt=String(bestNodes[idx].innerText||bestNodes[idx].textContent||'').trim();
+              var txt=extractCleanText(bestNodes[idx]);
               if(txt.length>0&&!isSameAsExcludedPrompt(txt)){
                 latestText=txt;
                 messageCount=bestNodes.length;
@@ -570,11 +919,11 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               }
             }
             var usedFallback=false;
-            if(!latestText){
+            if(!latestText&&cfg.allowGenericFallback){
               usedFallback=true;
               var vw=window.innerWidth||1200;
               var vh=window.innerHeight||800;
-              var root=document.querySelector('main,[role="main"]');
+              var root=document.querySelector('main,[role="main"],mat-sidenav-content,mat-drawer-content,chat-window');
               if(!root||!isVisible(root)){
                 var composer=document.querySelector('textarea,[contenteditable="true"],[role="textbox"]');
                 if(composer){
@@ -591,24 +940,26 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               }
               if(!root){root=document.body;}
               var candidates=[];
-              var blocks=root?root.querySelectorAll('div,section,article,li,p'):[];
+              var blocks=root?root.querySelectorAll('div,section,article,p'):[];
               for(var b=0;b<blocks.length;b++){
                 var el=blocks[b];
-                if(!isVisible(el)||isInsideChromeOrComposer(el)){continue;}
-                if(el.querySelector('textarea,[contenteditable="true"],form,nav,aside')){continue;}
+                if(!isVisible(el)||isInsideChromeOrComposer(el)||containsMixedConversationHistory(el)){continue;}
+                if(el.querySelector('textarea,[contenteditable="true"],form,nav,aside,bard-sidenav,conversations-list')){continue;}
                 var rect=el.getBoundingClientRect();
-                if(rect.width<vw*0.22||rect.height<18){continue;}
-                var raw=String(el.innerText||el.textContent||'').trim();
+                var hasLayout=(rect.width>0&&rect.height>0);
+                if(hasLayout){
+                  if(rect.right<=vw*0.30&&rect.width<=vw*0.28){continue;}
+                  if(rect.width<vw*0.22||rect.height<18){continue;}
+                  if(rect.height>vh*6&&el.children&&el.children.length>6){continue;}
+                }
+                var raw=extractCleanText(el);
                 if(raw.length<20||isSameAsExcludedPrompt(raw)){continue;}
-                // Prefer leaf-ish message containers (not the giant scroll wrapper holding every turn).
-                if(rect.height>vh*6&&el.children&&el.children.length>6){continue;}
                 var hasMultipleParagraphs=el.querySelectorAll('p,li,h1,h2,h3,h4,pre,blockquote').length>=2;
                 var isLeafTextBlock=el.children.length===0||(el.tagName==='P'||el.tagName==='ARTICLE'||el.tagName==='SECTION');
                 if(hasMultipleParagraphs||isLeafTextBlock||raw.length>=40){
-                  candidates.push({el:el,text:raw,bottom:rect.bottom,height:rect.height});
+                  candidates.push({el:el,text:raw,bottom:hasLayout?rect.bottom:b,height:rect.height});
                 }
               }
-              // Deduplicate nested ancestors: keep the tightest meaningful message container at the bottom.
               var filtered=[];
               for(var c=0;c<candidates.length;c++){
                 var cand=candidates[c];
@@ -627,7 +978,6 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
                 }
               }
               if(filtered.length>0){
-                // Choose the bottom-most message block in the main conversation viewport/scroll stream.
                 filtered.sort(function(a,b){return a.bottom-b.bottom;});
                 var chosen=filtered[filtered.length-1];
                 latestText=chosen.text;
@@ -677,6 +1027,7 @@ public final class MultiAiRelayEngine: ObservableObject {
 
     @Published public private(set) var state: MultiAiRelayState = .idle
     @Published public private(set) var transcript: [MultiAiRelayTranscriptEntry] = []
+    @Published public private(set) var liveStreamingPreview: MultiAiRelayStreamingPreview?
     @Published public private(set) var participants: [MultiAiRelayParticipant] = []
     @Published public var mode: MultiAiRelayMode = .pingPong
     @Published public var guardrails: MultiAiRelayGuardrails = MultiAiRelayGuardrails()
@@ -816,7 +1167,8 @@ public final class MultiAiRelayEngine: ObservableObject {
             perTurnTimeoutSeconds: inputGuardrails.perTurnTimeoutSeconds,
             domStabilityWindowMs: inputGuardrails.domStabilityWindowMs,
             maxForwardedChars: inputGuardrails.maxForwardedChars,
-            requireHumanApprovalPerTurn: inputGuardrails.requireHumanApprovalPerTurn
+            requireHumanApprovalPerTurn: inputGuardrails.requireHumanApprovalPerTurn,
+            silentBackgroundMode: inputGuardrails.silentBackgroundMode
         )
 
         self.participants = inputParticipants
@@ -824,6 +1176,7 @@ public final class MultiAiRelayEngine: ObservableObject {
         self.mode = mode
         self.guardrails = safeGuardrails
         self.transcript = []
+        self.liveStreamingPreview = nil
         self.isPausedFlag = false
         self.state = .validating
 
@@ -922,6 +1275,7 @@ public final class MultiAiRelayEngine: ObservableObject {
         }
         activeTask?.cancel()
         activeTask = nil
+        liveStreamingPreview = nil
         if state.isActive {
             state = .stopped
         }
@@ -959,7 +1313,10 @@ public final class MultiAiRelayEngine: ObservableObject {
         transport: MultiAiRelayTabTransport,
         policy: SecurityPolicyConfig
     ) async {
-        defer { activeTask = nil }
+        defer {
+            activeTask = nil
+            liveStreamingPreview = nil
+        }
 
         let turnSchedule = buildTurnSchedule(
             participants: participants,
@@ -1033,13 +1390,21 @@ public final class MultiAiRelayEngine: ObservableObject {
 
                 // Snapshot baseline response before sending so we detect genuinely new output.
                 let baseline = try await transport.observeLatestResponse(on: target.targetID, adapter: adapter)
+                let nextParticipant = (stepIndex + 1 < turnSchedule.count) ? turnSchedule[stepIndex + 1].participant : nil
 
                 state = .running(round: turn.round, activeTargetID: target.targetID, phase: "送出訊息給 \(target.displayName)")
-                try await transport.sendPrompt(to: target.targetID, text: pendingPayload, adapter: adapter)
+                try await transport.sendPrompt(
+                    to: target.targetID,
+                    text: pendingPayload,
+                    adapter: adapter,
+                    silentBackground: guardrails.silentBackgroundMode
+                )
 
                 state = .running(round: turn.round, activeTargetID: target.targetID, phase: "等待 \(target.displayName) 生成回覆")
                 let replyText = try await waitForStableResponse(
+                    round: turn.round,
                     target: target,
+                    nextReceiverName: nextParticipant?.displayName,
                     adapter: adapter,
                     baseline: baseline,
                     sentPrompt: pendingPayload,
@@ -1047,9 +1412,9 @@ public final class MultiAiRelayEngine: ObservableObject {
                     transport: transport,
                     policy: policy
                 )
+                liveStreamingPreview = nil
 
                 let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - turnStart) / 1_000_000)
-                let nextParticipant = (stepIndex + 1 < turnSchedule.count) ? turnSchedule[stepIndex + 1].participant : nil
 
                 transcript.append(
                     MultiAiRelayTranscriptEntry(
@@ -1167,7 +1532,9 @@ public final class MultiAiRelayEngine: ObservableObject {
     /// `isStreaming == false` with stability for `guardrails.domStabilityWindowMs`, plus a stale-streaming
     /// safeguard so false-positive spinner/busy indicators elsewhere on the page never hang until 90s timeout.
     private func waitForStableResponse(
+        round: Int,
         target: MultiAiRelayParticipant,
+        nextReceiverName: String?,
         adapter: WebAiDomAdapter,
         baseline: RelayResponseObservation,
         sentPrompt: String,
@@ -1215,7 +1582,8 @@ public final class MultiAiRelayEngine: ObservableObject {
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
-            let echoesSentPrompt = !normalizedSentPrompt.isEmpty && normalizedObserved == normalizedSentPrompt
+            let echoesSentPrompt = (!normalizedSentPrompt.isEmpty && normalizedObserved == normalizedSentPrompt)
+                || normalizedObserved.hasPrefix("[Prism Multi-AI Relay | Round")
 
             let isDifferentFromBaseline =
                 !trimmed.isEmpty
@@ -1230,6 +1598,20 @@ public final class MultiAiRelayEngine: ObservableObject {
             }
 
             if sawNewContent {
+                if !trimmed.isEmpty {
+                    let preview = MultiAiRelayStreamingPreview(
+                        round: round,
+                        senderTargetID: target.targetID,
+                        senderDisplayName: displayLabel,
+                        senderProvider: target.provider,
+                        receiverDisplayName: nextReceiverName,
+                        partialText: trimmed,
+                        isStreaming: obs.isStreaming
+                    )
+                    if liveStreamingPreview != preview {
+                        liveStreamingPreview = preview
+                    }
+                }
                 if trimmed != lastObservedText {
                     lastObservedText = trimmed
                     lastTextChangeNanos = now
