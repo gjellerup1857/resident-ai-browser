@@ -1487,6 +1487,147 @@ public final class DualTargetCdpBridge {
         )
     }
 
+    /// Async live page reader that awaits real Chromium CDP responses (`Accessibility.getFullAXTree`,
+    /// `Runtime.evaluate`, and `DOMSnapshot.captureSnapshot`) instead of falling back to a single
+    /// document-title stub when live CEF delivers DevTools results asynchronously.
+    /// Preserves strict Zero-AI blocking, SidePanel `Allow AI Read` gating, monotonic `axtree_rev`,
+    /// and Delta Diffing.
+    public func readPageAsync(
+        targetID: String,
+        mode: ReadMode,
+        deltaSinceRev: UInt64? = nil,
+        maxTokens: UInt32 = 2048,
+        timeoutSeconds: TimeInterval = 3.5
+    ) async throws -> ReadPageResponse {
+        var snapshot = resolveTargetSnapshot(for: targetID)
+        let isSidePanel = (targetID == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel)
+
+        // 1. Strict Zero-AI & SidePanel AI-Read gate BEFORE touching CEF or waiting on load.
+        if isSidePanel {
+            if let snapshot, !snapshot.aiReadEnabled {
+                throw PrismError.SidePanelAiDisabled(
+                    message: "SidePanel AI Read is disabled in macOS SidePanelController"
+                )
+            }
+            if let snapshot, isZeroAiBlocked(url: snapshot.url) {
+                throw PrismError.ZeroAiDomain(
+                    message: "SidePanel URL \(snapshot.url) is blocked by Zero-AI policy"
+                )
+            }
+        } else if let snapshot, isZeroAiBlocked(url: snapshot.url) {
+            throw PrismError.ZeroAiDomain(
+                message: "MainTab URL \(snapshot.url) is blocked by Zero-AI policy"
+            )
+        }
+
+        // 2. If a live CEF host is still finishing initial page load (e.g. immediately after
+        // `prism_open_tab`), wait briefly (up to 2.5s) so SPA/DOM content settles before capture.
+        let resolvedHostID = isSidePanel
+            ? DualTargetConstants.sidePanelTargetID
+            : (snapshot?.targetID ?? targetID)
+        if let handle = hostProvider?.cefHostHandle(for: resolvedHostID) ?? hostProvider?.cefHostHandle(for: targetID),
+           !prism_cef_host_is_torn_down(handle),
+           prism_cef_runtime_backend_kind() == .liveCef
+        {
+            await waitBrieflyForLiveLoadCompletion(handle: handle, maxWaitSeconds: 2.5)
+            snapshot = resolveTargetSnapshot(for: targetID) ?? snapshot
+            if let refreshed = snapshot, isZeroAiBlocked(url: refreshed.url) {
+                throw PrismError.ZeroAiDomain(
+                    message: "Target URL \(refreshed.url) is blocked by Zero-AI policy"
+                )
+            }
+        }
+
+        // 3. SidePanel path: enforce Rust core policy/taint first, then overlay live async CDP content.
+        if isSidePanel {
+            let rustResponse = try coreService.readPage(
+                ReadPageRequest(
+                    targetId: DualTargetConstants.sidePanelTargetID,
+                    mode: mode,
+                    deltaSinceRev: deltaSinceRev,
+                    maxTokens: maxTokens
+                )
+            )
+            let cdpContent = await captureOptionalCdpContentAsync(
+                targetID: DualTargetConstants.sidePanelTargetID,
+                mode: mode,
+                timeoutSeconds: timeoutSeconds
+            )
+            let baseContent = selectBestContent(
+                cdpPayload: cdpContent,
+                fallbackMarkdown: hostProvider?.readerMarkdownFallback(for: DualTargetConstants.sidePanelTargetID),
+                rustContent: rustResponse.content,
+                mode: mode
+            )
+
+            var finalContent = baseContent
+            var finalIsDelta = rustResponse.isDelta
+
+            if mode == .axTree, let cdpContent, !cdpContent.isEmpty {
+                let currentURL = snapshot?.url ?? ""
+                if !currentURL.isEmpty && currentURL != sidePanelLastURL {
+                    sidePanelLastURL = currentURL
+                    sidePanelCdpSnapshotsByRev.removeAll()
+                }
+                let currentLines = Self.normalizedSnapshotLines(from: cdpContent)
+                if !rustResponse.isDelta,
+                   let baseRev = deltaSinceRev,
+                   let previousLines = sidePanelCdpSnapshotsByRev[baseRev]
+                {
+                    finalContent = Self.computeDeltaContent(
+                        previousLines: previousLines,
+                        currentLines: currentLines,
+                        baseRev: baseRev,
+                        nextRev: rustResponse.axtreeRev
+                    )
+                    finalIsDelta = true
+                }
+                sidePanelCdpSnapshotsByRev[rustResponse.axtreeRev] = currentLines
+                if sidePanelCdpSnapshotsByRev.count > 32,
+                   let oldest = sidePanelCdpSnapshotsByRev.keys.min()
+                {
+                    sidePanelCdpSnapshotsByRev.removeValue(forKey: oldest)
+                }
+            }
+
+            let boundedContent = Self.truncateContent(finalContent, maxTokens: maxTokens)
+            return ReadPageResponse(
+                targetId: rustResponse.targetId,
+                axtreeRev: rustResponse.axtreeRev,
+                content: boundedContent,
+                estimatedTokens: Self.estimateTokens(for: boundedContent, fallback: rustResponse.estimatedTokens),
+                isDelta: finalIsDelta
+            )
+        }
+
+        // 4. MainTab path: when a live CEF host exists, prefer real async CDP extraction so
+        // live web pages return full semantic body & interactive nodes instead of a title-only stub.
+        let cdpTargetID = snapshot?.targetID ?? targetID
+        let liveCdpContent = await captureOptionalCdpContentAsync(
+            targetID: cdpTargetID,
+            mode: mode,
+            timeoutSeconds: timeoutSeconds
+        )
+
+        if let liveCdpContent, !liveCdpContent.isEmpty, let snapshot {
+            return buildMainTabReadResponse(
+                snapshot: snapshot,
+                rawContent: liveCdpContent,
+                mode: mode,
+                deltaSinceRev: deltaSinceRev,
+                maxTokens: maxTokens
+            )
+        }
+
+        // Fallback to Rust core or bridge-host synchronous snapshot when no live CDP payload was returned.
+        return try readPage(
+            targetID: targetID,
+            mode: mode,
+            deltaSinceRev: deltaSinceRev,
+            maxTokens: maxTokens
+        )
+    }
+
     /// Executes an agent action through `PrismCoreService.executeAction` (preserving strict
     /// `axtree_rev` lock, Red-tier NSPanel callback, and Cross-Origin Taint Tracking) and
     /// dispatches visual input via Hook 3 CDP when a live host handle is present.
@@ -1760,6 +1901,262 @@ public final class DualTargetCdpBridge {
         return Self.extractReadableContent(fromCdpPayload: payload, mode: mode)
     }
 
+    private func waitBrieflyForLiveLoadCompletion(
+        handle: OpaquePointer,
+        maxWaitSeconds: TimeInterval
+    ) async {
+        let deadline = Date().addingTimeInterval(max(0.0, maxWaitSeconds))
+        while !prism_cef_host_is_torn_down(handle),
+              prism_cef_host_is_loading(handle),
+              Date() < deadline
+        {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// Asynchronously extracts live page content from Chromium via CDP:
+    /// - `.axTree`: awaits `Accessibility.getFullAXTree`, and if empty or single-root-node only
+    ///   (e.g. dynamic SPA), supplements with a structured DOM outline via `Runtime.evaluate`.
+    /// - `.reader`: awaits clean structured Markdown via `Runtime.evaluate`, falling back to
+    ///   `DOMSnapshot.captureSnapshot`.
+    private func captureOptionalCdpContentAsync(
+        targetID: String,
+        mode: ReadMode,
+        timeoutSeconds: TimeInterval
+    ) async -> String? {
+        guard hostProvider?.cefHostHandle(for: targetID) != nil
+                || hostProvider?.cefHostHandle(for: DualTargetConstants.activeTabTargetID) != nil
+        else {
+            return nil
+        }
+
+        let perCallTimeout = max(0.5, min(timeoutSeconds, 4.0))
+
+        switch mode {
+        case .axTree:
+            if let axRecord = try? await dispatchCdp(
+                targetID: targetID,
+                method: "Accessibility.getFullAXTree",
+                paramsJSON: "{}",
+                timeoutSeconds: perCallTimeout
+            ),
+               let response = axRecord.response,
+               response.ok,
+               let payload = response.payloadJSON,
+               let extracted = Self.extractReadableContent(fromCdpPayload: payload, mode: .axTree)
+            {
+                let lineCount = Self.normalizedSnapshotLines(from: extracted).count
+                if lineCount >= 3 {
+                    return extracted
+                }
+                // Sparse AXTree (e.g. root node only on JS-heavy SPA): enrich via live DOM outline.
+                if let domOutline = await captureLiveDomOutlineViaRuntimeEvaluate(
+                    targetID: targetID,
+                    mode: .axTree,
+                    timeoutSeconds: perCallTimeout
+                ),
+                   Self.normalizedSnapshotLines(from: domOutline).count > lineCount
+                {
+                    return domOutline
+                }
+                return extracted
+            }
+
+            return await captureLiveDomOutlineViaRuntimeEvaluate(
+                targetID: targetID,
+                mode: .axTree,
+                timeoutSeconds: perCallTimeout
+            )
+
+        case .reader:
+            if let evaluated = await captureLiveDomOutlineViaRuntimeEvaluate(
+                targetID: targetID,
+                mode: .reader,
+                timeoutSeconds: perCallTimeout
+            ),
+               !evaluated.isEmpty
+            {
+                return evaluated
+            }
+
+            if let snapRecord = try? await dispatchCdp(
+                targetID: targetID,
+                method: "DOMSnapshot.captureSnapshot",
+                paramsJSON: Self.encodeJSON(["computedStyles": [String]()]),
+                timeoutSeconds: perCallTimeout
+            ),
+               let response = snapRecord.response,
+               response.ok,
+               let payload = response.payloadJSON
+            {
+                return Self.extractReadableContent(fromCdpPayload: payload, mode: .reader)
+            }
+            return nil
+        }
+    }
+
+    private func captureLiveDomOutlineViaRuntimeEvaluate(
+        targetID: String,
+        mode: ReadMode,
+        timeoutSeconds: TimeInterval
+    ) async -> String? {
+        let expression = (mode == .reader)
+            ? Self.liveReaderExtractionJS
+            : Self.liveAxOutlineExtractionJS
+        let params: [String: Any] = [
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": false,
+        ]
+        guard let record = try? await dispatchCdp(
+            targetID: targetID,
+            method: "Runtime.evaluate",
+            paramsJSON: Self.encodeJSON(params),
+            timeoutSeconds: timeoutSeconds
+        ),
+              let response = record.response,
+              response.ok,
+              let payload = response.payloadJSON
+        else {
+            return nil
+        }
+        return Self.extractRuntimeEvaluateStringValue(fromCdpPayload: payload)
+    }
+
+    /// Parses CDP `Runtime.evaluate` JSON (`{"result":{"type":"string","value":"..."}}`).
+    public static func extractRuntimeEvaluateStringValue(fromCdpPayload payload: String) -> String? {
+        guard let data = payload.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        if let result = object["result"] as? [String: Any] {
+            if let value = result["value"] as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            if let nested = result["result"] as? [String: Any],
+               let value = nested["value"] as? String
+            {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        }
+        if let direct = object["value"] as? String {
+            let trimmed = direct.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
+    }
+
+    private static let liveReaderExtractionJS: String = """
+    (function(){
+      try{
+        var title=String(document.title||'').trim();
+        var url=String(location.href||'');
+        var root=document.querySelector('main,article,[role="main"]')||document.body;
+        if(!root){return title?('# '+title+'\\n\\nURL: '+url):'';}
+        var out=[];
+        if(title){out.push('# '+title);}
+        if(url){out.push('URL: '+url);}
+        out.push('');
+        var seen={};
+        var totalChars=0;
+        var maxChars=28000;
+        var isVisible=function(el){
+          if(!el||el.nodeType!==1){return false;}
+          if(el.hidden||el.getAttribute('aria-hidden')==='true'){return false;}
+          var st=window.getComputedStyle?window.getComputedStyle(el):null;
+          if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){return false;}
+          return true;
+        };
+        var pushLine=function(line){
+          var clean=String(line||'').replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
+          if(!clean||clean.length<2||seen[clean]){return;}
+          seen[clean]=true;
+          out.push(clean);
+          totalChars+=clean.length+1;
+        };
+        var nodes=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,td,th,a[href],button');
+        for(var i=0;i<nodes.length&&totalChars<maxChars;i++){
+          var el=nodes[i];
+          if(!isVisible(el)){continue;}
+          var tag=el.tagName.toLowerCase();
+          var txt=String(el.innerText||el.textContent||'').replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
+          if(!txt||txt.length<2){continue;}
+          if(/^h[1-6]$/.test(tag)){
+            var lvl=parseInt(tag.charAt(1),10)||2;
+            pushLine(new Array(lvl+1).join('#')+' '+txt);
+          }else if(tag==='a'){
+            var href=el.href||'';
+            if(href&&/^https?:\\/\\//i.test(href)&&txt.length<=120){
+              pushLine('- ['+txt+']('+href+')');
+            }
+          }else if(tag==='li'){
+            pushLine('- '+txt);
+          }else if(tag==='button'){
+            if(txt.length<=80){pushLine('[Button: '+txt+']');}
+          }else{
+            pushLine(txt);
+          }
+        }
+        if(out.length<=3&&root.innerText){
+          var rawLines=String(root.innerText).split(/\\r?\\n/);
+          for(var j=0;j<rawLines.length&&totalChars<maxChars;j++){
+            pushLine(rawLines[j]);
+          }
+        }
+        return out.join('\\n');
+      }catch(e){return '';}
+    })()
+    """
+
+    private static let liveAxOutlineExtractionJS: String = """
+    (function(){
+      try{
+        var title=String(document.title||'').trim();
+        var url=String(location.href||'');
+        var lines=['[1] document "'+title.replace(/"/g,'\\\\"')+'" ('+url+')'];
+        var idx=2;
+        var seen={};
+        var isVisible=function(el){
+          if(!el||el.nodeType!==1){return false;}
+          if(el.hidden||el.getAttribute('aria-hidden')==='true'){return false;}
+          var st=window.getComputedStyle?window.getComputedStyle(el):null;
+          if(st&&(st.display==='none'||st.visibility==='hidden')){return false;}
+          return true;
+        };
+        var els=document.querySelectorAll('h1,h2,h3,h4,p,li,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="heading"],[role="tab"],[role="menuitem"]');
+        for(var i=0;i<els.length&&idx<=240;i++){
+          var el=els[i];
+          if(!isVisible(el)){continue;}
+          var tag=el.tagName.toLowerCase();
+          var role=el.getAttribute('role')||'';
+          if(!role){
+            if(/^h[1-4]$/.test(tag)){role='heading';}
+            else if(tag==='a'){role='link';}
+            else if(tag==='button'){role='button';}
+            else if(tag==='input'||tag==='textarea'){role=(el.type==='submit'||el.type==='button')?'button':'textbox';}
+            else if(tag==='select'){role='combobox';}
+            else if(tag==='li'){role='listitem';}
+            else{role='text';}
+          }
+          var name=String(el.getAttribute('aria-label')||el.innerText||el.textContent||el.getAttribute('placeholder')||el.getAttribute('title')||'').replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
+          if(!name){continue;}
+          if(name.length>220){name=name.slice(0,220)+'…';}
+          var key=role+'|'+name;
+          if(seen[key]){continue;}
+          seen[key]=true;
+          var extra='';
+          if(tag==='a'&&el.href&&/^https?:\\/\\//i.test(el.href)){extra=' ('+el.href+')';}
+          lines.push('['+idx+'] '+role+' "'+name.replace(/"/g,'\\\\"')+'"'+extra);
+          idx++;
+        }
+        return lines.join('\\n');
+      }catch(e){return '';}
+    })()
+    """
+
     private func dispatchOptionalCdpInput(for request: ActionRequest, visualPoint: CGPoint?) {
         let point = visualPoint ?? CGPoint(x: 160, y: 120)
         switch request.action {
@@ -1924,15 +2321,49 @@ public final class DualTargetCdpBridge {
         }
 
         if let nodes = object["nodes"] as? [[String: Any]], !nodes.isEmpty {
-            let formatted = nodes.enumerated().compactMap { idx, node -> String? in
+            var formatted: [String] = []
+            formatted.reserveCapacity(min(nodes.count, 256))
+            var seenLines = Set<String>()
+            var seq = 1
+            for node in nodes {
+                if let ignored = node["ignored"] as? Bool, ignored {
+                    continue
+                }
                 let role = (node["role"] as? [String: Any])?["value"] as? String
                     ?? (node["role"] as? String)
                     ?? "node"
-                let name = (node["name"] as? [String: Any])?["value"] as? String
+                let lowerRole = role.lowercased()
+                if lowerRole == "none"
+                    || lowerRole == "ignored"
+                    || lowerRole == "inlinetextbox"
+                    || lowerRole == "linebreak"
+                    || lowerRole == "genericcontainer"
+                    || lowerRole == "generic"
+                {
+                    continue
+                }
+                let rawName = (node["name"] as? [String: Any])?["value"] as? String
                     ?? (node["name"] as? String)
                     ?? ""
-                guard !name.isEmpty || role != "none" else { return nil }
-                return "[\(idx + 1)] \(role) \"\(name)\""
+                let name = rawName
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawVal = (node["value"] as? [String: Any])?["value"] as? String
+                    ?? (node["value"] as? String)
+                    ?? ""
+                let value = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty || !value.isEmpty else { continue }
+                let dedupeKey = "\(lowerRole)|\(name)|\(value)"
+                guard seenLines.insert(dedupeKey).inserted else { continue }
+                if !value.isEmpty && value != name {
+                    formatted.append("[\(seq)] \(role) \"\(name)\" value=\"\(value)\"")
+                } else {
+                    formatted.append("[\(seq)] \(role) \"\(name)\"")
+                }
+                seq += 1
+                if seq > 300 {
+                    break
+                }
             }
             if !formatted.isEmpty {
                 return formatted.joined(separator: "\n")

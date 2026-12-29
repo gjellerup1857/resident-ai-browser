@@ -66,6 +66,27 @@ mod tests {
         );
         assert!(!legit.block, "first-party asset must be allowed");
         assert!(legit.redirect_url.is_none());
+
+        // Site analytics/error monitoring scripts (e.g. Matomo, Sentry) must NOT be blocked
+        // in default Standard mode so legitimate corporate websites load cleanly without errors.
+        let matomo_cloud = engine.evaluate_network_request(
+            "https://cdn.matomo.cloud/honhai.matomo.cloud/matomo.js",
+            "https://www.honhai.com/zh-tw",
+            "script",
+        );
+        assert!(
+            !matomo_cloud.block,
+            "matomo.js analytics script must be allowed in Standard mode"
+        );
+        let self_hosted_matomo = engine.evaluate_network_request(
+            "https://analytics.honhai.com/matomo.js",
+            "https://www.honhai.com/zh-tw",
+            "script",
+        );
+        assert!(
+            !self_hosted_matomo.block,
+            "self-hosted matomo.js must be allowed in Standard mode"
+        );
     }
 
     #[test]

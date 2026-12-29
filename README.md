@@ -104,14 +104,18 @@ cargo fmt --all -- --check
 ./macos/scripts/build-xcframework.sh --debug
 ```
 
-### 3. Download Prebuilt CEF 156 for Full Chromium Rendering
+### 3. Download Prebuilt CEF (With Optional H.264 / AAC / HEVC MP4 Support)
 
 ```bash
-# Inspect latest Spotify CEF macOS arm64 release and SHA-1 without downloading:
+# Inspect pinned CEF macOS arm64 release and SHA-256 without downloading:
 ./macos/scripts/download-cef.sh --dry-run
 
-# Download, verify SHA-1, and extract to macos/ThirdParty/CEF:
+# Download, verify SHA-256, and extract standard open-codec CEF to macos/ThirdParty/CEF:
 ./macos/scripts/download-cef.sh
+
+# Or download the pinned CEF 158 macOS arm64 build with H.264 / AAC / HEVC MP4 playback enabled:
+./macos/scripts/download-cef.sh --proprietary-codecs
+./macos/scripts/build-cef-wrapper.sh --force
 ```
 
 ### 4. Build & Test macOS Native Targets (`arm64`)

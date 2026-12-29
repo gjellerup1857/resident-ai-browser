@@ -968,7 +968,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             let deltaSinceRev = (body["delta_since_rev"] as? NSNumber)?.uint64Value
             let maxTokens = (body["max_tokens"] as? NSNumber)?.uint32Value ?? 2048
 
-            let resp = try bridge.readPage(
+            let resp = try await bridge.readPageAsync(
                 targetID: targetID,
                 mode: mode,
                 deltaSinceRev: deltaSinceRev,

@@ -1002,10 +1002,12 @@ struct CefBridgeLiveCefAndDisplayTests {
             prism_cef_set_chrome_web_store_install_callback(nil, nil)
         }
 
-        // 1. Chromium version string must be non-empty and dot-delimited.
+        // 1. Chromium version string must be non-empty, dot-delimited, and major >= 156 (CEF 156/158+).
         let chromiumVer = String(cString: prism_cef_chromium_version())
-        #expect(chromiumVer.contains("."))
-        #expect(chromiumVer.hasPrefix("156."))
+        let versionParts = chromiumVer.split(separator: ".")
+        #expect(versionParts.count == 4)
+        let majorVersion = Int(versionParts.first ?? "") ?? 0
+        #expect(majorVersion >= 156)
 
         // 2. Registering extension paths deduplicates and normalizes trailing slashes.
         let rawPaths = ["/tmp/ext-a/", "/tmp/ext-b", "/tmp/ext-a"]

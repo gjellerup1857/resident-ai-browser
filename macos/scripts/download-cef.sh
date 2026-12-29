@@ -42,6 +42,17 @@ readonly PINNED_DYLIB_LIBCEF_SANDBOX_SHA256="be9305734ce15107ad9c06f8476d3c9b097
 readonly PINNED_DYLIB_LIBVK_SWIFTSHADER_SHA256="c8da9c5b24686c0ed9fa5b903b51cc15ed4b5e8c6fb6c7411f5a18876975f3ed"
 readonly PINNED_DYLIB_LIBVULKAN_SHA256="e9c53dbe6ca60a0f3feeb25c7cb36fb714cda00fa4c20b25ee3dcc2effa3ffa5"
 
+# Pinned CEF 158 macOS arm64 distribution built from official CEF/Chromium source
+# with `proprietary_codecs=true` and `ffmpeg_branding="Chrome"` (H.264, AAC, HEVC / MP4 playback).
+readonly PINNED_PROP_CEF_VERSION="158.0.7+g8900448+chromium-158.0.8127.108"
+readonly PINNED_PROP_CHROMIUM_VERSION="158.0.8127.108"
+readonly PINNED_PROP_CEF_CHANNEL="stable"
+readonly PINNED_PROP_ARCHIVE_NAME="cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosarm64_minimal.tar.bz2"
+readonly PINNED_PROP_ARCHIVE_SIZE="141558291"
+readonly PINNED_PROP_DOWNLOAD_URL="https://github.com/anomalyco/cef-builds/releases/download/158.0.7%2Bg8900448%2Bchromium-158.0.8127.108/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_macosarm64_minimal.tar.bz2"
+readonly PINNED_PROP_ARCHIVE_SHA256="cdf694e055f7158de553ce39f71d65f69cba7f315092114ae72fa6dba66a72da"
+readonly PINNED_PROP_FRAMEWORK_BINARY_SHA256="dd10fd941ef101913e6880fc6ac7a950aa6d04585f32a6bd33f2a9411958b8ac"
+
 readonly CEF_INDEX_URL="${PRISM_CEF_INDEX_URL:-https://cef-builds.spotifycdn.com/index.json}"
 readonly CEF_CDN_BASE="${PRISM_CEF_CDN_BASE:-https://cef-builds.spotifycdn.com}"
 readonly CEF_PLATFORM="${PRISM_CEF_PLATFORM:-${PINNED_CEF_PLATFORM}}"
@@ -52,6 +63,7 @@ MACOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DRY_RUN=0
 FORCE=0
 VERIFY_ONLY=0
+PROPRIETARY_CODECS=0
 VERIFY_ARCHIVE_PATH=""
 LOCAL_ARCHIVE_PATH=""
 REQUESTED_VERSION=""
@@ -75,6 +87,8 @@ Pinned Default Release:
 Options:
   --dry-run                Print resolved CEF version, HTTPS URL, and expected SHA-256
                            without downloading.
+  --proprietary-codecs     Select the pinned macOS arm64 CEF 158 release built with
+                           H.264 / AAC / HEVC MP4 proprietary media codecs enabled.
   --verify-only            Verify an existing CEF installation at --dest (layout, headers,
                            Info.plist, Mach-O architecture, codesign, and pinned binary
                            SHA-256) without downloading.
@@ -598,6 +612,10 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN=1
       shift
       ;;
+    --proprietary-codecs)
+      PROPRIETARY_CODECS=1
+      shift
+      ;;
     --force)
       FORCE=1
       shift
@@ -768,7 +786,13 @@ fi
 # Release Resolution: Pinned Local Manifest vs. Fail-Closed Custom Version
 # ------------------------------------------------------------------------------
 USE_PINNED=0
-if [[ "${CEF_PLATFORM}" == "${PINNED_CEF_PLATFORM}" ]] \
+USE_PINNED_PROPRIETARY=0
+if [[ "${PROPRIETARY_CODECS}" -eq 1 ]] \
+   && [[ "${CEF_PLATFORM}" == "${PINNED_CEF_PLATFORM}" ]] \
+   && [[ -z "${REQUESTED_VERSION}" || "${REQUESTED_VERSION}" == "${PINNED_PROP_CEF_VERSION}" ]]; then
+  USE_PINNED_PROPRIETARY=1
+elif [[ "${PROPRIETARY_CODECS}" -eq 0 ]] \
+   && [[ "${CEF_PLATFORM}" == "${PINNED_CEF_PLATFORM}" ]] \
    && [[ -z "${REQUESTED_VERSION}" || "${REQUESTED_VERSION}" == "${PINNED_CEF_VERSION}" ]]; then
   USE_PINNED=1
 fi
@@ -784,7 +808,31 @@ ARCHIVE_SIZE=""
 LAST_MODIFIED=""
 PIN_MODE=""
 
-if [[ "${USE_PINNED}" -eq 1 ]]; then
+if [[ "${USE_PINNED_PROPRIETARY}" -eq 1 ]]; then
+  require_commands python3 shasum
+
+  if [[ -n "${USER_EXPECTED_SHA256}" && "${USER_EXPECTED_SHA256}" != "${PINNED_PROP_ARCHIVE_SHA256}" ]]; then
+    echo "[download-cef] ERROR: Supplied SHA-256 conflicts with pinned proprietary-codecs SHA-256 for ${PINNED_PROP_CEF_VERSION}." >&2
+    exit 1
+  fi
+  if [[ -n "${OVERRIDE_FRAMEWORK_SHA256}" && "${OVERRIDE_FRAMEWORK_SHA256}" != "${PINNED_PROP_FRAMEWORK_BINARY_SHA256}" ]]; then
+    echo "[download-cef] ERROR: Supplied PRISM_CEF_EXPECTED_FRAMEWORK_SHA256 conflicts with pinned proprietary-codecs framework SHA-256." >&2
+    exit 1
+  fi
+
+  CEF_VERSION="${PINNED_PROP_CEF_VERSION}"
+  CHROMIUM_VERSION="${PINNED_PROP_CHROMIUM_VERSION}"
+  CEF_CHANNEL="${PINNED_PROP_CEF_CHANNEL}"
+  ARCHIVE_NAME="${PINNED_PROP_ARCHIVE_NAME}"
+  DOWNLOAD_URL="${PINNED_PROP_DOWNLOAD_URL}"
+  validate_https_url "DOWNLOAD_URL" "${DOWNLOAD_URL}"
+  EXPECTED_SHA256="${PINNED_PROP_ARCHIVE_SHA256}"
+  OVERRIDE_FRAMEWORK_SHA256="${PINNED_PROP_FRAMEWORK_BINARY_SHA256}"
+  EXPECTED_SHA1=""
+  ARCHIVE_SIZE="${PINNED_PROP_ARCHIVE_SIZE}"
+  LAST_MODIFIED=""
+  PIN_MODE="pinned-proprietary-codecs"
+elif [[ "${USE_PINNED}" -eq 1 ]]; then
   require_commands python3 shasum
 
   if [[ -n "${USER_EXPECTED_SHA256}" && "${USER_EXPECTED_SHA256}" != "${PINNED_ARCHIVE_SHA256}" ]]; then
@@ -981,6 +1029,10 @@ echo "CEF_VERSION=${CEF_VERSION}"
 echo "CHROMIUM_VERSION=${CHROMIUM_VERSION}"
 echo "CEF_CHANNEL=${CEF_CHANNEL}"
 echo "PIN_MODE=${PIN_MODE}"
+if [[ "${PROPRIETARY_CODECS}" -eq 1 ]]; then
+  echo "PROPRIETARY_CODECS=true"
+  echo "FRAMEWORK_SHA256=${PINNED_PROP_FRAMEWORK_BINARY_SHA256}"
+fi
 echo "ARCHIVE_NAME=${ARCHIVE_NAME}"
 echo "DOWNLOAD_URL=${DOWNLOAD_URL}"
 echo "SHA256=${EXPECTED_SHA256}"
