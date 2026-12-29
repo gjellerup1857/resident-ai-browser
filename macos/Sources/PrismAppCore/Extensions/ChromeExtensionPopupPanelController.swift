@@ -124,11 +124,25 @@ private final class ExtensionPopupCefHostBox: @unchecked Sendable {
 /// Presents a Brave-style extension popup floating card anchored flush beneath a toolbar button.
 @MainActor
 public final class ChromeExtensionPopupPanelController: NSObject, ObservableObject {
-    public static let defaultPanelSize = NSSize(width: 380, height: 540)
+    /// Taller default size for toolbar extension popups (e.g. Bitwarden) giving ~607pt of
+    /// crisp webpage height beneath the 32pt header, matching Chrome/Brave's 600px vault layout.
+    public static let defaultPanelSize = NSSize(width: 400, height: 640)
+    /// Extended vertical size for `side_panel`-backed extensions (e.g. Muse from Meta).
+    public static let sidePanelPopupSize = NSSize(width: 420, height: 680)
     public static let headerHeight: CGFloat = 32
     public static let verticalAnchorGap: CGFloat = 6
     public static let windowHorizontalInset: CGFloat = 12
     public static let screenBottomMargin: CGFloat = 10
+
+    /// Selects the ideal popup dimensions for `record`, giving `side_panel`-only extensions
+    /// (such as Muse) extra vertical space while standard action popups (such as Bitwarden)
+    /// get the full 400×640 height.
+    public static func preferredPanelSize(for record: ChromeExtensionRecord) -> NSSize {
+        if record.popupPath == nil, record.sidePanelPath != nil {
+            return sidePanelPopupSize
+        }
+        return defaultPanelSize
+    }
 
     @Published public private(set) var isShown: Bool = false
     @Published public private(set) var activeExtensionID: String?
@@ -196,10 +210,20 @@ public final class ChromeExtensionPopupPanelController: NSObject, ObservableObje
     ) -> NSRect {
         let inset = Self.windowHorizontalInset
         let topY = anchorRectInScreen.minY - Self.verticalAnchorGap
-        var originY = topY - panelSize.height
-
         let minY = visibleScreenFrame.minY + Self.screenBottomMargin
-        let maxOriginY = max(minY, visibleScreenFrame.maxY - panelSize.height - Self.screenBottomMargin)
+        let maxAvailableHeight = max(240, visibleScreenFrame.height - (Self.screenBottomMargin * 2))
+        let availableBelowAnchor = topY - minY
+        let clampedHeight = floor(
+            min(
+                panelSize.height,
+                availableBelowAnchor >= 360 ? availableBelowAnchor : maxAvailableHeight
+            )
+        )
+        let maxAvailableWidth = max(280, visibleScreenFrame.width - (inset * 2))
+        let clampedWidth = floor(min(panelSize.width, maxAvailableWidth))
+
+        var originY = topY - clampedHeight
+        let maxOriginY = max(minY, visibleScreenFrame.maxY - clampedHeight - Self.screenBottomMargin)
         if originY < minY {
             originY = min(minY, maxOriginY)
         } else if originY > maxOriginY {
@@ -210,13 +234,13 @@ public final class ChromeExtensionPopupPanelController: NSObject, ObservableObje
         let rightLimit = min(windowFrameInScreen.maxX - inset, visibleScreenFrame.maxX - inset)
         let clampedMaxX = min(idealMaxX, rightLimit)
         let leftLimit = max(windowFrameInScreen.minX + inset, visibleScreenFrame.minX + inset)
-        let originX = max(leftLimit, clampedMaxX - panelSize.width)
+        let originX = max(leftLimit, clampedMaxX - clampedWidth)
 
         return NSRect(
             x: floor(originX),
             y: floor(originY),
-            width: panelSize.width,
-            height: panelSize.height
+            width: clampedWidth,
+            height: clampedHeight
         )
     }
 
@@ -224,7 +248,7 @@ public final class ChromeExtensionPopupPanelController: NSObject, ObservableObje
     public func toggle(
         for record: ChromeExtensionRecord,
         relativeTo anchorView: NSView,
-        panelSize: NSSize = ChromeExtensionPopupPanelController.defaultPanelSize
+        panelSize: NSSize? = nil
     ) {
         if isShown, activeExtensionID == record.id {
             close()
@@ -237,18 +261,19 @@ public final class ChromeExtensionPopupPanelController: NSObject, ObservableObje
     public func present(
         for record: ChromeExtensionRecord,
         relativeTo anchorView: NSView,
-        panelSize: NSSize = ChromeExtensionPopupPanelController.defaultPanelSize
+        panelSize: NSSize? = nil
     ) {
         if isShown {
             close()
         }
         guard let hostWindow = anchorView.window else { return }
 
+        let resolvedPanelSize = panelSize ?? Self.preferredPanelSize(for: record)
         self.parentWindow = hostWindow
         self.anchorView = anchorView
         self.activeRecord = record
         self.activeExtensionID = record.id
-        self.panelSize = panelSize
+        self.panelSize = resolvedPanelSize
 
         onWillPresent?()
         hostWindow.makeFirstResponder(nil)
@@ -257,7 +282,7 @@ public final class ChromeExtensionPopupPanelController: NSObject, ObservableObje
             object: hostWindow
         )
 
-        let frame = computeCurrentFrame(for: anchorView, in: hostWindow, panelSize: panelSize)
+        let frame = computeCurrentFrame(for: anchorView, in: hostWindow, panelSize: resolvedPanelSize)
         let createdPanel = ChromeExtensionPopupFloatingPanel(contentRect: frame)
         createdPanel.appearance = hostWindow.effectiveAppearance
 
@@ -485,6 +510,10 @@ public final class ChromeExtensionPopupPanelController: NSObject, ObservableObje
         let box = ExtensionPopupCefHostBox(handle: handle)
         self.cefHostBox = box
 
+        // Always lock extension popups to neutral 100% zoom so browser page zoom and
+        // font scaling preferences never distort Bitwarden / Muse layouts.
+        prism_cef_host_set_zoom_level(handle, 0.0)
+
         if let hostView = prism_cef_host_get_view(handle) {
             hostView.translatesAutoresizingMaskIntoConstraints = false
             bodyHostView.addSubview(hostView)
@@ -530,8 +559,17 @@ public final class ChromeExtensionPopupPanelController: NSObject, ObservableObje
             MainActor.assumeIsolated {
                 guard let self, let activePanel = self.panel else { return }
                 if let eventWindow = event.window {
-                    if eventWindow === activePanel || eventWindow.parent === activePanel {
-                        return
+                    // Walk the parent chain so clicks inside nested Chromium `<select>` or
+                    // context popups owned by the extension's child `CefWindow` never dismiss
+                    // the active extension popup panel.
+                    var ancestor: NSWindow? = eventWindow
+                    var depth = 0
+                    while let current = ancestor, depth < 8 {
+                        if current === activePanel {
+                            return
+                        }
+                        ancestor = current.parent
+                        depth += 1
                     }
                     let typeName = String(describing: type(of: eventWindow))
                     if typeName.contains("Menu") {
@@ -966,5 +1004,6 @@ private struct ExtensionPopupStatusCardView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(backgroundColor)
+        .environment(\.dynamicTypeSize, .large)
     }
 }

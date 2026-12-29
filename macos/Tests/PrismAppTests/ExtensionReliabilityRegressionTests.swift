@@ -5,6 +5,12 @@ import Foundation
 import PrismCoreService
 import Testing
 
+@objc(ChromeTestNativeWidgetMacNSWindow)
+private final class ChromeTestNativeWidgetMacNSWindow: NSWindow {}
+
+@objc(ChromeTestNativeWidgetMacOverlayNSWindow)
+private final class ChromeTestNativeWidgetMacOverlayNSWindow: NSWindow {}
+
 @Suite("Extension Reliability Regressions (Install Status, Anti-Reload, Popup & SidePanel)", .serialized)
 struct ExtensionReliabilityRegressionTests {
     // MARK: 1. Versioned Managed Path Extension ID Extraction
@@ -418,5 +424,250 @@ struct ExtensionReliabilityRegressionTests {
         popupWin.identifier = NSUserInterfaceItemIdentifier("com.projectprism.cef.managed-extension-popup")
 
         #expect(PrismAppDelegate.isUnexpectedChromiumWindow(popupWin) == false)
+    }
+
+    // MARK: 8. Autofill / Select Child Popups Never Killed by Unexpected Window Guard
+
+    @Test("PrismAppDelegate whitelists Chromium Autofill dropdowns & child overlays attached to managed tabs, OAuth popups, and extension popups")
+    @MainActor
+    func autofillDropdownChildWindowsOfManagedCefWindowsAreNeverSuppressed() {
+        final class MockBridgedContentView: NSView {}
+
+        func makeManagedParent(identifier: String) -> NSWindow {
+            let win = NSWindow(
+                contentRect: NSRect(x: -3500, y: -3500, width: 520, height: 660),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.identifier = NSUserInterfaceItemIdentifier(identifier)
+            return win
+        }
+
+        func makeAutofillDropdownChild() -> NSWindow {
+            let child = ChromeTestNativeWidgetMacNSWindow(
+                contentRect: NSRect(x: -3400, y: -3200, width: 320, height: 180),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            child.isReleasedWhenClosed = false
+            child.contentView = MockBridgedContentView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+            return child
+        }
+
+        // 1. Autofill dropdown hosted over a managed OAuth popup (`accounts.google.com`).
+        let oauthParent = makeManagedParent(identifier: "com.projectprism.cef.managed-oauth-popup")
+        let oauthAutofillChild = makeAutofillDropdownChild()
+        oauthParent.addChildWindow(oauthAutofillChild, ordered: .above)
+        defer {
+            oauthParent.removeChildWindow(oauthAutofillChild)
+            oauthAutofillChild.orderOut(nil)
+            oauthParent.orderOut(nil)
+        }
+        #expect(PrismAppDelegate.isUnexpectedChromiumWindow(oauthAutofillChild) == false)
+
+        // 2. Autofill dropdown hosted over a managed Chrome main tab (2-level ancestor chain).
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: -3600, y: -3600, width: 1200, height: 800),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.isReleasedWhenClosed = false
+        let tabChild = makeManagedParent(identifier: "com.projectprism.cef.managed-chrome-tab")
+        let tabAutofillGrandchild = makeAutofillDropdownChild()
+        hostWin.addChildWindow(tabChild, ordered: .above)
+        tabChild.addChildWindow(tabAutofillGrandchild, ordered: .above)
+        defer {
+            tabChild.removeChildWindow(tabAutofillGrandchild)
+            hostWin.removeChildWindow(tabChild)
+            tabAutofillGrandchild.orderOut(nil)
+            tabChild.orderOut(nil)
+            hostWin.orderOut(nil)
+        }
+        #expect(
+            PrismAppDelegate.isUnexpectedChromiumWindow(
+                tabAutofillGrandchild,
+                managedWindows: [ObjectIdentifier(hostWin)]
+            ) == false
+        )
+
+        // 3. `<select>` / dropdown child hosted inside a managed extension popup panel.
+        let extPopupParent = makeManagedParent(identifier: "com.projectprism.cef.managed-extension-popup")
+        let extDropdownChild = makeAutofillDropdownChild()
+        extPopupParent.addChildWindow(extDropdownChild, ordered: .above)
+        defer {
+            extPopupParent.removeChildWindow(extDropdownChild)
+            extDropdownChild.orderOut(nil)
+            extPopupParent.orderOut(nil)
+        }
+        #expect(PrismAppDelegate.isUnexpectedChromiumWindow(extDropdownChild) == false)
+
+        // 4. Chromium `NativeWidgetMacOverlayNSWindow` transient overlay is never suppressed.
+        let overlayWin = ChromeTestNativeWidgetMacOverlayNSWindow(
+            contentRect: NSRect(x: -3300, y: -3300, width: 260, height: 140),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        overlayWin.isReleasedWhenClosed = false
+        overlayWin.contentView = MockBridgedContentView(frame: NSRect(x: 0, y: 0, width: 260, height: 140))
+        defer { overlayWin.orderOut(nil) }
+        #expect(PrismAppDelegate.isUnexpectedChromiumWindow(overlayWin) == false)
+
+        // 5. Genuine orphan top-level rogue Chromium window (no parent, no managed ID) MUST still be blocked.
+        let rogueWin = ChromeTestNativeWidgetMacNSWindow(
+            contentRect: NSRect(x: -3200, y: -3200, width: 800, height: 600),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        rogueWin.isReleasedWhenClosed = false
+        rogueWin.contentView = MockBridgedContentView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        defer { rogueWin.orderOut(nil) }
+        #expect(PrismAppDelegate.isUnexpectedChromiumWindow(rogueWin) == true)
+    }
+
+    // MARK: 9. Taller Extension Popup Geometry & Typography/Zoom Isolation
+
+    @Test("Bitwarden & Muse extension popups use taller default/side-panel heights, clamp cleanly on compact screens, and stay isolated from webpage typography & zoom")
+    @MainActor
+    func extensionPopupTallerSizingAndTypographyZoomIsolation() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("prism-ext-size-iso-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let bitwardenRecord = ChromeExtensionRecord(
+            id: "nngceckbapebfimnlniiiahkandclblb",
+            name: "Bitwarden Password Manager",
+            version: "2026.11.2",
+            description: "Password manager",
+            installPath: tempRoot.path,
+            manifestVersion: 3,
+            isEnabled: true,
+            popupPath: "popup/index.html",
+            sidePanelPath: "sidepanel-disabled.html",
+            isUnpacked: false,
+            isPinnedToToolbar: true,
+            hasBackgroundService: true
+        )
+        let museRecord = ChromeExtensionRecord(
+            id: "jnakhhjmpmoohbjgfccbccfoifnmbdjd",
+            name: "Muse from Meta",
+            version: "2.1.125",
+            description: "Side panel AI assistant",
+            installPath: tempRoot.path,
+            manifestVersion: 3,
+            isEnabled: true,
+            popupPath: nil,
+            sidePanelPath: "panel/index.html",
+            isUnpacked: false,
+            isPinnedToToolbar: true,
+            hasBackgroundService: true
+        )
+
+        #expect(ChromeExtensionPopupPanelController.defaultPanelSize == NSSize(width: 400, height: 640))
+        #expect(ChromeExtensionPopupPanelController.sidePanelPopupSize == NSSize(width: 420, height: 680))
+        #expect(ChromeExtensionPopupPanelController.preferredPanelSize(for: bitwardenRecord) == NSSize(width: 400, height: 640))
+        #expect(ChromeExtensionPopupPanelController.preferredPanelSize(for: museRecord) == NSSize(width: 420, height: 680))
+
+        // Large screen retains full 640pt / 680pt height.
+        let largeScreen = NSRect(x: 0, y: 0, width: 1728, height: 1080)
+        let largeWindow = NSRect(x: 100, y: 120, width: 1300, height: 860)
+        let toolbarAnchor = NSRect(x: 1260, y: 900, width: 26, height: 26)
+
+        let bwFrame = ChromeExtensionPopupPanelController.computePanelFrame(
+            anchorRectInScreen: toolbarAnchor,
+            windowFrameInScreen: largeWindow,
+            visibleScreenFrame: largeScreen,
+            panelSize: ChromeExtensionPopupPanelController.preferredPanelSize(for: bitwardenRecord)
+        )
+        #expect(bwFrame.size == NSSize(width: 400, height: 640))
+        #expect(bwFrame.minY >= largeScreen.minY + ChromeExtensionPopupPanelController.screenBottomMargin)
+
+        let museFrame = ChromeExtensionPopupPanelController.computePanelFrame(
+            anchorRectInScreen: toolbarAnchor,
+            windowFrameInScreen: largeWindow,
+            visibleScreenFrame: largeScreen,
+            panelSize: ChromeExtensionPopupPanelController.preferredPanelSize(for: museRecord)
+        )
+        #expect(museFrame.size == NSSize(width: 420, height: 680))
+        #expect(museFrame.minY >= largeScreen.minY + ChromeExtensionPopupPanelController.screenBottomMargin)
+
+        // Compact screen safely clamps height so the panel never clips off screen.
+        let compactScreen = NSRect(x: 0, y: 0, width: 1280, height: 620)
+        let compactWindow = NSRect(x: 0, y: 0, width: 1280, height: 620)
+        let compactAnchor = NSRect(x: 1180, y: 560, width: 26, height: 26)
+        let clampedFrame = ChromeExtensionPopupPanelController.computePanelFrame(
+            anchorRectInScreen: compactAnchor,
+            windowFrameInScreen: compactWindow,
+            visibleScreenFrame: compactScreen,
+            panelSize: ChromeExtensionPopupPanelController.preferredPanelSize(for: museRecord)
+        )
+        #expect(clampedFrame.height <= compactScreen.height - 20)
+        #expect(clampedFrame.minY >= compactScreen.minY + ChromeExtensionPopupPanelController.screenBottomMargin)
+        #expect(clampedFrame.maxY <= compactScreen.maxY)
+
+        // Browser font-size / minimum-font-size / zoom settings MUST apply to http(s) tabs
+        // and NEVER inject CSS or non-zero zoom into `chrome-extension://` tabs.
+        let suiteName = "com.projectprism.tests.ext-iso.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        _ = NSApplication.shared
+        let extManager = ChromeExtensionManager(storageDirectoryURL: tempRoot)
+        let coreService = PrismCoreService(dataDir: ":memory:")
+        let controller = BrowserWindowController(
+            coreService: coreService,
+            initialURL: "https://example.com/login",
+            preferencesStore: defaults,
+            bookmarkHistoryStore: BookmarkHistoryStore(
+                storageURL: tempRoot.appendingPathComponent("bookmarks.json")
+            ),
+            isIncognito: false,
+            extensionManager: extManager
+        )
+        controller.window?.isReleasedWhenClosed = false
+        defer {
+            controller.window?.orderOut(nil as Any?)
+            controller.close()
+        }
+
+        let webTab = try #require(controller.tabManager.tabs.first)
+        let extTab = controller.tabManager.createTab(
+            url: "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html",
+            select: false
+        )
+
+        // Apply aggressive browser font size (24pt), minimum font size (18pt), and 150% page zoom.
+        controller.typographyAndZoomApplier.applyTypography(
+            preset: .veryLarge,
+            defaultFontSizePt: 24,
+            minimumFontSizePt: 18,
+            fontFamily: .georgia
+        )
+        controller.applyDefaultPageZoomPercent(150)
+
+        let webHandle = try #require(webTab.cefHost)
+        let extHandle = try #require(extTab.cefHost)
+
+        // HTTP(S) webpage tab gets zoomed and receives the typography override CSS.
+        #expect(abs(prism_cef_host_get_zoom_level(webHandle)) > 0.5)
+        var webScriptBuf = [CChar](repeating: 0, count: 16_384)
+        let webScriptLen = prism_cef_host_copy_last_user_script(webHandle, &webScriptBuf, webScriptBuf.count)
+        #expect(webScriptLen > 0)
+        let webScript = webScriptBuf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        #expect(webScript.contains(TypographyAndZoomApplier.injectedStyleElementID))
+
+        // `chrome-extension://` tab stays strictly at 0.0 (100% zoom) with ZERO typography CSS injected.
+        #expect(prism_cef_host_get_zoom_level(extHandle) == 0.0)
+        var extScriptBuf = [CChar](repeating: 0, count: 4_096)
+        let extScriptLen = prism_cef_host_copy_last_user_script(extHandle, &extScriptBuf, extScriptBuf.count)
+        let extScript = extScriptLen > 0
+            ? extScriptBuf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            : ""
+        #expect(!extScript.contains(TypographyAndZoomApplier.injectedStyleElementID))
     }
 }

@@ -1993,13 +1993,24 @@ public final class BrowserWindowController: NSWindowController,
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, let hostWin = self.window else { return }
-                    // Never release CEF focus when focus moves to an owned child window
-                    // (e.g. CEF `chromeChildWindow`, Bitwarden inline overlay, SidePanel drawer,
-                    // or floating native panels), preventing focus-suicide loops on text fields.
-                    if let keyWin = NSApp?.keyWindow,
-                       hostWin.childWindows?.contains(where: { $0 === keyWin }) == true
-                    {
-                        return
+                    // Never release CEF focus when focus moves to any owned child/grandchild
+                    // window (e.g. CEF `chromeChildWindow`, Bitwarden inline overlay, Chromium
+                    // Autofill dropdown, SidePanel drawer, or floating native panels), or to a
+                    // managed OAuth popup (`com.projectprism.cef.managed-oauth-popup`), preventing
+                    // focus-suicide loops and `BrowserList::GetLastActive()` corruption.
+                    if let keyWin = NSApp?.keyWindow {
+                        if keyWin.identifier?.rawValue == "com.projectprism.cef.managed-oauth-popup" {
+                            return
+                        }
+                        var ancestor: NSWindow? = keyWin
+                        var depth = 0
+                        while let current = ancestor, depth < 8 {
+                            if current === hostWin {
+                                return
+                            }
+                            ancestor = current.parent
+                            depth += 1
+                        }
                     }
                     self.releaseAllCefFocus()
                 }
@@ -2524,12 +2535,13 @@ public final class BrowserWindowController: NSWindowController,
         prism_cef_runtime_set_font_sizes(Int32(clampedDefault), Int32(clampedMin))
     }
 
-    /// Converts a percentage (`25...500`) to Chromium/CEF zoom level and applies it across live tabs.
+    /// Converts a percentage (`25...500`) to Chromium/CEF zoom level and applies it across live
+    /// `http(s)` tabs while leaving `chrome-extension://` and internal pages at their native 100% zoom.
     public func applyDefaultPageZoomPercent(_ zoomPercent: Int) {
         let clampedPercent = max(25, min(500, zoomPercent))
         defaultPageZoomPercent = clampedPercent
         let cefLevel = log(Double(clampedPercent) / 100.0) / log(1.2)
-        for tab in tabManager.tabs where !tab.isInternalPage {
+        for tab in tabManager.tabs where !tab.isInternalPage && Self.isWebpageURL(tab.url) {
             _ = tab.setZoomLevel(cefLevel)
         }
         refreshOverflowMenuStateIfShown()
@@ -2620,6 +2632,26 @@ public final class BrowserWindowController: NSWindowController,
     private func configureExtensionPopupControllerCallbacks() {
         extensionPopupController.onWillPresent = { [weak self] in
             self?.releaseAllCefFocus()
+        }
+        extensionPopupController.onDidClose = { [weak self] in
+            guard let self,
+                  let hostWin = self.window,
+                  hostWin.isVisible,
+                  !self.webContentContainer.isShowingInternalPage
+            else {
+                return
+            }
+            // Restore active tab focus & Chromium `BrowserList::GetLastActive()` when the
+            // extension popup closes (unless focus moved to another top-level window or a
+            // native text input field such as the address bar).
+            let keyWin = NSApp?.keyWindow
+            let otherTopLevelIsKey = keyWin != nil
+                && keyWin !== hostWin
+                && keyWin?.parent !== hostWin
+            let nativeEditorActive = (keyWin === hostWin) && (hostWin.firstResponder is NSTextView)
+            if !otherTopLevelIsKey && !nativeEditorActive {
+                self.webContentContainer.focusActiveTabView()
+            }
         }
         extensionPopupController.onOpenInNewTab = { [weak self] url in
             self?.tabManager.createTab(url: url, select: true)
@@ -5431,9 +5463,16 @@ public final class BrowserWindowController: NSWindowController,
         }
     }
 
+    private static func isWebpageURL(_ rawURL: String) -> Bool {
+        guard let scheme = URL(string: rawURL)?.scheme?.lowercased() else {
+            return false
+        }
+        return scheme == "http" || scheme == "https"
+    }
+
     private func injectScriptAcrossLiveTabs(_ script: String, origin: String) {
         guard !script.isEmpty else { return }
-        for tab in tabManager.tabs where !tab.isInternalPage {
+        for tab in tabManager.tabs where !tab.isInternalPage && Self.isWebpageURL(tab.url) {
             guard let handle = tab.cefHost else { continue }
             Self.injectScript(script, origin: origin, into: handle)
         }

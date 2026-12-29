@@ -729,20 +729,65 @@ public final class PrismAppDelegate: NSObject, NSApplicationDelegate, BrowserMen
 
     // MARK: - AppKit Second-Line Guard Against Unexpected Chromium Native Windows
 
-    /// Identifies rogue Chromium/CEF top-level native windows (e.g. Chrome Web Store
-    /// `webstorePrivate` popups or extension-triggered Chrome frames) that bypass Prism's
-    /// native AppKit `BrowserWindowController` shell, while strictly whitelisting Prism-managed
-    /// windows, Settings, native panels, popovers, menus, and input method overlays.
-    public static func isUnexpectedChromiumWindow(
+    /// Returns `true` if `window` is a known Prism-managed host window, managed CEF tab/popup/DevTools
+    /// window, or Settings window.
+    private static func isManagedHostOrCefWindow(
         _ window: NSWindow,
-        managedWindows: Set<ObjectIdentifier> = []
+        managedWindows: Set<ObjectIdentifier>
     ) -> Bool {
         if managedWindows.contains(ObjectIdentifier(window)) {
-            return false
+            return true
         }
         if window.windowController is BrowserWindowController
             || window.windowController is SettingsWindowController
         {
+            return true
+        }
+        if let rawIdentifier = window.identifier?.rawValue,
+           rawIdentifier.hasPrefix("com.projectprism.cef.managed-")
+           || rawIdentifier.localizedCaseInsensitiveContains("devtools")
+        {
+            return true
+        }
+        if window.title == "開發人員工具"
+            || window.title.localizedCaseInsensitiveContains("DevTools")
+        {
+            return true
+        }
+        return false
+    }
+
+    /// Walks up the `NSWindow.parent` chain (bounded to 8 hops) to detect whether `window`
+    /// is an owned child popup/dropdown/bubble of any managed Prism or CEF window (such as
+    /// Chromium's `AutofillPopupViewViews`, `<select>` dropdowns, date pickers, tooltips,
+    /// or Passkey/WebAuthn bubbles hosted over a managed tab or OAuth popup).
+    private static func hasManagedAncestorWindow(
+        _ window: NSWindow,
+        managedWindows: Set<ObjectIdentifier>
+    ) -> Bool {
+        var current = window.parent
+        var depth = 0
+        while let ancestor = current, depth < 8 {
+            if isManagedHostOrCefWindow(ancestor, managedWindows: managedWindows) {
+                return true
+            }
+            current = ancestor.parent
+            depth += 1
+        }
+        return false
+    }
+
+    /// Identifies rogue Chromium/CEF top-level native windows (e.g. Chrome Web Store
+    /// `webstorePrivate` popups or extension-triggered Chrome frames) that bypass Prism's
+    /// native AppKit `BrowserWindowController` shell, while strictly whitelisting Prism-managed
+    /// windows, Settings, native panels, popovers, menus, input method overlays, and legitimate
+    /// Chromium child popups (Autofill dropdowns, `<select>` menus, tooltips, permission bubbles)
+    /// attached to managed CEF tabs, extension popups, or OAuth popups.
+    public static func isUnexpectedChromiumWindow(
+        _ window: NSWindow,
+        managedWindows: Set<ObjectIdentifier> = []
+    ) -> Bool {
+        if isManagedHostOrCefWindow(window, managedWindows: managedWindows) {
             return false
         }
         if window is NSOpenPanel
@@ -753,32 +798,33 @@ public final class PrismAppDelegate: NSObject, NSApplicationDelegate, BrowserMen
             return false
         }
 
-        // Explicitly whitelist Prism-managed CEF Views Chrome-runtime tab/OAuth windows
-        // and undocked Chromium/Prism DevTools windows.
-        if let rawIdentifier = window.identifier?.rawValue,
-           rawIdentifier.hasPrefix("com.projectprism.cef.managed-")
-           || rawIdentifier.localizedCaseInsensitiveContains("devtools")
-        {
-            return false
-        }
-        if window.title == "開發人員工具"
-            || window.title.localizedCaseInsensitiveContains("DevTools")
+        let className = NSStringFromClass(type(of: window))
+        let isTopLevelChromeFrameClass =
+            className.localizedCaseInsensitiveContains("BrowserNativeWidget")
+            || className.localizedCaseInsensitiveContains("ChromeBrowserWindow")
+            || className.localizedCaseInsensitiveContains("CefBrowserWindow")
+
+        // Never suppress legitimate Chromium child dropdowns / Autofill popups / `<select>`
+        // widgets / bubbles whose ancestor window is a Prism-managed host, Chrome tab,
+        // OAuth popup (`com.projectprism.cef.managed-oauth-popup`), extension popup, or DevTools.
+        if hasManagedAncestorWindow(window, managedWindows: managedWindows)
+            && !isTopLevelChromeFrameClass
         {
             return false
         }
 
-        let className = NSStringFromClass(type(of: window))
-        if let parent = window.parent,
-           managedWindows.contains(ObjectIdentifier(parent))
-            || parent.windowController is BrowserWindowController
-            || parent.windowController is SettingsWindowController
-        {
-            if !className.localizedCaseInsensitiveContains("BrowserNativeWidget")
-                && !className.localizedCaseInsensitiveContains("ChromeBrowserWindow")
-            {
-                return false
-            }
+        // Chromium uses `NativeWidgetMacOverlayNSWindow` and borderless child `NSWindow`s for
+        // transient in-page UI overlays (Autofill dropdowns, tooltips, bubbles, `<select>`).
+        if className.localizedCaseInsensitiveContains("NativeWidgetMacOverlayNSWindow") {
+            return false
         }
+        if window.parent != nil
+            && !window.styleMask.contains(.titled)
+            && !isTopLevelChromeFrameClass
+        {
+            return false
+        }
+
         let whitelistedTokens = [
             "NSPopoverWindow",
             "NSCarbonMenuWindow",
@@ -799,7 +845,6 @@ public final class PrismAppDelegate: NSObject, NSApplicationDelegate, BrowserMen
         let chromiumWindowTokens = [
             "BrowserNativeWidget",
             "NativeWidgetMacNSWindow",
-            "NativeWidgetMacOverlayNSWindow",
             "ChromeBrowserWindow",
             "CefBrowserWindow",
             "BrowserFrameView",

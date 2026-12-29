@@ -2630,8 +2630,10 @@ bool parse_bridge_event_json_kind(
 @property (nonatomic, weak, nullable) NSView *cefBrowserView;
 @property (nonatomic, weak, nullable) NSWindow *chromeChildWindow;
 @property (nonatomic, weak, nullable) NSWindow *observedParentWindow;
+@property (nonatomic, weak, nullable) NSWindow *observedChromeChildWindow;
 @property (nonatomic, assign) BOOL chromeChildWindowShown;
 @property (nonatomic, copy, nullable) void (^onChromeChildVisibilityChanged)(BOOL visible, BOOL shouldActivate);
+@property (nonatomic, copy, nullable) void (^onChromeChildDidBecomeKey)(void);
 - (instancetype)initWithFrame:(NSRect)frameRect
                      targetId:(NSString *)targetId
                    targetKind:(PrismCefTargetKind)targetKind
@@ -2712,7 +2714,35 @@ bool parse_bridge_event_json_kind(
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self unregisterChromeChildWindowObserver];
     [self detachChromeChildWindow];
+}
+
+- (void)unregisterChromeChildWindowObserver {
+    NSWindow *prev = self.observedChromeChildWindow;
+    if (prev != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:nil object:prev];
+        self.observedChromeChildWindow = nil;
+    }
+}
+
+- (void)registerChromeChildWindowObserverForWindow:(nullable NSWindow *)chromeWin {
+    [self unregisterChromeChildWindowObserver];
+    if (chromeWin == nil) {
+        return;
+    }
+    self.observedChromeChildWindow = chromeWin;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleChromeChildDidBecomeKey:)
+                                                 name:NSWindowDidBecomeKeyNotification
+                                               object:chromeWin];
+}
+
+- (void)handleChromeChildDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    if (self.onChromeChildDidBecomeKey != nil) {
+        self.onChromeChildDidBecomeKey();
+    }
 }
 
 - (void)unregisterParentWindowObservers {
@@ -2754,35 +2784,40 @@ bool parse_bridge_event_json_kind(
         [self detachChromeChildWindow];
         return;
     }
-    [self syncChromeChildWindowFrame];
+    // Only allow activation when the parent host window itself explicitly became key;
+    // passive geometry/occlusion notifications (e.g. an OAuth popup or Autofill dropdown
+    // opening/closing above the parent window) MUST NEVER steal activation or corrupt
+    // Chromium's `BrowserList::GetLastActive()`.
+    const BOOL allowActivation = [notification.name isEqualToString:NSWindowDidBecomeKeyNotification];
+    [self syncChromeChildWindowFrameAllowingActivation:allowActivation];
 }
 
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [self applyOpaqueSurfaceBackground];
     [self registerParentWindowObserversForWindow:self.window];
-    [self syncChromeChildWindowFrame];
+    [self syncChromeChildWindowFrameAllowingActivation:NO];
     self.needsDisplay = YES;
 }
 
 - (void)viewDidMoveToSuperview {
     [super viewDidMoveToSuperview];
-    [self syncChromeChildWindowFrame];
+    [self syncChromeChildWindowFrameAllowingActivation:NO];
 }
 
 - (void)viewDidHide {
     [super viewDidHide];
-    [self syncChromeChildWindowFrame];
+    [self syncChromeChildWindowFrameAllowingActivation:NO];
 }
 
 - (void)viewDidUnhide {
     [super viewDidUnhide];
-    [self syncChromeChildWindowFrame];
+    [self syncChromeChildWindowFrameAllowingActivation:YES];
 }
 
 - (void)setHidden:(BOOL)hidden {
     [super setHidden:hidden];
-    [self syncChromeChildWindowFrame];
+    [self syncChromeChildWindowFrameAllowingActivation:!hidden];
 }
 
 - (void)applyOpaqueSurfaceBackground {
@@ -2851,6 +2886,7 @@ bool parse_bridge_event_json_kind(
         [self detachChromeChildWindow];
     }
     self.chromeChildWindow = chromeWindow;
+    [self registerChromeChildWindowObserverForWindow:chromeWindow];
     if (chromeWindow != nil) {
         chromeWindow.hasShadow = NO;
         chromeWindow.opaque = YES;
@@ -2862,12 +2898,13 @@ bool parse_bridge_event_json_kind(
             | NSWindowCollectionBehaviorFullScreenAuxiliary;
     }
     [self registerParentWindowObserversForWindow:self.window];
-    [self syncChromeChildWindowFrame];
+    [self syncChromeChildWindowFrameAllowingActivation:YES];
 }
 
 - (void)detachChromeChildWindow {
     const BOOL wasShown = self.chromeChildWindowShown;
     self.chromeChildWindowShown = NO;
+    [self unregisterChromeChildWindowObserver];
     NSWindow *chromeWin = self.chromeChildWindow;
     if (chromeWin == nil) {
         return;
@@ -2883,6 +2920,10 @@ bool parse_bridge_event_json_kind(
 }
 
 - (void)syncChromeChildWindowFrame {
+    [self syncChromeChildWindowFrameAllowingActivation:NO];
+}
+
+- (void)syncChromeChildWindowFrameAllowingActivation:(BOOL)allowActivation {
     if (self.backendKind != PrismCefBackendLiveCef) {
         return;
     }
@@ -2942,9 +2983,13 @@ bool parse_bridge_event_json_kind(
     const BOOL becameVisible = !self.chromeChildWindowShown;
     self.chromeChildWindowShown = YES;
 
+    // Strict activation guard: NEVER rely on `parentWin.isMainWindow` when `NSApp.keyWindow`
+    // is `nil` or belongs to another window (such as an OAuth popup `managed-oauth-popup`,
+    // Autofill dropdown, or floating panel). Otherwise a background tab can silently steal
+    // Chromium's `BrowserList::GetLastActive()`, breaking Bitwarden's `chrome.tabs.query`
+    // and dismissing active dropdowns.
     NSWindow *keyWin = NSApp.keyWindow;
-    const BOOL nativePanelOrSheetHasKey =
-        (keyWin != nil && keyWin != parentWin && keyWin != chromeWin);
+    const BOOL parentOrChildIsKey = (keyWin == parentWin || keyWin == chromeWin);
     const BOOL nativeTextFieldHasFocus =
         (keyWin == parentWin && [parentWin.firstResponder isKindOfClass:[NSTextView class]]);
     NSEvent *currentEvent = [NSApp currentEvent];
@@ -2955,9 +3000,9 @@ bool parse_bridge_event_json_kind(
              || currentEvent.type == NSEventTypeRightMouseDown)
          && currentEvent.window == parentWin);
     const BOOL shouldActivate =
-        (parentWin.isKeyWindow || parentWin.isMainWindow || chromeWin.isKeyWindow)
+        allowActivation
+        && parentOrChildIsKey
         && !hasFloatingOverlay
-        && !nativePanelOrSheetHasKey
         && !nativeTextFieldHasFocus
         && !clickingParentNativeChrome;
     if ((becameVisible || shouldActivate) && self.onChromeChildVisibilityChanged != nil) {
@@ -5747,30 +5792,37 @@ std::string serialize_extension_menu_model_json(
 
 void apply_font_sizes_to_context_on_ui(
     CefRefPtr<CefRequestContext> context,
-    int32_t default_pt,
-    int32_t minimum_pt
+    int32_t /*default_pt*/,
+    int32_t /*minimum_pt*/
 ) {
     if (context == nullptr) {
         return;
     }
-    const int32_t clamped_default = std::clamp<int32_t>(default_pt, 9, 72);
-    const int32_t clamped_fixed = std::max<int32_t>(9, clamped_default - 3);
-    const int32_t clamped_min = std::clamp<int32_t>(minimum_pt, 0, 36);
+    // Keep Chromium's profile-wide `webkit.webprefs.*` at clean standard defaults (16 / 13 / 0)
+    // so `chrome-extension://` popup panels (Bitwarden, Muse) and in-page extension overlay
+    // iframes (`overlay/menu-list.html`) are NEVER blown up by a Blink-level `minimum_font_size`
+    // or custom font override. User webpage typography & minimum font size preferences are
+    // applied safely and reversibly to `http(s)` documents by `TypographyAndZoomApplier`.
     CefString error;
     if (context->CanSetPreference("webkit.webprefs.default_font_size")) {
         CefRefPtr<CefValue> val = CefValue::Create();
-        val->SetInt(clamped_default);
+        val->SetInt(16);
         (void)context->SetPreference("webkit.webprefs.default_font_size", val, error);
     }
     if (context->CanSetPreference("webkit.webprefs.default_fixed_font_size")) {
         CefRefPtr<CefValue> val = CefValue::Create();
-        val->SetInt(clamped_fixed);
+        val->SetInt(13);
         (void)context->SetPreference("webkit.webprefs.default_fixed_font_size", val, error);
     }
     if (context->CanSetPreference("webkit.webprefs.minimum_font_size")) {
         CefRefPtr<CefValue> val = CefValue::Create();
-        val->SetInt(clamped_min);
+        val->SetInt(0);
         (void)context->SetPreference("webkit.webprefs.minimum_font_size", val, error);
+    }
+    if (context->CanSetPreference("webkit.webprefs.minimum_logical_font_size")) {
+        CefRefPtr<CefValue> val = CefValue::Create();
+        val->SetInt(0);
+        (void)context->SetPreference("webkit.webprefs.minimum_logical_font_size", val, error);
     }
 }
 
@@ -5820,10 +5872,14 @@ public:
         const CefPopupFeatures & /*popupFeatures*/,
         CefWindowInfo & /*windowInfo*/,
         CefRefPtr<CefClient> &client,
-        CefBrowserSettings & /*settings*/,
+        CefBrowserSettings &settings,
         CefRefPtr<CefDictionaryValue> & /*extra_info*/,
         bool * /*no_javascript_access*/
     ) override {
+        settings.default_font_size = 16;
+        settings.default_fixed_font_size = 13;
+        settings.minimum_font_size = 0;
+        settings.minimum_logical_font_size = 0;
         client = new PrismPopupCefClient();
         return false;
     }
@@ -6204,7 +6260,7 @@ public:
         const CefPopupFeatures &popupFeatures,
         CefWindowInfo &windowInfo,
         CefRefPtr<CefClient> &client,
-        CefBrowserSettings & /*settings*/,
+        CefBrowserSettings &settings,
         CefRefPtr<CefDictionaryValue> & /*extra_info*/,
         bool * /*no_javascript_access*/
     ) override {
@@ -6213,7 +6269,11 @@ public:
             // Preserve genuine CEF Chrome-runtime popup browser so `window.opener.postMessage`,
             // `window.close()`, and MV3 extensions (`chrome.tabs` / Bitwarden autofill) all work
             // for Google Sign-In (/gsi/transform), OAuth popups, and payment 3DS dialogs.
-            // Assign a dedicated popup client so popup lifecycle never overwrites parent tab state.
+            // Keep clean Blink font baselines so in-page extension overlays never overflow.
+            settings.default_font_size = 16;
+            settings.default_fixed_font_size = 13;
+            settings.minimum_font_size = 0;
+            settings.minimum_logical_font_size = 0;
             windowInfo.runtime_style = CEF_RUNTIME_STYLE_CHROME;
             client = make_prism_popup_cef_client();
             return false;
@@ -6245,6 +6305,7 @@ public:
         bool pending_reload = false;
         bool is_chrome_runtime = false;
         CefRefPtr<CefBrowser> previous_browser;
+        bool is_extension_popup = false;
         {
             std::lock_guard<std::mutex> lock(state->state_mutex);
             if (state->torn_down.load(std::memory_order_acquire)) {
@@ -6254,7 +6315,8 @@ public:
                 state->cef_browser = browser;
                 state->has_live_browser = true;
                 is_chrome_runtime = state->uses_chrome_runtime;
-                pending_zoom = state->zoom_level;
+                is_extension_popup = state->is_extension_popup_host;
+                pending_zoom = is_extension_popup ? 0.0 : state->zoom_level;
                 pending_audio_muted = state->audio_muted;
                 pending_url = std::move(state->pending_live_url);
                 state->pending_live_url.clear();
@@ -6286,8 +6348,12 @@ public:
             }
             stale_registration = nullptr;
         }
-        if (browser->GetHost() != nullptr && pending_zoom != 0.0) {
-            browser->GetHost()->SetZoomLevel(pending_zoom);
+        if (browser->GetHost() != nullptr) {
+            if (is_extension_popup) {
+                browser->GetHost()->SetZoomLevel(0.0);
+            } else if (pending_zoom != 0.0) {
+                browser->GetHost()->SetZoomLevel(pending_zoom);
+            }
         }
         if (browser->GetHost() != nullptr && pending_audio_muted) {
             browser->GetHost()->SetAudioMuted(true);
@@ -6541,7 +6607,7 @@ public:
     }
 
     void OnLoadStart(
-        CefRefPtr<CefBrowser> /*browser*/,
+        CefRefPtr<CefBrowser> browser,
         CefRefPtr<CefFrame> frame,
         TransitionType /*transition_type*/
     ) override {
@@ -6555,6 +6621,11 @@ public:
         const std::string page_url = frame->GetURL().ToString();
         if (url_has_http_or_https_scheme(page_url)) {
             state->navigation_received_activity.store(true, std::memory_order_release);
+        } else if (url_is_extension_or_devtools_scheme(page_url.c_str())
+                   && browser != nullptr && browser->GetHost() != nullptr) {
+            // Keep `chrome-extension://` and DevTools surfaces strictly at neutral 100% zoom
+            // so user webpage zoom / font settings never distort extension panels or tabs.
+            browser->GetHost()->SetZoomLevel(0.0);
         }
         {
             std::lock_guard<std::mutex> lock(state->state_mutex);
@@ -6588,6 +6659,11 @@ public:
         const std::string page_url = frame->GetURL().ToString();
         if (url_has_http_or_https_scheme(page_url)) {
             state->navigation_received_activity.store(true, std::memory_order_release);
+        } else if (url_is_extension_or_devtools_scheme(page_url.c_str())
+                   && browser != nullptr && browser->GetHost() != nullptr) {
+            // Keep `chrome-extension://` and DevTools surfaces strictly at neutral 100% zoom
+            // so user webpage zoom / font settings never distort extension panels or tabs.
+            browser->GetHost()->SetZoomLevel(0.0);
         }
         notify_load_end_state(state.get(), page_url.c_str(), httpStatusCode);
         if (browser != nullptr && !browser->IsLoading()) {
@@ -6675,6 +6751,10 @@ public:
     explicit PrismPopupWindowDelegate(CefRefPtr<CefBrowserView> browser_view)
         : browser_view_(std::move(browser_view)) {}
 
+    ~PrismPopupWindowDelegate() override {
+        unregister_key_observer();
+    }
+
     cef_runtime_style_t GetWindowRuntimeStyle() override {
         return CEF_RUNTIME_STYLE_CHROME;
     }
@@ -6696,6 +6776,42 @@ public:
         }
         if (popupNSWindow != nil) {
             popupNSWindow.identifier = @"com.projectprism.cef.managed-oauth-popup";
+            auto observer_state = std::make_shared<PopupKeyObserverState>();
+            observer_state->window = window;
+            observer_state->browser_view = browser_view_;
+            observer_state_ = observer_state;
+            std::weak_ptr<PopupKeyObserverState> weak_obs = observer_state;
+            // Whenever the user clicks back into this OAuth popup window, ensure Chromium's
+            // `CefWindow::Activate()` and `BrowserList::GetLastActive()` stay synchronized
+            // so MV3 extensions (`chrome.tabs.query({active:true, currentWindow:true})`, e.g.
+            // Bitwarden inline autofill) always resolve this popup tab as the live target tab.
+            key_observer_token_ = [[NSNotificationCenter defaultCenter]
+                addObserverForName:NSWindowDidBecomeKeyNotification
+                            object:popupNSWindow
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            (void)note;
+                            if (g_shutting_down.load(std::memory_order_acquire)) {
+                                return;
+                            }
+                            const auto locked = weak_obs.lock();
+                            if (!locked || locked->destroyed.load(std::memory_order_acquire)) {
+                                return;
+                            }
+                            CefRefPtr<CefWindow> live_win = locked->window;
+                            CefRefPtr<CefBrowserView> live_bv = locked->browser_view;
+                            if (live_win != nullptr && !live_win->IsClosed()) {
+                                if (!live_win->IsActive()) {
+                                    live_win->Activate();
+                                }
+                                if (live_bv != nullptr) {
+                                    if (CefRefPtr<CefBrowser> b = live_bv->GetBrowser();
+                                        b != nullptr && b->GetHost() != nullptr) {
+                                        b->GetHost()->SetFocus(true);
+                                    }
+                                }
+                            }
+                        }];
         }
         window->CenterWindow(CefSize(520, 660));
         window->Show();
@@ -6704,6 +6820,7 @@ public:
     }
 
     void OnWindowDestroyed(CefRefPtr<CefWindow> /*window*/) override {
+        unregister_key_observer();
         browser_view_ = nullptr;
     }
 
@@ -6721,7 +6838,28 @@ public:
     }
 
 private:
+    struct PopupKeyObserverState {
+        std::atomic<bool> destroyed{false};
+        CefRefPtr<CefWindow> window;
+        CefRefPtr<CefBrowserView> browser_view;
+    };
+
+    void unregister_key_observer() {
+        if (observer_state_) {
+            observer_state_->destroyed.store(true, std::memory_order_release);
+            observer_state_->window = nullptr;
+            observer_state_->browser_view = nullptr;
+            observer_state_.reset();
+        }
+        if (key_observer_token_ != nil) {
+            [[NSNotificationCenter defaultCenter] removeObserver:key_observer_token_];
+            key_observer_token_ = nil;
+        }
+    }
+
     CefRefPtr<CefBrowserView> browser_view_;
+    std::shared_ptr<PopupKeyObserverState> observer_state_;
+    id<NSObject> __strong key_observer_token_{nil};
     IMPLEMENT_REFCOUNTING(PrismPopupWindowDelegate);
 };
 
@@ -7122,8 +7260,39 @@ public:
                     cef_win->Hide();
                     return;
                 }
-                cef_win->Show();
+                // On macOS, `CefWindow::Show()` maps to `Widget::Show()` -> `[NSWindow makeKeyAndOrderFront:]`,
+                // which steals focus and overwrites Chromium's `BrowserList::GetLastActive()`.
+                // Only invoke `Show()` when currently hidden, and preserve any other active top-level
+                // key window (e.g. an OAuth popup or native panel) when `shouldActivate` is NO.
+                NSWindow *previousKeyWin = NSApp.keyWindow;
+                if (!cef_win->IsVisible()) {
+                    cef_win->Show();
+                    if (!shouldActivate
+                        && previousKeyWin != nil
+                        && previousKeyWin != chromeNSWindow
+                        && previousKeyWin.isVisible
+                        && previousKeyWin.canBecomeKeyWindow) {
+                        [previousKeyWin makeKeyWindow];
+                    }
+                }
                 if (shouldActivate && !cef_win->IsActive()) {
+                    cef_win->Activate();
+                }
+            };
+            view.onChromeChildDidBecomeKey = ^{
+                const auto locked = weak_state.lock();
+                if (!locked || locked->torn_down.load(std::memory_order_acquire)) {
+                    return;
+                }
+                CefRefPtr<CefWindow> cef_win;
+                {
+                    std::lock_guard<std::mutex> lock(locked->state_mutex);
+                    cef_win = locked->cef_window;
+                }
+                // Keep Chromium's `BrowserList::GetLastActive()` locked onto this tab whenever
+                // the user clicks into its borderless `chromeChildWindow`, so MV3 extensions
+                // (`chrome.tabs.query({active: true, currentWindow: true})`) always match this tab.
+                if (cef_win != nullptr && !cef_win->IsClosed() && !cef_win->IsActive()) {
                     cef_win->Activate();
                 }
             };
@@ -7143,11 +7312,10 @@ public:
                         }
                     }
                 }
-                const BOOL nativePanelHasKey =
-                    (keyWin != nil && keyWin != parentWin && keyWin != chromeNSWindow);
+                const BOOL parentOrChildIsKey = (keyWin == parentWin || keyWin == chromeNSWindow);
                 const BOOL nativeTextFieldHasFocus =
                     (keyWin == parentWin && [parentWin.firstResponder isKindOfClass:[NSTextView class]]);
-                if (!hasFloatingOverlay && !nativePanelHasKey && !nativeTextFieldHasFocus) {
+                if (parentOrChildIsKey && !hasFloatingOverlay && !nativeTextFieldHasFocus) {
                     window->Activate();
                 }
             }
@@ -7271,26 +7439,15 @@ void create_live_browser_if_ready(const std::shared_ptr<PrismCefHostState> &stat
 
     CefBrowserSettings browser_settings;
     browser_settings.background_color = CefColorSetARGB(0xFF, 0xFF, 0xFF, 0xFF);
-    const int32_t def_font = std::clamp<int32_t>(g_default_font_size_pt.load(std::memory_order_acquire), 9, 72);
-    const int32_t min_font = std::clamp<int32_t>(g_minimum_font_size_pt.load(std::memory_order_acquire), 0, 36);
-    browser_settings.default_font_size = def_font;
-    browser_settings.default_fixed_font_size = std::max<int32_t>(9, def_font - 3);
-    browser_settings.minimum_font_size = min_font;
-    {
-        std::lock_guard<std::mutex> flock(g_font_families_mutex);
-        if (!g_font_families.standard.empty()) {
-            CefString(&browser_settings.standard_font_family).FromString(g_font_families.standard);
-        }
-        if (!g_font_families.serif.empty()) {
-            CefString(&browser_settings.serif_font_family).FromString(g_font_families.serif);
-        }
-        if (!g_font_families.sans_serif.empty()) {
-            CefString(&browser_settings.sans_serif_font_family).FromString(g_font_families.sans_serif);
-        }
-        if (!g_font_families.fixed.empty()) {
-            CefString(&browser_settings.fixed_font_family).FromString(g_font_families.fixed);
-        }
-    }
+    // Keep Blink's engine-level font settings at Chromium's clean baseline (16 / 13 / 0) for
+    // every host so neither `chrome-extension://` popup panels (Bitwarden, Muse) nor cross-origin
+    // extension overlay iframes embedded in webpages (`overlay/menu-list.html`) are ever blown up
+    // by a Blink `minimum_font_size` floor. User webpage font size, minimum font size, and font
+    // family settings are applied exclusively to `http(s)` documents via `TypographyAndZoomApplier`.
+    browser_settings.default_font_size = 16;
+    browser_settings.default_fixed_font_size = 13;
+    browser_settings.minimum_font_size = 0;
+    browser_settings.minimum_logical_font_size = 0;
     CefRefPtr<CefRequestContext> request_context = nullptr;
     if (state->is_incognito) {
         request_context = get_or_create_incognito_request_context();
@@ -8581,14 +8738,17 @@ void prism_cef_host_set_focus_ex(
                 return;
             }
             // Guard against focus suicide when the user is actively clicking inside the
-            // webpage or an extension overlay iframe (e.g. Bitwarden `overlay/menu-list.html`)
-            // hosted inside `chromeChildWindow`.
+            // webpage, an extension overlay iframe (e.g. Bitwarden `overlay/menu-list.html`),
+            // or any child popup/dropdown owned by `chromeChildWindow`.
             if (is_chrome_runtime && view != nil && view.chromeChildWindow != nil) {
                 NSEvent *currentEvent = [NSApp currentEvent];
                 if (currentEvent != nil
                     && (currentEvent.type == NSEventTypeLeftMouseDown
-                        || currentEvent.type == NSEventTypeRightMouseDown)
-                    && currentEvent.window == view.chromeChildWindow) {
+                        || currentEvent.type == NSEventTypeLeftMouseUp
+                        || currentEvent.type == NSEventTypeRightMouseDown
+                        || currentEvent.type == NSEventTypeOtherMouseDown)
+                    && (currentEvent.window == view.chromeChildWindow
+                        || currentEvent.window.parentWindow == view.chromeChildWindow)) {
                     return;
                 }
             }
@@ -8600,8 +8760,12 @@ void prism_cef_host_set_focus_ex(
             // Return AppKit keyWindow to the native chrome host window WITHOUT calling
             // `CefWindow::Deactivate()` or `Hide()` so the active tab remains Chromium's
             // `BrowserList::GetLastActive()` when an extension popup queries `currentWindow`.
+            // Never steal keyWindow back if another top-level window (e.g. an OAuth popup)
+            // already holds keyWindow.
+            NSWindow *activeKeyWin = NSApp.keyWindow;
             if (is_chrome_runtime && view != nil && view.chromeChildWindow != nil
-                && view.chromeChildWindow.isKeyWindow && view.window != nil && view.window.isVisible) {
+                && activeKeyWin == view.chromeChildWindow
+                && view.window != nil && view.window.isVisible) {
                 [view.window makeKeyWindow];
             }
             if (view != nil && view.window != nil) {
@@ -8618,7 +8782,9 @@ void prism_cef_host_set_focus_ex(
             && view.chromeChildWindow.isVisible) {
 #if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
             if (live_window != nullptr) {
-                live_window->Show();
+                if (!live_window->IsVisible()) {
+                    live_window->Show();
+                }
                 if (!live_window->IsActive()) {
                     live_window->Activate();
                 }
@@ -10856,24 +11022,9 @@ bool prism_cef_runtime_set_font_families(
         }
     }
 
-    static constexpr const char *kScripts[] = {"Zyyy", "Hant", "Hans"};
-    auto apply_family_across_scripts = [](const char *family_slot, const std::string &font_name) {
-        if (font_name.empty()) {
-            return;
-        }
-        for (const char *script : kScripts) {
-            std::string key = "webkit.webprefs.fonts.";
-            key += family_slot;
-            key += ".";
-            key += script;
-            (void)prism_cef_runtime_set_pref_string(key.c_str(), font_name.c_str());
-        }
-    };
-
-    apply_family_across_scripts("standard", std_font);
-    apply_family_across_scripts("serif", serif_font);
-    apply_family_across_scripts("sansserif", sans_font);
-    apply_family_across_scripts("fixed", fixed_font);
+    // Store sanitized families without mutating global `CefRequestContext` `webkit.webprefs.fonts.*`
+    // so `chrome-extension://` popup panels retain their native extension typography; webpage font
+    // families are applied exclusively to `http(s)` tabs by `TypographyAndZoomApplier`.
     return true;
 }
 

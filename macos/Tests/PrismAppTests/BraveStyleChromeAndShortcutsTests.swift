@@ -3275,7 +3275,7 @@ struct BraveStyleChromeAndShortcutsTests {
     func ext02BraveExtensionToolbarPinnedStripPopupPanelAndFaviconSync() throws {
         _ = NSApplication.shared
 
-        // 1. Pure geometry validation for both 320pt Extensions card and 380x540 Extension Popup panel.
+        // 1. Pure geometry validation for both 320pt Extensions card and 400x640 Extension Popup panel.
         let visibleScreen = NSRect(x: 0, y: 0, width: 1728, height: 1080)
         let nonFullscreenWindow = NSRect(x: 110, y: 120, width: 1120, height: 760)
         let rightToolbarButton = NSRect(x: 1140, y: 808, width: 26, height: 26)
@@ -3297,7 +3297,7 @@ struct BraveStyleChromeAndShortcutsTests {
             visibleScreenFrame: visibleScreen,
             panelSize: ChromeExtensionPopupPanelController.defaultPanelSize
         )
-        #expect(popupFrame.size == NSSize(width: 380, height: 540))
+        #expect(popupFrame.size == NSSize(width: 400, height: 640))
         #expect(popupFrame.maxX <= nonFullscreenWindow.maxX - 12)
         #expect(popupFrame.minX >= nonFullscreenWindow.minX + 12)
         #expect(popupFrame.maxY == rightToolbarButton.minY - 6)
@@ -3407,7 +3407,7 @@ struct BraveStyleChromeAndShortcutsTests {
         let livePopupPanel = try #require(windowController.extensionPopupController.panel)
         let livePopupFrame = livePopupPanel.frame
         let pinnedAnchorInScreen = hostWindow.convertToScreen(pinnedAnchor.convert(pinnedAnchor.bounds, to: nil))
-        #expect(livePopupFrame.size == NSSize(width: 380, height: 540))
+        #expect(livePopupFrame.size == ChromeExtensionPopupPanelController.defaultPanelSize)
         #expect(livePopupFrame.maxX <= hostWindow.frame.maxX - 12)
         #expect(livePopupFrame.minX >= hostWindow.frame.minX + 12)
         #expect(abs((pinnedAnchorInScreen.minY - livePopupFrame.maxY) - 6) <= 1.5)
