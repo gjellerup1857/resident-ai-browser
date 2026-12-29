@@ -108,8 +108,129 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
         guard let bridge = bridgeProvider() else {
             throw MultiAiRelayError.transportFailure(targetID: targetID, detail: "無使用中的瀏覽器視窗")
         }
-        let page = try bridge.readPage(targetID: targetID, mode: .axTree, deltaSinceRev: nil, maxTokens: 2048)
-        _ = try bridge.executeAction(
+
+        // Bring target tab active so Chromium renderer timers & React/Angular composers stay unthrottled.
+        _ = bridge.activateTarget(targetID: targetID)
+
+        let focusAndInsertScript = Self.buildFocusAndInsertPromptScript(text: text, adapter: adapter)
+        let insertEval = try? await bridge.dispatchCdp(
+            targetID: targetID,
+            method: "Runtime.evaluate",
+            paramsJSON: Self.encodeJSON([
+                "expression": focusAndInsertScript,
+                "returnByValue": true,
+                "awaitPromise": false,
+            ]),
+            timeoutSeconds: 3.0
+        )
+
+        if let payload = insertEval?.response?.payloadJSON,
+           insertEval?.response?.ok == true,
+           let parsed = Self.parseJSONResult(fromCdpPayload: payload)
+        {
+            let found = (parsed["found"] as? Bool) ?? false
+            guard found else {
+                throw MultiAiRelayError.transportFailure(
+                    targetID: targetID,
+                    detail: "找不到 \(adapter.displayName) 的輸入框（請確認分頁已完成載入與登入）"
+                )
+            }
+
+            let inserted = (parsed["inserted"] as? Bool) ?? false
+            let cx = (parsed["centerX"] as? NSNumber)?.doubleValue ?? 0
+            let cy = (parsed["centerY"] as? NSNumber)?.doubleValue ?? 0
+            if !inserted {
+                if cx > 0 && cy > 0 {
+                    _ = try? bridge.dispatchMouseEvent(
+                        targetID: targetID,
+                        type: .mousePressed,
+                        x: cx,
+                        y: cy,
+                        button: .left,
+                        clickCount: 1
+                    )
+                    _ = try? bridge.dispatchMouseEvent(
+                        targetID: targetID,
+                        type: .mouseReleased,
+                        x: cx,
+                        y: cy,
+                        button: .left,
+                        clickCount: 1
+                    )
+                }
+                _ = try? await bridge.dispatchCdp(
+                    targetID: targetID,
+                    method: "Input.insertText",
+                    paramsJSON: Self.encodeJSON(["text": text]),
+                    timeoutSeconds: 2.0
+                )
+            }
+
+            // Allow ProseMirror / Quill / React / Angular state to enable the Send button.
+            try? await Task.sleep(for: .milliseconds(220))
+
+            let clickSendScript = Self.buildClickSendButtonScript(adapter: adapter)
+            let sendEval = try? await bridge.dispatchCdp(
+                targetID: targetID,
+                method: "Runtime.evaluate",
+                paramsJSON: Self.encodeJSON([
+                    "expression": clickSendScript,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                ]),
+                timeoutSeconds: 2.0
+            )
+
+            var didSubmit = false
+            if let sendPayload = sendEval?.response?.payloadJSON,
+               sendEval?.response?.ok == true,
+               let sendParsed = Self.parseJSONResult(fromCdpPayload: sendPayload)
+            {
+                let clicked = (sendParsed["clicked"] as? Bool) ?? false
+                if clicked {
+                    didSubmit = true
+                } else if (sendParsed["found"] as? Bool) == true {
+                    let bx = (sendParsed["centerX"] as? NSNumber)?.doubleValue ?? 0
+                    let by = (sendParsed["centerY"] as? NSNumber)?.doubleValue ?? 0
+                    if bx > 0 && by > 0 {
+                        _ = try? bridge.dispatchMouseEvent(
+                            targetID: targetID,
+                            type: .mousePressed,
+                            x: bx,
+                            y: by,
+                            button: .left,
+                            clickCount: 1
+                        )
+                        _ = try? bridge.dispatchMouseEvent(
+                            targetID: targetID,
+                            type: .mouseReleased,
+                            x: bx,
+                            y: by,
+                            button: .left,
+                            clickCount: 1
+                        )
+                        didSubmit = true
+                    }
+                }
+            }
+
+            if !didSubmit && adapter.submitWithEnterKey {
+                _ = try? bridge.dispatchKeyEvent(targetID: targetID, keySpec: "Enter")
+                didSubmit = true
+            }
+
+            if !didSubmit {
+                throw MultiAiRelayError.transportFailure(
+                    targetID: targetID,
+                    detail: "無法觸發 \(adapter.displayName) 的送出按鈕"
+                )
+            }
+            return
+        }
+
+        // Bridge-host / headless fallback when no live Chromium CDP runtime responded.
+        let page = try await bridge.readPageAsync(targetID: targetID, mode: .axTree, deltaSinceRev: nil, maxTokens: 2048)
+        let typed = try await bridge.executeActionAsync(
             ActionRequest(
                 targetId: targetID,
                 axtreeRev: page.axtreeRev,
@@ -120,11 +241,10 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             )
         )
         if adapter.submitWithEnterKey {
-            let postType = try bridge.readPage(targetID: targetID, mode: .axTree, deltaSinceRev: nil, maxTokens: 512)
-            _ = try bridge.executeAction(
+            _ = try await bridge.executeActionAsync(
                 ActionRequest(
                     targetId: targetID,
-                    axtreeRev: postType.axtreeRev,
+                    axtreeRev: typed.newAxtreeRev,
                     action: .pressKey,
                     nodeId: nil,
                     value: "Enter",
@@ -141,20 +261,288 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
         guard let bridge = bridgeProvider() else {
             throw MultiAiRelayError.transportFailure(targetID: targetID, detail: "無使用中的瀏覽器視窗")
         }
-        let page = try bridge.readPage(targetID: targetID, mode: .reader, deltaSinceRev: nil, maxTokens: 4096)
+
+        let observeScript = Self.buildObserveResponseScript(adapter: adapter)
+        if let evalRecord = try? await bridge.dispatchCdp(
+            targetID: targetID,
+            method: "Runtime.evaluate",
+            paramsJSON: Self.encodeJSON([
+                "expression": observeScript,
+                "returnByValue": true,
+                "awaitPromise": false,
+            ]),
+            timeoutSeconds: 2.5
+        ),
+           let payload = evalRecord.response?.payloadJSON,
+           evalRecord.response?.ok == true,
+           let parsed = Self.parseJSONResult(fromCdpPayload: payload),
+           (parsed["ok"] as? Bool) == true
+        {
+            let latestText = (parsed["latestMessageText"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let messageCount = (parsed["messageCount"] as? NSNumber)?.intValue ?? 0
+            let isStreaming = (parsed["isStreaming"] as? Bool) ?? false
+            return RelayResponseObservation(
+                latestMessageText: latestText,
+                messageCount: messageCount,
+                isStreaming: isStreaming
+            )
+        }
+
+        // Async fallback when DOM adapter script cannot execute (e.g. non-live bridge host tests).
+        let page = try await bridge.readPageAsync(targetID: targetID, mode: .reader, deltaSinceRev: nil, maxTokens: 4096)
         let content = page.content.trimmingCharacters(in: .whitespacesAndNewlines)
         let paragraphs = content
             .components(separatedBy: "\n\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let latest = paragraphs.last ?? content
-        let streamingMarkers = ["Stop generating", "Stop response", "停止生成", "停止回應"]
+        let streamingMarkers = ["Stop generating", "Stop response", "Stop streaming", "停止生成", "停止回應"]
         let isStreaming = streamingMarkers.contains { content.localizedCaseInsensitiveContains($0) }
         return RelayResponseObservation(
             latestMessageText: latest,
             messageCount: paragraphs.count,
             isStreaming: isStreaming
         )
+    }
+
+    // MARK: - Live Web AI DOM Script Builders (Zero JS Injection via JSON Serialization)
+
+    /// Builds a self-contained script that locates the adapter's prompt input (including inside
+    /// open Shadow DOM roots), focuses it, and inserts `text` using ProseMirror/Quill/React-safe events.
+    public static func buildFocusAndInsertPromptScript(
+        text: String,
+        adapter: WebAiDomAdapter
+    ) -> String {
+        let payloadJSON = encodeJSON([
+            "text": text,
+            "inputSelectors": adapter.inputSelectors,
+        ])
+        return """
+        (function(cfg){
+          try{
+            var isVisible=function(el){
+              if(!el||el.nodeType!==1){return false;}
+              if(el.hidden||el.getAttribute('aria-hidden')==='true'){return false;}
+              var st=window.getComputedStyle?window.getComputedStyle(el):null;
+              if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){return false;}
+              var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
+              return r.width>0&&r.height>0;
+            };
+            var queryDeepFirst=function(root,sel){
+              if(!root||!sel){return null;}
+              try{
+                var direct=root.querySelectorAll(sel);
+                for(var i=0;i<direct.length;i++){
+                  if(isVisible(direct[i])){return direct[i];}
+                }
+              }catch(_e){}
+              var all=root.querySelectorAll?root.querySelectorAll('*'):[];
+              for(var j=0;j<all.length;j++){
+                if(all[j].shadowRoot){
+                  var found=queryDeepFirst(all[j].shadowRoot,sel);
+                  if(found){return found;}
+                }
+              }
+              return null;
+            };
+            var el=null;
+            var sels=cfg.inputSelectors||[];
+            for(var s=0;s<sels.length;s++){
+              el=queryDeepFirst(document,sels[s]);
+              if(el){break;}
+            }
+            if(!el){return JSON.stringify({found:false,inserted:false});}
+            if(typeof el.scrollIntoView==='function'){
+              el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+            }
+            if(typeof el.focus==='function'){el.focus({preventScroll:true});}
+            var rect=el.getBoundingClientRect();
+            var cx=rect.left+rect.width/2;
+            var cy=rect.top+rect.height/2;
+            var tag=String(el.tagName||'').toLowerCase();
+            var text=String(cfg.text||'');
+            var inserted=false;
+            if(tag==='textarea'||tag==='input'){
+              var proto=(tag==='textarea')?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+              var desc=Object.getOwnPropertyDescriptor(proto,'value');
+              if(desc&&desc.set){desc.set.call(el,text);}else{el.value=text;}
+              el.dispatchEvent(new InputEvent('input',{bubbles:true,cancelable:true,data:text,inputType:'insertText'}));
+              el.dispatchEvent(new Event('change',{bubbles:true}));
+              inserted=(String(el.value||'').indexOf(text.slice(0,16))>=0);
+            }else if(el.isContentEditable||el.getAttribute('contenteditable')==='true'){
+              try{
+                var range=document.createRange();
+                range.selectNodeContents(el);
+                var selection=window.getSelection();
+                if(selection){selection.removeAllRanges();selection.addRange(range);}
+              }catch(_e){}
+              try{
+                if(typeof document.execCommand==='function'){
+                  document.execCommand('selectAll',false,null);
+                  document.execCommand('insertText',false,text);
+                }
+              }catch(_e){}
+              var cur=String(el.innerText||el.textContent||'').trim();
+              if(!cur||cur.indexOf(text.slice(0,16))<0){
+                el.textContent=text;
+                el.dispatchEvent(new InputEvent('input',{bubbles:true,cancelable:true,data:text,inputType:'insertText'}));
+              }
+              var after=String(el.innerText||el.textContent||'').trim();
+              inserted=after.length>0;
+            }
+            return JSON.stringify({found:true,inserted:inserted,centerX:cx,centerY:cy});
+          }catch(e){
+            return JSON.stringify({found:false,inserted:false,error:String(e)});
+          }
+        })(\(payloadJSON))
+        """
+    }
+
+    /// Builds a self-contained script that finds and clicks the adapter's visible, enabled send button.
+    public static func buildClickSendButtonScript(adapter: WebAiDomAdapter) -> String {
+        let payloadJSON = encodeJSON([
+            "sendButtonSelectors": adapter.sendButtonSelectors,
+        ])
+        return """
+        (function(cfg){
+          try{
+            var isClickable=function(el){
+              if(!el||el.nodeType!==1){return false;}
+              if(el.hidden||el.disabled||el.getAttribute('aria-hidden')==='true'||el.getAttribute('aria-disabled')==='true'){return false;}
+              var st=window.getComputedStyle?window.getComputedStyle(el):null;
+              if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0'||st.pointerEvents==='none')){return false;}
+              var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
+              return r.width>0&&r.height>0;
+            };
+            var queryDeepFirst=function(root,sel){
+              if(!root||!sel){return null;}
+              try{
+                var direct=root.querySelectorAll(sel);
+                for(var i=0;i<direct.length;i++){
+                  if(isClickable(direct[i])){return direct[i];}
+                }
+              }catch(_e){}
+              var all=root.querySelectorAll?root.querySelectorAll('*'):[];
+              for(var j=0;j<all.length;j++){
+                if(all[j].shadowRoot){
+                  var found=queryDeepFirst(all[j].shadowRoot,sel);
+                  if(found){return found;}
+                }
+              }
+              return null;
+            };
+            var btn=null;
+            var sels=cfg.sendButtonSelectors||[];
+            for(var s=0;s<sels.length;s++){
+              btn=queryDeepFirst(document,sels[s]);
+              if(btn){break;}
+            }
+            if(!btn){return JSON.stringify({found:false,clicked:false});}
+            var rect=btn.getBoundingClientRect();
+            var cx=rect.left+rect.width/2;
+            var cy=rect.top+rect.height/2;
+            if(typeof btn.click==='function'){
+              btn.click();
+              return JSON.stringify({found:true,clicked:true,centerX:cx,centerY:cy});
+            }
+            return JSON.stringify({found:true,clicked:false,centerX:cx,centerY:cy});
+          }catch(e){
+            return JSON.stringify({found:false,clicked:false,error:String(e)});
+          }
+        })(\(payloadJSON))
+        """
+    }
+
+    /// Builds a self-contained script that extracts the latest assistant message block, count,
+    /// and streaming indicator state using the adapter's response and streaming selectors.
+    public static func buildObserveResponseScript(adapter: WebAiDomAdapter) -> String {
+        let payloadJSON = encodeJSON([
+            "responseContainerSelectors": adapter.responseContainerSelectors,
+            "streamingIndicatorSelectors": adapter.streamingIndicatorSelectors,
+        ])
+        return """
+        (function(cfg){
+          try{
+            var isVisible=function(el){
+              if(!el||el.nodeType!==1){return false;}
+              if(el.hidden||el.getAttribute('aria-hidden')==='true'){return false;}
+              var st=window.getComputedStyle?window.getComputedStyle(el):null;
+              if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){return false;}
+              var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
+              return r.width>0&&r.height>0;
+            };
+            var queryDeepAll=function(root,sel,out){
+              if(!root||!sel){return;}
+              try{
+                var direct=root.querySelectorAll(sel);
+                for(var i=0;i<direct.length;i++){
+                  if(isVisible(direct[i])){out.push(direct[i]);}
+                }
+              }catch(_e){}
+              var all=root.querySelectorAll?root.querySelectorAll('*'):[];
+              for(var j=0;j<all.length;j++){
+                if(all[j].shadowRoot){
+                  queryDeepAll(all[j].shadowRoot,sel,out);
+                }
+              }
+            };
+            var streaming=false;
+            var streamSels=cfg.streamingIndicatorSelectors||[];
+            for(var k=0;k<streamSels.length&&!streaming;k++){
+              var hits=[];
+              queryDeepAll(document,streamSels[k],hits);
+              if(hits.length>0){streaming=true;}
+            }
+            var bestNodes=[];
+            var respSels=cfg.responseContainerSelectors||[];
+            for(var r=0;r<respSels.length;r++){
+              var nodes=[];
+              queryDeepAll(document,respSels[r],nodes);
+              if(nodes.length>0){
+                bestNodes=nodes;
+                break;
+              }
+            }
+            var latestText='';
+            for(var idx=bestNodes.length-1;idx>=0;idx--){
+              var txt=String(bestNodes[idx].innerText||bestNodes[idx].textContent||'').trim();
+              if(txt.length>0){
+                latestText=txt;
+                break;
+              }
+            }
+            return JSON.stringify({
+              ok:true,
+              messageCount:bestNodes.length,
+              latestMessageText:latestText,
+              isStreaming:streaming
+            });
+          }catch(e){
+            return JSON.stringify({ok:false,error:String(e)});
+          }
+        })(\(payloadJSON))
+        """
+    }
+
+    private static func parseJSONResult(fromCdpPayload payload: String) -> [String: Any]? {
+        guard let rawString = DualTargetCdpBridge.extractRuntimeEvaluateStringValue(fromCdpPayload: payload),
+              let data = rawString.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        return dict
+    }
+
+    private static func encodeJSON(_ object: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let string = String(data: data, encoding: .utf8)
+        else {
+            return "{}"
+        }
+        return string
     }
 }
 

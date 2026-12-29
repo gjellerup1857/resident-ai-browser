@@ -180,6 +180,8 @@ void *g_relaunch_callback_context = nullptr;
 
 std::mutex g_accept_languages_mutex;
 std::string g_accept_languages;
+std::string g_accept_language_header;
+std::string g_primary_locale;
 std::atomic<int32_t> g_default_font_size_pt{16};
 std::atomic<int32_t> g_minimum_font_size_pt{0};
 std::atomic<bool> g_hardware_acceleration_enabled{true};
@@ -298,6 +300,7 @@ bool is_allowed_browser_pref_key(const char *key) noexcept {
         "autofill.profile_enabled",
         "autofill.credit_card_enabled",
         "intl.accept_languages",
+        "intl.selected_languages",
     };
     for (const char *allowed : kExactAllowedKeys) {
         if (std::strcmp(key, allowed) == 0) {
@@ -468,18 +471,149 @@ bool url_has_http_or_https_scheme(const std::string &value) noexcept {
 }
 #endif
 
+// Sanitizes an Accept-Language CSV into pure comma-delimited BCP-47 language codes
+// suitable for Chromium `CefSettings.accept_language_list`, `intl.accept_languages`,
+// and `intl.selected_languages` (strips whitespace and `;q=...` HTTP quality weights).
 std::string sanitize_accept_languages_csv(const char *languages_csv) {
     if (languages_csv == nullptr) {
         return {};
     }
-    std::string out;
-    for (const char *p = languages_csv; *p != '\0'; ++p) {
-        const unsigned char c = static_cast<unsigned char>(*p);
-        if (std::isspace(c) == 0) {
-            out.push_back(static_cast<char>(c));
+    std::vector<std::string> tags;
+    std::unordered_set<std::string> seen_lower;
+    const char *p = languages_csv;
+    while (*p != '\0') {
+        while (*p == ',' || std::isspace(static_cast<unsigned char>(*p)) != 0) {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *start = p;
+        while (*p != '\0' && *p != ',') {
+            ++p;
+        }
+        std::string token(start, static_cast<size_t>(p - start));
+        // Strip `;q=...` parameter suffix if caller passed an RFC 9110 header value.
+        const size_t semi = token.find(';');
+        if (semi != std::string::npos) {
+            token.erase(semi);
+        }
+        // Normalize underscores (`zh_TW`) to hyphens (`zh-TW`) and drop whitespace/invalid chars.
+        std::string cleaned;
+        cleaned.reserve(token.size());
+        for (char ch : token) {
+            const unsigned char uc = static_cast<unsigned char>(ch);
+            if (std::isspace(uc) != 0) {
+                continue;
+            }
+            if (ch == '_') {
+                cleaned.push_back('-');
+            } else if (std::isalnum(uc) != 0 || ch == '-') {
+                cleaned.push_back(ch);
+            }
+        }
+        if (cleaned.size() < 2 || cleaned.size() > 35
+            || std::isalpha(static_cast<unsigned char>(cleaned.front())) == 0) {
+            continue;
+        }
+        std::string lowered = cleaned;
+        for (char &ch : lowered) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (seen_lower.insert(lowered).second) {
+            tags.push_back(std::move(cleaned));
+            if (tags.size() >= 12) {
+                break;
+            }
         }
     }
+
+    std::string out;
+    for (size_t i = 0; i < tags.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out += tags[i];
+    }
     return out;
+}
+
+std::string resolve_primary_cef_locale(const std::string &clean_codes_csv) {
+    if (clean_codes_csv.empty()) {
+        return {};
+    }
+    const size_t comma = clean_codes_csv.find(',');
+    const std::string first =
+        (comma == std::string::npos) ? clean_codes_csv : clean_codes_csv.substr(0, comma);
+    if (first.empty()) {
+        return {};
+    }
+    std::string lowered = first;
+    for (char &ch : lowered) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (lowered == "zh-tw" || lowered == "zh-hant" || lowered == "zh-hant-tw"
+        || lowered == "zh-hk" || lowered == "zh-mo") {
+        return "zh-TW";
+    }
+    if (lowered == "zh-cn" || lowered == "zh-hans" || lowered == "zh-hans-cn"
+        || lowered == "zh-sg" || lowered == "zh") {
+        return "zh-CN";
+    }
+    if (lowered == "ja" || lowered == "ja-jp") {
+        return "ja";
+    }
+    if (lowered == "ko" || lowered == "ko-kr") {
+        return "ko";
+    }
+    if (lowered == "en-gb") {
+        return "en-GB";
+    }
+    if (lowered == "en" || lowered == "en-us") {
+        return "en-US";
+    }
+    return first;
+}
+
+std::string format_http_accept_language_header(const std::string &clean_codes_csv) {
+    if (clean_codes_csv.empty()) {
+        return {};
+    }
+    std::string out;
+    size_t start = 0;
+    size_t index = 0;
+    while (start < clean_codes_csv.size()) {
+        const size_t comma = clean_codes_csv.find(',', start);
+        const std::string tag = (comma == std::string::npos)
+            ? clean_codes_csv.substr(start)
+            : clean_codes_csv.substr(start, comma - start);
+        if (!tag.empty()) {
+            if (!out.empty()) {
+                out.push_back(',');
+            }
+            out += tag;
+            if (index > 0) {
+                const int tenths = (index < 9) ? static_cast<int>(10 - index) : 1;
+                out += ";q=0.";
+                out.push_back(static_cast<char>('0' + tenths));
+            }
+            ++index;
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return out;
+}
+
+void store_accept_languages_globals(const std::string &clean_codes_csv) {
+    const std::string primary = resolve_primary_cef_locale(clean_codes_csv);
+    const std::string header = format_http_accept_language_header(clean_codes_csv);
+    std::lock_guard<std::mutex> lock(g_accept_languages_mutex);
+    g_accept_languages = clean_codes_csv;
+    g_accept_language_header = header;
+    g_primary_locale = primary;
 }
 
 #if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
@@ -4720,6 +4854,16 @@ public:
             return;
         }
         command_line->AppendSwitch("use-mock-keychain");
+        {
+            std::string primary_locale;
+            {
+                std::lock_guard<std::mutex> lock(g_accept_languages_mutex);
+                primary_locale = g_primary_locale;
+            }
+            if (!primary_locale.empty() && !command_line->HasSwitch("lang")) {
+                command_line->AppendSwitchWithValue("lang", primary_locale);
+            }
+        }
         if (!g_hardware_acceleration_enabled.load(std::memory_order_acquire)) {
             command_line->AppendSwitch("disable-gpu");
             command_line->AppendSwitch("disable-gpu-compositing");
@@ -4898,6 +5042,16 @@ public:
         }
         if (decision.redirect_url[0] != '\0') {
             request->SetURL(decision.redirect_url);
+        }
+        if (url_has_http_or_https_scheme(request_url)) {
+            std::string accept_header;
+            {
+                std::lock_guard<std::mutex> lock(g_accept_languages_mutex);
+                accept_header = g_accept_language_header;
+            }
+            if (!accept_header.empty()) {
+                request->SetHeaderByName("Accept-Language", accept_header, true);
+            }
         }
         return RV_CONTINUE;
     }
@@ -5600,13 +5754,21 @@ void apply_accept_languages_to_context_on_ui(
     if (context == nullptr) {
         return;
     }
-    if (!context->CanSetPreference("intl.accept_languages")) {
-        return;
+    const std::string effective = languages_csv.empty() ? "en-US,en" : languages_csv;
+    // Update both Chromium Chrome-runtime `intl.selected_languages` and `intl.accept_languages`
+    // so persisted `Default/Preferences`, `navigator.languages`, and HTTP requests stay in sync.
+    if (context->CanSetPreference("intl.selected_languages")) {
+        CefRefPtr<CefValue> selected = CefValue::Create();
+        selected->SetString(effective);
+        CefString selected_error;
+        (void)context->SetPreference("intl.selected_languages", selected, selected_error);
     }
-    CefRefPtr<CefValue> value = CefValue::Create();
-    value->SetString(languages_csv.empty() ? "en-US,en" : languages_csv);
-    CefString error;
-    (void)context->SetPreference("intl.accept_languages", value, error);
+    if (context->CanSetPreference("intl.accept_languages")) {
+        CefRefPtr<CefValue> value = CefValue::Create();
+        value->SetString(effective);
+        CefString error;
+        (void)context->SetPreference("intl.accept_languages", value, error);
+    }
 }
 
 /// Dedicated lightweight CEF client for genuine `window.open` / OAuth popups (such as Google Sign-In
@@ -7379,6 +7541,9 @@ bool prism_cef_runtime_initialize(const char *cache_path) {
         std::lock_guard<std::mutex> lang_lock(g_accept_languages_mutex);
         if (!g_accept_languages.empty()) {
             CefString(&settings.accept_language_list).FromString(g_accept_languages);
+        }
+        if (!g_primary_locale.empty()) {
+            CefString(&settings.locale).FromString(g_primary_locale);
         }
     }
 
@@ -9396,10 +9561,7 @@ void prism_cef_runtime_clear_browsing_data_since(
 
 void prism_cef_runtime_set_accept_languages(const char *languages_csv) {
     const std::string sanitized = sanitize_accept_languages_csv(languages_csv);
-    {
-        std::lock_guard<std::mutex> lock(g_accept_languages_mutex);
-        g_accept_languages = sanitized;
-    }
+    store_accept_languages_globals(sanitized);
 
 #if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
     if (!g_runtime_initialized.load(std::memory_order_acquire)
@@ -9424,6 +9586,34 @@ void prism_cef_runtime_set_accept_languages(const char *languages_csv) {
         prism_cef_live::apply_accept_languages_to_context_on_ui(incognito_ctx, sanitized);
     });
 #endif
+}
+
+size_t prism_cef_runtime_copy_accept_languages(char *out_buffer, size_t buffer_len) {
+    std::string copy;
+    {
+        std::lock_guard<std::mutex> lock(g_accept_languages_mutex);
+        copy = g_accept_languages;
+    }
+    if (out_buffer != nullptr && buffer_len > 0) {
+        const size_t n = std::min(copy.size(), buffer_len - 1);
+        std::memcpy(out_buffer, copy.data(), n);
+        out_buffer[n] = '\0';
+    }
+    return copy.size();
+}
+
+size_t prism_cef_runtime_copy_primary_locale(char *out_buffer, size_t buffer_len) {
+    std::string copy;
+    {
+        std::lock_guard<std::mutex> lock(g_accept_languages_mutex);
+        copy = g_primary_locale;
+    }
+    if (out_buffer != nullptr && buffer_len > 0) {
+        const size_t n = std::min(copy.size(), buffer_len - 1);
+        std::memcpy(out_buffer, copy.data(), n);
+        out_buffer[n] = '\0';
+    }
+    return copy.size();
 }
 
 void prism_cef_runtime_set_font_sizes(int32_t default_font_size_pt, int32_t minimum_font_size_pt) {
@@ -10468,10 +10658,10 @@ static bool set_staged_pref_and_dispatch(const char *key, StagedPrefValue val) {
         g_staged_prefs[key_str] = val;
     }
 
-    if (key_str == "intl.accept_languages" && val.kind == StagedPrefValue::Kind::String) {
+    if ((key_str == "intl.accept_languages" || key_str == "intl.selected_languages")
+        && val.kind == StagedPrefValue::Kind::String) {
         const std::string sanitized = sanitize_accept_languages_csv(val.str_val.c_str());
-        std::lock_guard<std::mutex> lock(g_accept_languages_mutex);
-        g_accept_languages = sanitized;
+        store_accept_languages_globals(sanitized);
     }
 
 #if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF

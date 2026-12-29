@@ -533,8 +533,17 @@ void prism_cef_host_get_source(
 /// Clears global (and active incognito) CEF cookies and/or HTTP cache when live CEF is initialized.
 void prism_cef_runtime_clear_browsing_data(bool clear_cookies, bool clear_cache);
 
-/// Sets the comma-delimited Accept-Language list applied to CEF settings and active request contexts.
+/// Sets the comma-delimited Accept-Language list applied to CEF settings, `--lang`, HTTP
+/// `Accept-Language` headers, and active Chromium request contexts (`intl.accept_languages`
+/// and `intl.selected_languages`). Any `;q=...` quality weights are stripped automatically for CEF.
 void prism_cef_runtime_set_accept_languages(const char * _Nullable languages_csv);
+
+/// Copies the sanitized comma-delimited Accept-Language code list currently configured on CEF.
+size_t prism_cef_runtime_copy_accept_languages(char * _Nullable out_buffer, size_t buffer_len);
+
+/// Copies the resolved primary Chromium locale (e.g. `zh-TW`, `zh-CN`, `ja`, `en-US`) derived
+/// from the active Accept-Language list for `CefSettings.locale` and `--lang`.
+size_t prism_cef_runtime_copy_primary_locale(char * _Nullable out_buffer, size_t buffer_len);
 
 /// Sets the default and minimum webpage font sizes (in CSS px/pt) applied to new and active CEF contexts.
 void prism_cef_runtime_set_font_sizes(int32_t default_font_size_pt, int32_t minimum_font_size_pt);

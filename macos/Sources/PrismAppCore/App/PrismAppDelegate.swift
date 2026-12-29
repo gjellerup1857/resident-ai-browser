@@ -260,8 +260,9 @@ public final class PrismAppDelegate: NSObject, NSApplicationDelegate, BrowserMen
         let isRunningUnderTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || NSClassFromString("XCTestCase") != nil
 
-        // Register enabled Chrome extensions & hardware acceleration BEFORE `prism_cef_runtime_initialize`
-        // so CEF `--load-extension` and GPU flags take effect from process startup.
+        // Register enabled Chrome extensions, preferred locale/Accept-Language, & hardware
+        // acceleration BEFORE `prism_cef_runtime_initialize` so CEF `--lang`, `settings.locale`,
+        // `settings.accept_language_list`, `--load-extension`, and GPU flags take effect at startup.
         if !isRunningUnderTests {
             applyNativeDockIconIfAvailable()
             let startupPrefs = BrowserPreferencesStore(userDefaults: .standard)
@@ -270,6 +271,13 @@ public final class PrismAppDelegate: NSObject, NSApplicationDelegate, BrowserMen
                 default: true
             )
             prism_cef_runtime_set_hardware_acceleration_enabled(hwAccelEnabled)
+            let startupAcceptLanguages = LanguageDownloadAutofillApplier.buildNormalizedAcceptLanguageCSV(
+                interfaceLanguage: startupPrefs.loadInterfaceDisplayLanguage(),
+                preferredLanguages: startupPrefs.loadPreferredLanguages()
+            )
+            startupAcceptLanguages.withCString { cLanguages in
+                prism_cef_runtime_set_accept_languages(cLanguages)
+            }
             ChromeExtensionManager.shared.syncWithCefBridge()
             ChromeExtensionManager.shared.startObservingCefStoreCallbacks()
         }
@@ -309,7 +317,10 @@ public final class PrismAppDelegate: NSObject, NSApplicationDelegate, BrowserMen
             if !isRunningUnderTests {
                 prefs.loadThemeMode().applyToApplication()
             }
-            let acceptLanguagesCSV = prefs.loadPreferredLanguages().joined(separator: ",")
+            let acceptLanguagesCSV = LanguageDownloadAutofillApplier.buildNormalizedAcceptLanguageCSV(
+                interfaceLanguage: prefs.loadInterfaceDisplayLanguage(),
+                preferredLanguages: prefs.loadPreferredLanguages()
+            )
             acceptLanguagesCSV.withCString { cLanguages in
                 prism_cef_runtime_set_accept_languages(cLanguages)
             }

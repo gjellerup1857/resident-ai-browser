@@ -9,7 +9,7 @@ Project Prism pairs a **pure-Rust core (`prism-core`)** with a **native Swift 6 
 ## Key Capabilities
 
 ### Native macOS Browser Shell (Swift 6 + AppKit + CEF 156/158+)
-- **Zero Electron / WebView Chrome**: Pure native AppKit windowing, Brave-style tab strip, unified toolbar (with automatic omnibox focus release and live URL sync across tab switches, bookmarks, and navigations), overflow menu, bookmarks bar (with folder popovers, drag-and-drop reordering, cross-origin favicon pollution guards, and native hover tooltips), find bar, and page context menus.
+- **Zero Electron / WebView Chrome**: Pure native AppKit windowing, Brave-style tab strip, unified toolbar (with automatic omnibox focus release and live URL sync across tab switches, bookmarks, and navigations), overflow menu, bookmarks bar (with folder popovers, drag-and-drop reordering, cross-origin favicon pollution guards, and native hover tooltips), find bar, page context menus, and synchronized Chromium locale (`--lang`, `CefSettings.locale`, `intl.selected_languages`, `intl.accept_languages`, and HTTP `Accept-Language`) matching the user's browser language preference.
 - **MP4 / H.264 / AAC / HEVC Media Playback**: Optional pinned CEF 158 (`--proprietary-codecs`) build with SHA-256 verification for full HTML5 MP4 video and audio playback alongside standard open-codec CEF 156.
 - **Full Chrome Extensions (MV2 & MV3)**:
   - Direct installation from the **Chrome Web Store** (streaming CRX2/CRX3 download with Zip-Slip & symlink validation, deterministic CRX public-key extraction, and live store button/banner status sync without reloading).
@@ -22,7 +22,7 @@ Project Prism pairs a **pure-Rust core (`prism-core`)** with a **native Swift 6 
 ### Resident AI, Side Panel & Multi-AI Orchestration
 - **Toggleable 44px Native Side Panel Rail**: Independent CEF `WebContents` (`@sidepanel`) with collapse/expand state preservation, physical teardown on close, and dual-fullscreen auto-hide.
 - **Ora AI Native Sidebar**: Built-in AI assistant supporting OpenRouter `:free` automatic `100ms` circuit-breaker failover, multi-provider BYOK (OpenRouter, OpenAI, Anthropic, Gemini, custom OpenAI-compatible endpoints), Zero-Data-Retention (ZDR) gating, cross-tab AI Reader with `[Source N]` citations, and local privacy-filtered browsing memory.
-- **Watch-Me-Once Workflow Recorder & Multi-AI Tab Relay**: Record real browser interactions into bounded `prism-dsl` workflows, expose them as Web-to-MCP tools, or orchestrate Ping-Pong / Round-Robin / Moderator conversations directly across open web AI tabs (ChatGPT, Gemini, Claude, DeepSeek, or custom recorded sites) with prompt-injection boundaries and an instant Kill Switch.
+- **Watch-Me-Once Workflow Recorder & Multi-AI Tab Relay**: Record real browser interactions into bounded `prism-dsl` workflows, expose them as Web-to-MCP tools, or orchestrate live Ping-Pong / Round-Robin / Moderator conversations directly across open web AI tabs (ChatGPT, Gemini, Claude, DeepSeek, or custom recorded sites) using Shadow-DOM-aware live CDP composer/send/streaming adapters, prompt-injection boundaries, and an instant Kill Switch.
 
 ### Local & Remote MCP Server (16 Tools + Cloudflare Workers Fixed-URL Relay)
 - **6 Contract-Defined Core Tools** (`contracts/mcp/prism-mcp.schema.json`): `prism_list_targets`, `prism_read_page` (async live CDP `Accessibility.getFullAXTree` + sparse-SPA DOM outline + structured Reader Markdown), `prism_act` (live DOM element resolution via `backendDOMNodeId` / non-invasive `window.__prismNodeMap` for accurate `click` coordinates, `type` input focus, `<select>` option selection with `input`/`change` events, and real CDP `Input.dispatchKeyEvent`), `prism_sidepanel_control`, `prism_shields_control`, and `prism_run_dsl`.
@@ -57,7 +57,7 @@ resident-ai-browser/
 │   ├── Sources/                       # PrismApp, PrismAppCore, PrismCoreService, PrismSecurity, UniFFI bindings
 │   ├── Packaging/                     # AppIcon, Hardened Runtime entitlements & Sparkle 2 appcast.xml
 │   ├── scripts/                       # build-xcframework.sh, download-cef.sh, bundle-app.sh, sign-and-notarize.sh
-│   └── Tests/                         # Swift Testing suites (48 suites / 385 tests)
+│   └── Tests/                         # Swift Testing suites (49 suites / 388 tests)
 ├── relay/
 │   └── cloudflare-worker/             # Cloudflare Worker + SQLite Durable Object WebSocket relay for Remote MCP
 ├── docs/                              # Technical specifications (Remote MCP Gateway & Multi-AI Relay)

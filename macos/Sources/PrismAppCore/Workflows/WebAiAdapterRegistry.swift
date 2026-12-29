@@ -88,11 +88,15 @@ public final class WebAiAdapterRegistry: ObservableObject {
             ],
             sendButtonSelectors: [
                 "button.send-button",
+                "button.submit",
+                "button[aria-label*='Send message']",
                 "button[aria-label*='Send']",
                 "button[aria-label*='傳送']",
+                "button[aria-label*='提交']",
                 "button[aria-label*='送出']",
             ],
             streamingIndicatorSelectors: [
+                "button[aria-label*='Stop response']",
                 "button[aria-label*='Stop']",
                 "button[aria-label*='停止']",
                 "mat-progress-bar",
@@ -100,7 +104,9 @@ public final class WebAiAdapterRegistry: ObservableObject {
             ],
             responseContainerSelectors: [
                 "model-response message-content",
+                "model-response .markdown",
                 "message-content .markdown",
+                "message-content",
                 ".model-response-text",
                 "article",
             ],
@@ -112,24 +118,31 @@ public final class WebAiAdapterRegistry: ObservableObject {
             displayName: "ChatGPT 網頁版",
             hostPatterns: ["chatgpt.com", "chat.openai.com"],
             inputSelectors: [
+                "div#prompt-textarea[contenteditable='true']",
                 "#prompt-textarea",
-                "div[contenteditable='true'][id='prompt-textarea']",
+                "div.ProseMirror[contenteditable='true']",
+                "textarea[name='prompt-textarea']",
                 "textarea[data-id='root']",
                 "div[role='textbox'][contenteditable='true']",
             ],
             sendButtonSelectors: [
+                "button#composer-submit-button",
                 "button[data-testid='send-button']",
                 "button[aria-label*='Send prompt']",
+                "button[aria-label*='Send']",
                 "button[aria-label*='傳送']",
+                "button[type='submit']",
             ],
             streamingIndicatorSelectors: [
                 "button[data-testid='stop-button']",
+                "button[aria-label*='Stop streaming']",
                 "button[aria-label*='Stop generating']",
                 "button[aria-label*='停止']",
             ],
             responseContainerSelectors: [
                 "[data-message-author-role='assistant'] .markdown",
                 "[data-message-author-role='assistant']",
+                "article[data-testid^='conversation-turn-'] [data-message-author-role='assistant']",
                 "article[data-testid^='conversation-turn-'] .markdown",
             ],
             submitWithEnterKey: true
