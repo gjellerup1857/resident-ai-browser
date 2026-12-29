@@ -74,6 +74,10 @@ public final class TabManager: HibernationTabSource {
     public private(set) var tabs: [TabItem] = []
     public private(set) var selectedTabID: UUID?
     public private(set) var closedTabsStack: [ClosedTabRecord] = []
+    public private(set) var tabGroups: [TabGroup] = []
+    /// Canonical origins (`scheme://host[:port]`) muted at the site level across all matching tabs.
+    public private(set) var mutedOrigins: Set<String> = []
+    private var nextTabGroupColorIndex: Int = 0
 
     /// Cumulative blocked ad/tracker counts per canonical site origin within this window.
     public private(set) var siteBlockedCounts: [String: Int] = [:]
@@ -100,6 +104,36 @@ public final class TabManager: HibernationTabSource {
 
     public var canReopenClosedTab: Bool {
         !closedTabsStack.isEmpty
+    }
+
+    /// Number of currently pinned tabs kept contiguously at the leading edge of `tabs`.
+    public var pinnedTabCount: Int {
+        tabs.prefix(while: \.isPinned).count
+    }
+
+    /// Returns `true` when at least two open tabs resolve to the same normalized URL.
+    public var hasDuplicateTabs: Bool {
+        var seen: Set<String> = []
+        for tab in tabs {
+            let key = Self.deduplicationKey(for: tab.url)
+            if !seen.insert(key).inserted {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Looks up the owning `TabGroup` for `tab`, if any.
+    public func group(for tab: TabItem) -> TabGroup? {
+        guard let gid = tab.groupID else { return nil }
+        return tabGroups.first { $0.id == gid }
+    }
+
+    /// Returns `true` if `tab`'s current site origin is muted at the site level.
+    public func isSiteMuted(for tab: TabItem) -> Bool {
+        let origin = tab.currentOrigin
+        guard !origin.isEmpty, origin != AddressBarInputResolver.blankURL else { return false }
+        return mutedOrigins.contains(origin)
     }
 
     /// Recently closed tabs ordered newest-first for display in the Brave overflow menu History submenu.
@@ -199,6 +233,10 @@ public final class TabManager: HibernationTabSource {
         )
         tab.onStateUpdated = { [weak self] updated in
             guard let self else { return }
+            let origin = updated.currentOrigin
+            if self.mutedOrigins.contains(origin), !updated.isAudioMuted {
+                updated.setAudioMuted(true)
+            }
             self.delegate?.tabManager(self, didUpdateTab: updated)
         }
         tab.onSiteBlockedHit = { [weak self] _, origin, delta in
@@ -214,8 +252,13 @@ public final class TabManager: HibernationTabSource {
             self.handlePopupRequest(from: sourceTab, targetURL: targetURL)
         }
 
+        if mutedOrigins.contains(tab.currentOrigin) {
+            tab.setAudioMuted(true)
+        }
+
         if let insertionIndex {
-            let clampedIndex = min(max(insertionIndex, 0), tabs.count)
+            let minUnpinned = pinnedTabCount
+            let clampedIndex = min(max(insertionIndex, minUnpinned), tabs.count)
             tabs.insert(tab, at: clampedIndex)
         } else {
             tabs.append(tab)
@@ -314,7 +357,7 @@ public final class TabManager: HibernationTabSource {
         return selectTab(id: tabs[prevIndex].id)
     }
 
-    /// Reorders tabs in place (e.g., from `TabStripView` drag-to-reorder).
+    /// Reorders tabs in place (e.g., from `TabStripView` drag-to-reorder), preserving the pinned cluster boundary.
     @discardableResult
     public func moveTab(from sourceIndex: Int, to destinationIndex: Int) -> Bool {
         guard tabs.indices.contains(sourceIndex),
@@ -323,10 +366,298 @@ public final class TabManager: HibernationTabSource {
         else {
             return false
         }
+        let sourceTab = tabs[sourceIndex]
+        let pinnedCount = pinnedTabCount
+        let clampedDestination: Int
+        if sourceTab.isPinned {
+            clampedDestination = min(max(destinationIndex, 0), max(0, pinnedCount - 1))
+        } else {
+            clampedDestination = min(max(destinationIndex, pinnedCount), tabs.count - 1)
+        }
+        guard clampedDestination != sourceIndex else { return false }
         let moved = tabs.remove(at: sourceIndex)
-        tabs.insert(moved, at: destinationIndex)
+        tabs.insert(moved, at: clampedDestination)
         delegate?.tabManager(self, didReorderTabs: tabs)
         return true
+    }
+
+    // MARK: - Brave-Grade Tab Context Actions (Pin, Mute, Groups, Duplicate, Bulk Close)
+
+    /// Opens a new tab directly to the right of `tabID` (or right after the pinned cluster if `tabID` is pinned).
+    @discardableResult
+    public func insertTabToRight(
+        of tabID: UUID,
+        url: String = AddressBarInputResolver.defaultHomeURL,
+        select: Bool = true
+    ) -> TabItem {
+        let insertionIndex: Int?
+        if let idx = tabs.firstIndex(where: { $0.id == tabID }) {
+            insertionIndex = tabs[idx].isPinned ? pinnedTabCount : (idx + 1)
+        } else {
+            insertionIndex = nil
+        }
+        return createTab(url: url, select: select, atIndex: insertionIndex)
+    }
+
+    /// Reloads any specific tab by ID (waking it first if hibernated), without requiring it to be active.
+    @discardableResult
+    public func reloadTab(id: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+        if tab.isHibernated {
+            _ = tab.wakeIfNeeded(using: hibernationCoordinator)
+        }
+        return tab.reload(coreService: coreService)
+    }
+
+    /// Duplicates `id` immediately to its right, preserving its URL, group assignment, and mute state.
+    @discardableResult
+    public func duplicateTab(id: UUID) -> TabItem? {
+        guard let sourceIdx = tabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let source = tabs[sourceIdx]
+        let targetIndex = source.isPinned ? pinnedTabCount : (sourceIdx + 1)
+        let copy = createTab(url: source.url, select: true, atIndex: targetIndex)
+        if let groupID = source.groupID {
+            copy.setGroupID(groupID)
+        }
+        if source.isAudioMuted {
+            copy.setAudioMuted(true)
+        }
+        if !source.title.isEmpty && source.title != copy.title {
+            copy.updateTitle(source.title)
+        }
+        return copy
+    }
+
+    /// Pins or unpins a tab, automatically keeping all pinned tabs contiguously at the leading edge.
+    @discardableResult
+    public func setTabPinned(_ pinned: Bool, id: UUID) -> Bool {
+        guard let currentIndex = tabs.firstIndex(where: { $0.id == id }) else { return false }
+        let tab = tabs[currentIndex]
+        guard tab.isPinned != pinned else { return true }
+
+        let targetIndex: Int
+        if pinned {
+            // Place at the end of the leading pinned cluster.
+            let existingPinned = tabs.prefix(while: \.isPinned).count
+            targetIndex = existingPinned
+            tab.setPinned(true)
+            // Pinned tabs are kept compact outside tab groups (matching Brave/Chrome).
+            if tab.groupID != nil {
+                tab.setGroupID(nil)
+                pruneEmptyTabGroups()
+            }
+        } else {
+            // Unpin: place right after the remaining pinned tabs.
+            tab.setPinned(false)
+            let remainingPinned = tabs.filter(\.isPinned).count
+            targetIndex = remainingPinned
+        }
+
+        let removed = tabs.remove(at: currentIndex)
+        let boundedTarget = min(max(targetIndex, 0), tabs.count)
+        tabs.insert(removed, at: boundedTarget)
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        delegate?.tabManager(self, didUpdateTab: removed)
+        return true
+    }
+
+    /// Toggles pinned state for `id` and returns the new `isPinned` value.
+    @discardableResult
+    public func togglePinTab(id: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+        let next = !tab.isPinned
+        _ = setTabPinned(next, id: id)
+        return next
+    }
+
+    /// Toggles audio mute on a single tab and returns the new `isAudioMuted` value.
+    @discardableResult
+    public func toggleMuteTab(id: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+        let next = !tab.isAudioMuted
+        tab.setAudioMuted(next)
+        return next
+    }
+
+    /// Toggles site-wide audio muting for `tabID`'s canonical origin across all open and future tabs.
+    /// Returns the new site-muted state (`true` = muted, `false` = unmuted).
+    @discardableResult
+    public func toggleMuteSite(forTabID id: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+        let origin = tab.currentOrigin
+        guard !origin.isEmpty, origin != AddressBarInputResolver.blankURL else {
+            return toggleMuteTab(id: id)
+        }
+        let willMute: Bool
+        if mutedOrigins.contains(origin) {
+            mutedOrigins.remove(origin)
+            willMute = false
+        } else {
+            mutedOrigins.insert(origin)
+            willMute = true
+        }
+        for candidate in tabs where candidate.currentOrigin == origin {
+            candidate.setAudioMuted(willMute)
+        }
+        return willMute
+    }
+
+    /// Creates a new named color-coded tab group and assigns `tabID` to it.
+    @discardableResult
+    public func createTabGroup(
+        name: String? = nil,
+        color: TabGroupColor? = nil,
+        withTabID tabID: UUID
+    ) -> TabGroup? {
+        guard let tab = tabs.first(where: { $0.id == tabID }) else { return nil }
+        if tab.isPinned {
+            _ = setTabPinned(false, id: tabID)
+        }
+        let palette = TabGroupColor.allCases
+        let chosenColor = color ?? palette[nextTabGroupColorIndex % palette.count]
+        nextTabGroupColorIndex += 1
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = trimmedName.isEmpty ? "群組 \(tabGroups.count + 1)" : trimmedName
+        let group = TabGroup(name: resolvedName, color: chosenColor)
+        tabGroups.append(group)
+        tab.setGroupID(group.id)
+        pruneEmptyTabGroups()
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        return group
+    }
+
+    /// Adds `tabID` to an existing `TabGroup`.
+    @discardableResult
+    public func addTab(_ tabID: UUID, toGroup groupID: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == tabID }),
+              tabGroups.contains(where: { $0.id == groupID })
+        else {
+            return false
+        }
+        if tab.isPinned {
+            _ = setTabPinned(false, id: tabID)
+        }
+        tab.setGroupID(groupID)
+        pruneEmptyTabGroups()
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        return true
+    }
+
+    /// Removes `tabID` from its current `TabGroup`, pruning the group if empty.
+    @discardableResult
+    public func removeTabFromGroup(_ tabID: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == tabID }), tab.groupID != nil else {
+            return false
+        }
+        tab.setGroupID(nil)
+        pruneEmptyTabGroups()
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        return true
+    }
+
+    /// Renames or recolors an existing `TabGroup` and refreshes member tab cards.
+    @discardableResult
+    public func renameTabGroup(id groupID: UUID, name: String, color: TabGroupColor? = nil) -> Bool {
+        guard let idx = tabGroups.firstIndex(where: { $0.id == groupID }) else { return false }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            tabGroups[idx].name = trimmed
+        }
+        if let color {
+            tabGroups[idx].color = color
+        }
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        return true
+    }
+
+    /// Closes all duplicate tabs sharing the same normalized URL, keeping `keepingTabID` (if provided)
+    /// and pinned tabs in preference to later duplicates. Returns the number of closed tabs.
+    @discardableResult
+    public func closeDuplicateTabs(keepingTabID: UUID? = nil) -> Int {
+        var keptKeyByURL: [String: UUID] = [:]
+        // Prioritize the explicitly kept tab and pinned tabs first.
+        if let keepingTabID, let kept = tabs.first(where: { $0.id == keepingTabID }) {
+            keptKeyByURL[Self.deduplicationKey(for: kept.url)] = kept.id
+        }
+        for tab in tabs where tab.isPinned {
+            let key = Self.deduplicationKey(for: tab.url)
+            if keptKeyByURL[key] == nil {
+                keptKeyByURL[key] = tab.id
+            }
+        }
+        var toClose: [UUID] = []
+        for tab in tabs {
+            let key = Self.deduplicationKey(for: tab.url)
+            if let keptID = keptKeyByURL[key] {
+                if keptID != tab.id && !tab.isPinned {
+                    toClose.append(tab.id)
+                }
+            } else {
+                keptKeyByURL[key] = tab.id
+            }
+        }
+        var closedCount = 0
+        for id in toClose {
+            if closeTab(id: id) {
+                closedCount += 1
+            }
+        }
+        return closedCount
+    }
+
+    /// Returns whether there is at least one unpinned tab other than `keepingTabID` that can be closed.
+    public func hasOtherClosableTabs(keepingTabID: UUID) -> Bool {
+        tabs.contains { $0.id != keepingTabID && !$0.isPinned }
+    }
+
+    /// Closes all unpinned tabs other than `keepingTabID` (protecting pinned tabs like Brave/Chrome).
+    @discardableResult
+    public func closeOtherTabs(keepingTabID: UUID) -> Int {
+        guard tabs.contains(where: { $0.id == keepingTabID }) else { return 0 }
+        let toClose = tabs.filter { $0.id != keepingTabID && !$0.isPinned }.map(\.id)
+        var closedCount = 0
+        for id in toClose {
+            if closeTab(id: id) {
+                closedCount += 1
+            }
+        }
+        return closedCount
+    }
+
+    /// Returns whether there is at least one unpinned tab positioned to the right of `tabID`.
+    public func hasClosableTabsToRight(ofTabID tabID: UUID) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }), idx + 1 < tabs.count else {
+            return false
+        }
+        return tabs[(idx + 1)...].contains { !$0.isPinned }
+    }
+
+    /// Closes all unpinned tabs positioned to the right of `tabID`.
+    @discardableResult
+    public func closeTabsToRight(ofTabID tabID: UUID) -> Int {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }), idx + 1 < tabs.count else {
+            return 0
+        }
+        let toClose = tabs[(idx + 1)...].filter { !$0.isPinned }.map(\.id)
+        var closedCount = 0
+        for id in toClose {
+            if closeTab(id: id) {
+                closedCount += 1
+            }
+        }
+        return closedCount
+    }
+
+    private func pruneEmptyTabGroups() {
+        let activeGroupIDs = Set(tabs.compactMap(\.groupID))
+        tabGroups.removeAll { !activeGroupIDs.contains($0.id) }
+    }
+
+    private static func deduplicationKey(for rawURL: String) -> String {
+        if let safe = MigrationURLSanitizer.sanitize(rawURL) {
+            return MigrationURLSanitizer.normalizedKey(for: safe)
+        }
+        return rawURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// Closes a tab, records it in `closedTabsStack` for `⌘⇧T` restore, tears down its isolated
@@ -347,6 +678,7 @@ public final class TabManager: HibernationTabSource {
 
         hibernationCoordinator.discardSnapshot(for: id)
         removed.teardown()
+        pruneEmptyTabGroups()
         delegate?.tabManager(self, didCloseTabWithID: id)
 
         if tabs.isEmpty {
@@ -495,14 +827,20 @@ public final class TabManager: HibernationTabSource {
     }
 
     public func snapshot(for tab: TabItem) -> TabStripItemSnapshot {
-        TabStripItemSnapshot(
+        let tabGroup = group(for: tab)
+        return TabStripItemSnapshot(
             id: tab.id,
             title: tab.title,
             isLoading: tab.isLoading,
             blockedCount: tab.blockedCount,
             isSelected: tab.id == selectedTabID,
             faviconURL: tab.faviconURL,
-            isHibernated: tab.isHibernated
+            isHibernated: tab.isHibernated,
+            isPinned: tab.isPinned,
+            isAudioMuted: tab.isAudioMuted,
+            groupID: tabGroup?.id,
+            groupName: tabGroup?.name,
+            groupColor: tabGroup?.color
         )
     }
 

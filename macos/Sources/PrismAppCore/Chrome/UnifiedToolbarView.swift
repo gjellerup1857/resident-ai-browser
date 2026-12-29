@@ -79,8 +79,10 @@ public final class UnifiedToolbarView: NSView, NSTextFieldDelegate {
     private let reloadButton = ToolbarChromeIconButton()
     private let homeButton = ToolbarChromeIconButton()
     private let bookmarkButton = ToolbarChromeIconButton()
+    private var backButtonLeadingConstraint: NSLayoutConstraint?
     private var bookmarkLeadingToReloadConstraint: NSLayoutConstraint?
     private var bookmarkLeadingToHomeConstraint: NSLayoutConstraint?
+    private var isTrafficLightInsetActive = false
 
     private let addressContainer = AddressContainerView()
     private let leadingBadgeStack = NSStackView()
@@ -236,6 +238,21 @@ public final class UnifiedToolbarView: NSView, NSTextFieldDelegate {
 
     public var backButtonFrame: NSRect {
         backButton.frame
+    }
+
+    /// Shifts toolbar navigation buttons right by `TabStripView.trafficLightLeadingInset` (78pt)
+    /// when Vertical Tabs mode hides the top horizontal tab strip so macOS traffic lights never overlap.
+    public func setTrafficLightInsetEnabled(_ enabled: Bool) {
+        guard isTrafficLightInsetActive != enabled else { return }
+        isTrafficLightInsetActive = enabled
+        backButtonLeadingConstraint?.constant = enabled
+            ? TabStripView.trafficLightLeadingInset
+            : Self.leadingEdgeInset
+        needsLayout = true
+    }
+
+    public var isTrafficLightInsetEnabled: Bool {
+        isTrafficLightInsetActive
     }
 
     public override init(frame frameRect: NSRect) {
@@ -557,7 +574,14 @@ public final class UnifiedToolbarView: NSView, NSTextFieldDelegate {
         aiToolboxWidthConstraint = aiWidthConstraint
         workflowRecorderWidthConstraint = recorderWidthConstraint
 
-        // Layer 2 starts cleanly at 10pt from the leading edge (traffic lights belong to Layer 1 TabStripView).
+        let backLeading = backButton.leadingAnchor.constraint(
+            equalTo: leadingAnchor,
+            constant: Self.leadingEdgeInset
+        )
+        backButtonLeadingConstraint = backLeading
+
+        // Layer 2 starts cleanly at 10pt from the leading edge (traffic lights belong to Layer 1 TabStripView
+        // unless Vertical Tabs mode collapses Layer 1, in which case `setTrafficLightInsetEnabled(true)` shifts to 78pt).
         NSLayoutConstraint.activate([
             backgroundEffect.leadingAnchor.constraint(equalTo: leadingAnchor),
             backgroundEffect.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -569,7 +593,7 @@ public final class UnifiedToolbarView: NSView, NSTextFieldDelegate {
             surfaceBackdropView.topAnchor.constraint(equalTo: topAnchor),
             surfaceBackdropView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            backButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.leadingEdgeInset),
+            backLeading,
             backButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             backButton.widthAnchor.constraint(equalToConstant: 26),
             backButton.heightAnchor.constraint(equalToConstant: 26),

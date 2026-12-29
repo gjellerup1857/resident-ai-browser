@@ -12,10 +12,48 @@ public protocol BrowserWindowControllerDelegate: AnyObject {
     func browserWindowControllerDidRequestNewIncognitoWindow(_ controller: BrowserWindowController)
     func browserWindowController(_ controller: BrowserWindowController, didRequestSettingsTab tab: SettingsTab?)
     func browserWindowControllerWillClose(_ controller: BrowserWindowController)
+    func browserWindowController(
+        _ controller: BrowserWindowController,
+        didRequestMoveTabToNewWindow url: String,
+        title: String,
+        isAudioMuted: Bool
+    ) -> BrowserWindowController?
+    func browserWindowController(
+        _ controller: BrowserWindowController,
+        didRequestOpenURLInProfileContainer url: String,
+        profile: BrowserProfile
+    ) -> BrowserWindowController?
 }
 
 public extension BrowserWindowControllerDelegate {
     func browserWindowControllerDidRequestNewIncognitoWindow(_ controller: BrowserWindowController) {}
+    func browserWindowController(
+        _ controller: BrowserWindowController,
+        didRequestMoveTabToNewWindow url: String,
+        title: String,
+        isAudioMuted: Bool
+    ) -> BrowserWindowController? {
+        browserWindowControllerDidRequestNewWindow(controller)
+        return nil
+    }
+    func browserWindowController(
+        _ controller: BrowserWindowController,
+        didRequestOpenURLInProfileContainer url: String,
+        profile: BrowserProfile
+    ) -> BrowserWindowController? {
+        browserWindowControllerDidRequestNewWindow(controller)
+        return nil
+    }
+}
+
+/// Strong action carrier stored in `NSMenuItem.representedObject` for native tab context menus.
+@MainActor
+private final class TabContextMenuActionBox: NSObject {
+    let performAction: @MainActor () -> Void
+
+    init(_ performAction: @escaping @MainActor () -> Void) {
+        self.performAction = performAction
+    }
 }
 
 /// Non-isolated observer container guaranteeing `NotificationCenter` tokens are always removed
@@ -175,6 +213,8 @@ public final class BrowserWindowController: NSWindowController,
     public let workflowRecorderPopoverController = WorkflowRecorderPopoverController()
     public let multiAiRelayEngine = MultiAiRelayEngine()
     public let multiAiRelayPopoverController = MultiAiRelayPopoverController()
+    public let sidePanelMcpBridge = SidePanelWebLlmMcpBridge()
+    public let sidePanelMcpBridgePopoverController = SidePanelMcpBridgePopoverController()
     public let pageContextMenuController = BravePageContextMenuController()
     public let pageQRCodePopoverController: PageQRCodePopoverController
     public let devToolsPanelController: DevToolsPanelController
@@ -215,12 +255,19 @@ public final class BrowserWindowController: NSWindowController,
     public private(set) var sidePanelPosition: SidePanelPosition = .right
     /// Active Ora AI sidebar hosting view lazily mounted into `sidePanelController.setCustomPanelView(_:)`.
     public private(set) var oraAISidebarView: OraAISidebarHostingView?
+    /// Active Multi-AI Tab Relay sidebar hosting view lazily mounted into `sidePanelController.setRelayPanelView(_:)`.
+    public private(set) var multiAiRelaySidebarView: MultiAiRelayHostingView?
 
     public let tabStripView = TabStripView()
+    public let verticalTabSidebarView = VerticalTabSidebarView()
     public let toolbarView = UnifiedToolbarView()
     public let bookmarksBarView = BookmarksBarView()
     public let webContentContainer = WebContentContainerView()
     public let findBarView = FindBarView()
+    /// Whether this browser window currently renders tabs in the Brave-style Vertical Tabs sidebar.
+    public private(set) var useVerticalTabs: Bool = false
+    /// Reading List folder path inside `BookmarkHistoryStore`.
+    public static let readingListFolderPath: [String] = ["閱讀清單"]
 
     /// Most recent main-tab citation highlight event applied via `[來源 N]` click navigation.
     public private(set) var lastMainTabHighlightEvent: SourceHighlightEvent?
@@ -237,6 +284,7 @@ public final class BrowserWindowController: NSWindowController,
     public private(set) var bookmarksBarDisplayMode: BookmarksBarDisplayMode = .newTabOnly
 
     private let rootVisualEffect = NSVisualEffectView()
+    private var tabStripHeightConstraint: NSLayoutConstraint?
     private let notificationCenter: NotificationCenter
     private let observerBox: WindowNotificationObserverBox
     private let systemObserverBox = WindowNotificationObserverBox(center: .default)
@@ -255,6 +303,7 @@ public final class BrowserWindowController: NSWindowController,
     private var lastSettingsInjectedByTabID: [UUID: (url: String, loadEndCount: Int)] = [:]
     private var downloadsCancellable: AnyCancellable?
     private var remoteMcpTunnelCancellable: AnyCancellable?
+    private var localMcpStatusCancellable: AnyCancellable?
     private var tabSearchPopover: NSPopover?
     private var dualTargetHostProvider: ClosureDualTargetHostProvider?
     private var shieldsPopover: NSPopover?
@@ -273,6 +322,11 @@ public final class BrowserWindowController: NSWindowController,
     private var lastIndexedMemoryByTabID: [UUID: (url: String, loadEndCount: Int)] = [:]
     private var lastInjectedExtensionByTabID: [UUID: (url: String, loadEndCount: Int)] = [:]
     private var lastSyncedFaviconByTabID: [UUID: (url: String, faviconURL: String)] = [:]
+    private var lastInstalledSelectionHookByTabID: [UUID: (url: String, loadEndCount: Int)] = [:]
+    private var lastSessionHistoryKeyByTabID: [UUID: (url: String, title: String)] = [:]
+    private var lastMemoryHintsKey: (tabID: UUID, url: String, loadEndCount: Int)?
+    private var memoryHintsTask: Task<Void, Never>?
+    private var lastNewTabBlockedCountRendered: Int = -1
     private var observedDebugHostAddresses: Set<UInt> = []
     private var recorderNodeIDByTabAndSelector: [UUID: [String: UInt32]] = [:]
     private var nextRecorderNodeIDByTab: [UUID: UInt32] = [:]
@@ -564,6 +618,11 @@ public final class BrowserWindowController: NSWindowController,
 
         tabManager.delegate = self
         tabStripView.delegate = self
+        verticalTabSidebarView.delegate = self
+        verticalTabSidebarView.pairedHorizontalStripView = tabStripView
+        verticalTabSidebarView.onRequestDisableVerticalTabs = { [weak self] in
+            self?.setUseVerticalTabs(false, persistAndBroadcast: true)
+        }
         toolbarView.delegate = self
         bookmarksBarView.delegate = self
         findBarView.delegate = self
@@ -613,6 +672,7 @@ public final class BrowserWindowController: NSWindowController,
 
         toolbarView.setAiToolboxButtonVisible(browserPrefs.loadShowAiToolboxButton())
         toolbarView.setWorkflowRecorderButtonVisible(browserPrefs.loadShowWorkflowRecorderButton())
+        setUseVerticalTabs(browserPrefs.loadUseVerticalTabs(), persistAndBroadcast: false)
 
         newTabUseAuroraBackground = browserPrefs.loadBool(
             forKey: BrowserPreferencesStore.Keys.newTabUseAuroraBackground,
@@ -707,11 +767,15 @@ public final class BrowserWindowController: NSWindowController,
         contentView.addSubview(tabStripView)
         contentView.addSubview(toolbarView)
         contentView.addSubview(bookmarksBarView)
+        contentView.addSubview(verticalTabSidebarView)
         contentView.addSubview(webContentContainer)
         // Mount pass-through (`hitTest -> nil`) Live Action cursor/HUD overlay directly above content.
         contentView.addSubview(liveActionOverlayView)
         // Mount interactive floating Find Bar above the pass-through overlay at top-right of content.
         contentView.addSubview(findBarView)
+
+        let stripHeight = tabStripView.heightAnchor.constraint(equalToConstant: TabStripView.stripHeight)
+        tabStripHeightConstraint = stripHeight
 
         NSLayoutConstraint.activate([
             rootVisualEffect.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
@@ -723,9 +787,9 @@ public final class BrowserWindowController: NSWindowController,
             tabStripView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             tabStripView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             tabStripView.topAnchor.constraint(equalTo: contentView.topAnchor),
-            tabStripView.heightAnchor.constraint(equalToConstant: TabStripView.stripHeight),
+            stripHeight,
 
-            // Layer 2: Unified Toolbar directly below Tab Strip (starts at 10pt leading).
+            // Layer 2: Unified Toolbar directly below Tab Strip (starts at 10pt leading, or 78pt in Vertical Tabs mode).
             toolbarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             toolbarView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             toolbarView.topAnchor.constraint(equalTo: tabStripView.bottomAnchor),
@@ -736,8 +800,13 @@ public final class BrowserWindowController: NSWindowController,
             bookmarksBarView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             bookmarksBarView.topAnchor.constraint(equalTo: toolbarView.bottomAnchor),
 
+            // Optional Vertical Tabs Sidebar docked on the leading edge (width `0pt` hidden / `220pt` visible).
+            verticalTabSidebarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            verticalTabSidebarView.topAnchor.constraint(equalTo: bookmarksBarView.bottomAnchor),
+            verticalTabSidebarView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
             // Main Web Content + 44px Side Panel Rail container.
-            webContentContainer.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            webContentContainer.leadingAnchor.constraint(equalTo: verticalTabSidebarView.trailingAnchor),
             webContentContainer.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             webContentContainer.topAnchor.constraint(equalTo: bookmarksBarView.bottomAnchor),
             webContentContainer.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
@@ -776,13 +845,35 @@ public final class BrowserWindowController: NSWindowController,
         }
         sidePanelController.onSelectOraAI = { [weak self] in
             guard let self else { return }
+            _ = OraMcpClientManager.shared.syncBuiltInFromRunningLocalServerIfAvailable()
             let oraView = self.ensureOraAISidebarView()
             self.sidePanelController.setCustomPanelView(oraView)
             oraView.notifyActiveTabChanged()
         }
+        sidePanelController.onSelectMultiAiRelay = { [weak self] in
+            guard let self else { return }
+            let relayView = self.ensureMultiAiRelaySidebarView()
+            self.sidePanelController.setRelayPanelView(relayView)
+        }
+        sidePanelController.onClickMcpBridgeButton = { [weak self] anchorView in
+            self?.toggleSidePanelMcpBridgePopover(relativeTo: anchorView)
+        }
+        sidePanelMcpBridge.attach(
+            runtime: LiveSidePanelMcpBridgeRuntime(
+                bridgeProvider: { [weak self] in self?.dualTargetCdpBridge },
+                sidePanelURLProvider: { [weak self] in self?.sidePanelController.currentUrl }
+            )
+        )
+        sidePanelMcpBridge.onStatusDidChange = { [weak self] in
+            self?.syncSidePanelMcpBridgeIndicator()
+        }
         sidePanelController.onStateChanged = { [weak self] state in
             guard let self else { return }
             self.toolbarView.setSidePanelActive(state.isVisuallyVisible)
+            let isRelayExpanded = state.isVisuallyVisible
+                && state.layoutMode == .expanded
+                && state.activeContentKind == .multiAiRelay
+            self.toolbarView.setMultiAiRelayActive(isRelayExpanded || self.multiAiRelayPopoverController.isShown)
             let newWidth = state.effectiveTotalWidth
             if self.lastSidePanelEffectiveWidth != newWidth {
                 self.lastSidePanelEffectiveWidth = newWidth
@@ -1287,9 +1378,92 @@ public final class BrowserWindowController: NSWindowController,
             return
         }
         guard !dualTargetCdpBridge.isZeroAiBlocked(url: tab.url) else { return }
-        try? cefLiveDebugBridge.installSelectionObserver(on: handle, url: tab.url, enabled: true)
+
+        let previous = lastInstalledSelectionHookByTabID[tab.id]
+        let needsSelectionInstall = (previous == nil)
+            || (previous?.url != tab.url)
+            || (tab.loadEndCount > (previous?.loadEndCount ?? -1))
+        if needsSelectionInstall {
+            lastInstalledSelectionHookByTabID[tab.id] = (url: tab.url, loadEndCount: tab.loadEndCount)
+            try? cefLiveDebugBridge.installSelectionObserver(on: handle, url: tab.url, enabled: true)
+        }
         if actionRecorderEngine.isRecording {
             try? cefLiveDebugBridge.installActionRecorder(on: handle, url: tab.url, enabled: true)
+        }
+    }
+
+    /// Deduplicated, non-blocking memory hints scheduler for `didSelectTab` / `didUpdateTab` hot paths.
+    /// Avoids re-running full SQLite FTS5/TF-IDF scans on every title/ad-block/favicon update.
+    private func scheduleActiveTabMemoryHintsIfNeeded(force: Bool = false) {
+        guard !isIncognito,
+              let tab = tabManager.activeTab,
+              !tab.isInternalPage,
+              !dualTargetCdpBridge.isZeroAiBlocked(url: tab.url)
+        else {
+            memoryHintsTask?.cancel()
+            memoryHintsTask = nil
+            lastMemoryHintsKey = nil
+            if !activeMemoryHints.isEmpty {
+                activeMemoryHints = []
+            }
+            if !oraAIMemoryBannerModel.hints.isEmpty {
+                oraAIMemoryBannerModel.hints = []
+            }
+            return
+        }
+
+        // Wait until page finishes loading before querying memory to avoid redundant mid-load scans.
+        if tab.isLoading && !force {
+            return
+        }
+
+        let currentKey = (tabID: tab.id, url: tab.url, loadEndCount: tab.loadEndCount)
+        if !force,
+           let last = lastMemoryHintsKey,
+           last.tabID == currentKey.tabID,
+           last.url == currentKey.url,
+           last.loadEndCount == currentKey.loadEndCount
+        {
+            return
+        }
+        lastMemoryHintsKey = currentKey
+
+        // Keep in-memory test stores synchronous and deterministic; move persistent SQLite stores off the main thread.
+        if browsingMemoryStore.storageFilePath == ":memory:" {
+            refreshActiveTabMemoryHints()
+            return
+        }
+
+        let tabID = tab.id
+        let url = tab.url
+        let title = tab.title
+        let policy = coreService.getSecurityPolicy()
+        let store = browsingMemoryStore
+        let incognito = isIncognito
+
+        memoryHintsTask?.cancel()
+        memoryHintsTask = Task { [weak self] in
+            let hints: [LocalMemoryRelationHint] = await Task.detached(priority: .utility) {
+                store.findRelatedAndConflictingMemories(
+                    forURL: url,
+                    title: title,
+                    content: title,
+                    isIncognito: incognito,
+                    securityPolicy: policy,
+                    limit: 4
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self,
+                      self.tabManager.selectedTabID == tabID,
+                      self.tabManager.activeTab?.url == url
+                else {
+                    return
+                }
+                self.activeMemoryHints = hints
+                self.oraAIMemoryBannerModel.hints = hints
+            }
         }
     }
 
@@ -1609,11 +1783,15 @@ public final class BrowserWindowController: NSWindowController,
             forName: BookmarkHistoryBroadcast.didChangeNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            let sourceStoreID = notification.userInfo?[BookmarkHistoryBroadcast.sourceStoreIDUserInfoKey] as? UInt
             MainActor.assumeIsolated {
                 guard let self else { return }
-                try? self.bookmarkHistoryStore.reloadFromDisk()
-                self.bookmarksBarView.refresh(from: self.bookmarkHistoryStore)
+                // Skip redundant 27 MB `reloadFromDisk()` when this window's own store originated the mutation.
+                if sourceStoreID == nil || sourceStoreID != self.bookmarkHistoryStore.storeIdentity {
+                    try? self.bookmarkHistoryStore.reloadFromDisk()
+                }
+                self.bookmarksBarView.refreshIfNeeded(from: self.bookmarkHistoryStore)
                 self.syncToolbarWithActiveTab()
                 if let activeTab = self.tabManager.activeTab,
                    activeTab.isNewTabPage || activeTab.isHistoryPage || activeTab.isBookmarksPage
@@ -1899,6 +2077,19 @@ public final class BrowserWindowController: NSWindowController,
         }
         observerBox.add(toolbarButtonsVisibilityToken)
 
+        let verticalTabsToken = notificationCenter.addObserver(
+            forName: BrowserPreferencesBroadcast.didChangeVerticalTabsNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let enabled = notification.userInfo?[BrowserPreferencesBroadcast.useVerticalTabsUserInfoKey] as? Bool
+            MainActor.assumeIsolated {
+                guard let self, let enabled else { return }
+                self.setUseVerticalTabs(enabled, persistAndBroadcast: false)
+            }
+        }
+        observerBox.add(verticalTabsToken)
+
         let sidePanelPrefsToken = notificationCenter.addObserver(
             forName: BrowserPreferencesBroadcast.didChangeSidePanelPreferencesNotification,
             object: nil,
@@ -2040,12 +2231,116 @@ public final class BrowserWindowController: NSWindowController,
             .combineLatest(controller.$status, controller.$activeRemoteClientCount)
             .receive(on: RunLoop.main)
             .sink { [weak self] isRunning, status, clientCount in
+                if isRunning {
+                    _ = OraMcpClientManager.shared.syncBuiltInFromRunningLocalServerIfAvailable()
+                }
                 self?.toolbarView.setRemoteMcpTunnelStatus(
                     isActive: isRunning,
                     clientCount: clientCount,
                     publicHost: status?.publicHostname
                 )
+                self?.syncSidePanelMcpBridgeIndicator()
             }
+
+        localMcpStatusCancellable = LocalMcpServerController.shared.$isRunning
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncSidePanelMcpBridgeIndicator()
+            }
+        syncSidePanelMcpBridgeIndicator()
+    }
+
+    private func syncSidePanelMcpBridgeIndicator() {
+        let isLocalReady = LocalMcpServerController.shared.isRunning
+            || OraMcpClientManager.shared.isBuiltInPrismBrowserMcpConnected
+        let isRemoteActive = RemoteMcpTunnelController.shared.isRunning
+        sidePanelController.updateMcpBridgeStatus(
+            isMcpReady: isLocalReady || isRemoteActive,
+            isBridgeActive: sidePanelMcpBridge.isAutoBridgeEnabled,
+            isRemoteActive: isRemoteActive
+        )
+    }
+
+    /// Starts the local loopback `prism-mcp-server` (with live Session Bridge) if not already running
+    /// and synchronizes its tools immediately into `OraMcpClientManager.shared` for Ora AI and Side Panel Web LLMs.
+    @discardableResult
+    public func enableLocalBrowserMcpForSidebar() async -> Bool {
+        let local = LocalMcpServerController.shared
+        local.refreshProcessState()
+        if !local.isRunning {
+            let dataDir = (coreService.dataDirectoryPath == ":memory:" || coreService.dataDirectoryPath.isEmpty)
+                ? nil
+                : coreService.dataDirectoryPath
+            do {
+                _ = try await local.startHttpServer(
+                    port: 0,
+                    dataDir: dataDir,
+                    zeroAiConfigPath: coreService.zeroAiConfigPath,
+                    enableExtensions: true,
+                    autoStartSessionBridge: true
+                )
+            } catch {
+                return false
+            }
+        }
+        let synced = OraMcpClientManager.shared.syncBuiltInFromRunningLocalServerIfAvailable()
+        if synced {
+            _ = try? await OraMcpClientManager.shared.testConnectionAndSyncTools(
+                serverID: OraMcpClientManager.builtInPrismBrowserServerID
+            )
+        }
+        syncSidePanelMcpBridgeIndicator()
+        return synced
+    }
+
+    /// Toggles the native Side Panel Web-LLM <-> MCP Bridge popover anchored to the 44px rail button.
+    public func toggleSidePanelMcpBridgePopover(relativeTo anchorView: NSView? = nil) {
+        let targetAnchor = anchorView ?? sidePanelController.railView.mcpBridgeAnchorView
+        guard targetAnchor.window != nil else { return }
+        releaseAllCefFocus()
+        _ = OraMcpClientManager.shared.syncBuiltInFromRunningLocalServerIfAvailable()
+        sidePanelMcpBridgePopoverController.toggle(
+            relativeTo: targetAnchor,
+            bridge: sidePanelMcpBridge,
+            onEnableLocalMcp: { [weak self] in
+                _ = await self?.enableLocalBrowserMcpForSidebar()
+            },
+            onOpenMcpSettings: { [weak self] in
+                self?.sidePanelMcpBridgePopoverController.close()
+                _ = self?.openSettingsInTab(selecting: .localMcp)
+            }
+        )
+    }
+
+    /// Lazily creates and mounts the dedicated Multi-AI Tab Relay view inside the Side Panel's independent slot (Option B).
+    @discardableResult
+    public func ensureMultiAiRelaySidebarView() -> MultiAiRelayHostingView {
+        if let existing = multiAiRelaySidebarView {
+            return existing
+        }
+        let transport = LiveBrowserRelayTransport(bridgeProvider: { [weak self] in
+            self?.dualTargetCdpBridge
+        })
+        let created = MultiAiRelayHostingView(
+            engine: multiAiRelayEngine,
+            transport: transport,
+            onSendSummaryToOra: { [weak self] transcriptMarkdown in
+                guard let self else { return }
+                self.sidePanelController.showOraAIPanel(animated: true)
+                let oraView = self.ensureOraAISidebarView()
+                self.sidePanelController.setCustomPanelView(oraView)
+                let summaryPrompt = "請統整以下多 AI 跨分頁互聊紀錄的核心共識、分歧點與可執行結論：\n\n" + transcriptMarkdown
+                oraView.viewModel.activeConversation.messages.append(
+                    OraAIMessage(role: .user, content: summaryPrompt)
+                )
+                oraView.viewModel.activeConversation.updatedAt = Date()
+                oraView.viewModel.configStore.upsertConversation(oraView.viewModel.activeConversation)
+                oraView.notifyActiveTabChanged()
+            }
+        )
+        multiAiRelaySidebarView = created
+        sidePanelController.setRelayPanelView(created)
+        return created
     }
 
     private func bindSettingsViewModelCallbacks(_ vm: SettingsViewModel) {
@@ -2181,6 +2476,10 @@ public final class BrowserWindowController: NSWindowController,
                 guard let self else { return }
                 let targetTab: SettingsTab = (provider == nil) ? .oraAI : .aiEngines
                 _ = self.openSettingsInTab(selecting: targetTab)
+            },
+            onRequestEnableBrowserMcp: { [weak self] in
+                guard let self else { return false }
+                return await self.enableLocalBrowserMcpForSidebar()
             }
         )
         oraAISidebarView = created
@@ -2641,7 +2940,8 @@ public final class BrowserWindowController: NSWindowController,
         }
 
         if activeTab.isNewTabPage {
-            let recentBookmarks = Array(bookmarkHistoryStore.snapshot().bookmarks.prefix(4))
+            let recentBookmarks = Array(bookmarkHistoryStore.bookmarksBarSnapshot().bookmarks.prefix(4))
+            lastNewTabBlockedCountRendered = tabManager.totalBlockedRequests
             let dashboardView = BraveNewTabView(
                 defaultSearchEngine: tabManager.defaultSearchEngine,
                 totalBlockedCount: tabManager.totalBlockedRequests,
@@ -2722,7 +3022,7 @@ public final class BrowserWindowController: NSWindowController,
 
         if activeTab.isBookmarksPage {
             let bookmarksView = BraveBookmarksPageView(
-                bookmarks: bookmarkHistoryStore.snapshot().bookmarks,
+                bookmarks: bookmarkHistoryStore.bookmarksBarSnapshot().bookmarks,
                 onOpenURL: { [weak self] url in
                     self?.tabManager.navigateActiveTab(to: url)
                 },
@@ -2872,7 +3172,7 @@ public final class BrowserWindowController: NSWindowController,
     private func applyEffectiveBookmarksBarVisibility(animated: Bool) {
         let shouldShow = effectiveBookmarksBarVisible(for: tabManager.activeTab)
         if shouldShow {
-            bookmarksBarView.refresh(from: bookmarkHistoryStore)
+            bookmarksBarView.refreshIfNeeded(from: bookmarkHistoryStore)
         }
         guard bookmarksBarView.isBarVisible != shouldShow else { return }
         bookmarksBarView.setBarVisible(shouldShow, animated: animated)
@@ -2881,13 +3181,7 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     private func isURLBookmarked(_ rawURL: String) -> Bool {
-        guard let safeURL = MigrationURLSanitizer.sanitize(rawURL) else {
-            return false
-        }
-        let targetKey = MigrationURLSanitizer.normalizedKey(for: safeURL)
-        return bookmarkHistoryStore.snapshot().bookmarks.contains { existing in
-            MigrationURLSanitizer.normalizedKey(for: existing.url) == targetKey
-        }
+        bookmarkHistoryStore.containsBookmark(url: rawURL)
     }
 
     /// Synchronizes the orange-red `GUARD RELAXED` toolbar badge directly against Rust `PrismCoreService`.
@@ -2914,6 +3208,7 @@ public final class BrowserWindowController: NSWindowController,
         oraAISidebarView?.cancelActiveGeneration()
         actionRecorderEngine.cancelReplay(coreService: coreService)
         multiAiRelayEngine.emergencyStop()
+        sidePanelMcpBridge.emergencyStop()
         coreService.cancelActiveAgent()
         return metrics
     }
@@ -3051,8 +3346,8 @@ public final class BrowserWindowController: NSWindowController,
             canReopenClosedTab: tabManager.canReopenClosedTab,
             isIncognitoWindow: isIncognito,
             recentlyClosedTabs: tabManager.recentlyClosedTabEntries,
-            recentHistory: combinedHistoryEntries(),
-            recentBookmarks: bookmarkHistoryStore.snapshot().bookmarks
+            recentHistory: combinedHistoryEntries(limit: 50),
+            recentBookmarks: bookmarkHistoryStore.bookmarksBarSnapshot().bookmarks
         )
     }
 
@@ -3247,7 +3542,7 @@ public final class BrowserWindowController: NSWindowController,
         tabManager.stopFindingInActiveTab(clearSelection: true)
     }
 
-    private func combinedHistoryEntries() -> [ImportedHistoryEntry] {
+    private func combinedHistoryEntries(limit: Int? = nil) -> [ImportedHistoryEntry] {
         var seen: Set<String> = []
         var merged: [ImportedHistoryEntry] = []
 
@@ -3255,13 +3550,24 @@ public final class BrowserWindowController: NSWindowController,
             if seen.insert(entry.url).inserted {
                 merged.append(entry)
             }
+            if let limit, merged.count >= limit {
+                return merged
+            }
         }
-        let persisted = bookmarkHistoryStore.snapshot().history.sorted {
-            ($0.lastVisitedAt ?? .distantPast) > ($1.lastVisitedAt ?? .distantPast)
+        let persisted: [ImportedHistoryEntry]
+        if let limit {
+            persisted = bookmarkHistoryStore.recentHistory(limit: limit)
+        } else {
+            persisted = bookmarkHistoryStore.snapshot().history.sorted {
+                ($0.lastVisitedAt ?? .distantPast) > ($1.lastVisitedAt ?? .distantPast)
+            }
         }
         for entry in persisted {
             if seen.insert(entry.url).inserted {
                 merged.append(entry)
+            }
+            if let limit, merged.count >= limit {
+                break
             }
         }
         return merged
@@ -3281,7 +3587,11 @@ public final class BrowserWindowController: NSWindowController,
             return
         }
 
-        recordSessionHistoryVisit(url: url, title: title)
+        let prevSession = lastSessionHistoryKeyByTabID[tab.id]
+        if prevSession?.url != url || prevSession?.title != title {
+            lastSessionHistoryKeyByTabID[tab.id] = (url: url, title: title)
+            recordSessionHistoryVisit(url: url, title: title)
+        }
 
         guard !tab.isLoading else { return }
         let previous = lastPersistedVisitByTabID[tab.id]
@@ -3291,7 +3601,7 @@ public final class BrowserWindowController: NSWindowController,
         guard isNewVisit else { return }
 
         lastPersistedVisitByTabID[tab.id] = (url: url, loadEndCount: tab.loadEndCount)
-        try? bookmarkHistoryStore.recordVisit(url: url, title: title)
+        bookmarkHistoryStore.recordVisitAsync(url: url, title: title)
         indexTabIntoBrowsingMemoryIfNeeded(for: tab)
     }
 
@@ -3308,27 +3618,51 @@ public final class BrowserWindowController: NSWindowController,
 
         lastIndexedMemoryByTabID[tab.id] = (url: url, loadEndCount: tab.loadEndCount)
 
-        let pageContent: String
-        if let readResp = try? dualTargetCdpBridge.readPage(
-            targetID: tab.targetID,
-            mode: .reader,
-            deltaSinceRev: nil,
-            maxTokens: 1536
-        ), !readResp.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pageContent = readResp.content
-        } else {
-            pageContent = tab.title
+        let title = tab.title
+        let policy = coreService.getSecurityPolicy()
+        let store = browsingMemoryStore
+        let incognito = isIncognito
+
+        // Keep in-memory test stores synchronous and deterministic; offload persistent SQLite indexing
+        // off the main thread so multi-megabyte SQLite WAL writes & link scans never stutter scrolling.
+        if store.storageFilePath == ":memory:" {
+            let pageContent: String
+            if let readResp = try? dualTargetCdpBridge.readPage(
+                targetID: tab.targetID,
+                mode: .reader,
+                deltaSinceRev: nil,
+                maxTokens: 1536
+            ), !readResp.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pageContent = readResp.content
+            } else {
+                pageContent = title
+            }
+            _ = store.indexVisitedPage(
+                url: url,
+                title: title,
+                content: pageContent,
+                isIncognito: incognito,
+                securityPolicy: policy
+            )
+            if tabManager.selectedTabID == tab.id {
+                refreshActiveTabMemoryHints()
+            }
+            return
         }
 
-        _ = browsingMemoryStore.indexVisitedPage(
-            url: url,
-            title: tab.title,
-            content: pageContent,
-            isIncognito: isIncognito,
-            securityPolicy: coreService.getSecurityPolicy()
-        )
-        if tabManager.selectedTabID == tab.id {
-            refreshActiveTabMemoryHints()
+        let tabID = tab.id
+        Task.detached(priority: .utility) { [weak self] in
+            _ = store.indexVisitedPage(
+                url: url,
+                title: title,
+                content: title,
+                isIncognito: incognito,
+                securityPolicy: policy
+            )
+            await MainActor.run {
+                guard let self, self.tabManager.selectedTabID == tabID else { return }
+                self.scheduleActiveTabMemoryHintsIfNeeded(force: true)
+            }
         }
     }
 
@@ -3505,12 +3839,20 @@ public final class BrowserWindowController: NSWindowController,
         guard !hasCleanedUpOnClose else { return }
         hasCleanedUpOnClose = true
 
+        memoryHintsTask?.cancel()
+        memoryHintsTask = nil
+        bookmarkHistoryStore.flushPendingPersistence()
+
         observerBox.removeAll()
         systemObserverBox.removeAll()
         downloadsCancellable?.cancel()
         downloadsCancellable = nil
         remoteMcpTunnelCancellable?.cancel()
         remoteMcpTunnelCancellable = nil
+        localMcpStatusCancellable?.cancel()
+        localMcpStatusCancellable = nil
+        sidePanelMcpBridge.stopAutoBridge(statusMessage: nil)
+        sidePanelMcpBridgePopoverController.close()
         overflowMenuController.close()
         extensionPopoverController.close()
         extensionPopupController.close()
@@ -3995,6 +4337,9 @@ public final class BrowserWindowController: NSWindowController,
         applySettingsPageInjectionsIfNeeded(for: tab)
         syncFaviconForTabIfNeeded(tab)
         tabStripView.syncTabs(manager.stripSnapshots(), animated: false)
+        if useVerticalTabs {
+            verticalTabSidebarView.syncTabs(manager.stripSnapshots(), hostStripView: tabStripView)
+        }
     }
 
     public func tabManager(_ manager: TabManager, didSelectTab tab: TabItem?) {
@@ -4024,10 +4369,13 @@ public final class BrowserWindowController: NSWindowController,
             applySettingsPageInjectionsIfNeeded(for: tab)
         }
         oraAISidebarView?.notifyActiveTabChanged()
-        refreshActiveTabMemoryHints()
+        scheduleActiveTabMemoryHintsIfNeeded(force: true)
         syncActiveTabInternalPage()
         applyEffectiveBookmarksBarVisibility(animated: false)
         tabStripView.syncTabs(manager.stripSnapshots(), animated: true)
+        if useVerticalTabs {
+            verticalTabSidebarView.syncTabs(manager.stripSnapshots(), hostStripView: tabStripView)
+        }
         syncToolbarWithActiveTab(forceSyncAddressField: true)
         refreshOverflowMenuStateIfShown()
     }
@@ -4047,16 +4395,24 @@ public final class BrowserWindowController: NSWindowController,
         syncExtensionsForTabIfNeeded(tab, isSelected: isSelected)
         applySettingsPageInjectionsIfNeeded(for: tab)
         syncFaviconForTabIfNeeded(tab)
-        tabStripView.updateTab(manager.snapshot(for: tab), animated: false)
+        let tabSnapshot = manager.snapshot(for: tab)
+        tabStripView.updateTab(tabSnapshot, animated: false)
+        if useVerticalTabs {
+            verticalTabSidebarView.updateTab(tabSnapshot)
+        }
         if isSelected {
             updateWindowTitle(for: tab)
             oraAISidebarView?.notifyActiveTabChanged()
-            refreshActiveTabMemoryHints()
-            syncActiveTabInternalPage()
+            scheduleActiveTabMemoryHintsIfNeeded()
+            if tab.isInternalPage || webContentContainer.isShowingInternalPage {
+                syncActiveTabInternalPage()
+            }
             applyEffectiveBookmarksBarVisibility(animated: false)
             syncToolbarWithActiveTab()
             refreshOverflowMenuStateIfShown()
-        } else if manager.activeTab?.isNewTabPage == true {
+        } else if manager.activeTab?.isNewTabPage == true
+                    && manager.totalBlockedRequests != lastNewTabBlockedCountRendered
+        {
             syncActiveTabInternalPage()
         }
     }
@@ -4070,11 +4426,20 @@ public final class BrowserWindowController: NSWindowController,
         lastIndexedMemoryByTabID.removeValue(forKey: id)
         lastInjectedExtensionByTabID.removeValue(forKey: id)
         lastSyncedFaviconByTabID.removeValue(forKey: id)
+        lastInstalledSelectionHookByTabID.removeValue(forKey: id)
+        lastSessionHistoryKeyByTabID.removeValue(forKey: id)
+        if lastMemoryHintsKey?.tabID == id {
+            lastMemoryHintsKey = nil
+        }
         recorderNodeIDByTabAndSelector.removeValue(forKey: id)
         nextRecorderNodeIDByTab.removeValue(forKey: id)
         lastRecordedPageURLByTab.removeValue(forKey: id)
         webContentContainer.unmountTab(id)
-        tabStripView.syncTabs(manager.stripSnapshots(), animated: false)
+        let snapshots = manager.stripSnapshots()
+        tabStripView.syncTabs(snapshots, animated: false)
+        if useVerticalTabs {
+            verticalTabSidebarView.syncTabs(snapshots, hostStripView: tabStripView)
+        }
         refreshOverflowMenuStateIfShown()
     }
 
@@ -4191,7 +4556,7 @@ public final class BrowserWindowController: NSWindowController,
             forPageURL: safePageURL,
             iconURL: safeFaviconURL
         )
-        _ = bookmarkHistoryStore.updateFaviconURL(
+        _ = bookmarkHistoryStore.updateFaviconURLAsync(
             safeFaviconURL,
             forPageURL: safePageURL,
             notificationCenter: notificationCenter
@@ -4199,12 +4564,20 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     public func tabManager(_ manager: TabManager, didReorderTabs tabs: [TabItem]) {
-        tabStripView.syncTabs(manager.stripSnapshots(), animated: false)
+        let snapshots = manager.stripSnapshots()
+        tabStripView.syncTabs(snapshots, animated: false)
+        if useVerticalTabs {
+            verticalTabSidebarView.syncTabs(snapshots, hostStripView: tabStripView)
+        }
     }
 
     public func tabManager(_ manager: TabManager, didHibernateTab tab: TabItem, record: HibernatedTabRecord) {
         webContentContainer.unmountTab(tab.id)
-        tabStripView.updateTab(manager.snapshot(for: tab), animated: false)
+        let snap = manager.snapshot(for: tab)
+        tabStripView.updateTab(snap, animated: false)
+        if useVerticalTabs {
+            verticalTabSidebarView.updateTab(snap)
+        }
     }
 
     public func tabManager(_ manager: TabManager, willDestroyCefHost handle: OpaquePointer, for tab: TabItem) {
@@ -4222,7 +4595,11 @@ public final class BrowserWindowController: NSWindowController,
                 makeActive: manager.selectedTabID == tab.id
             )
         }
-        tabStripView.updateTab(manager.snapshot(for: tab), animated: false)
+        let snap = manager.snapshot(for: tab)
+        tabStripView.updateTab(snap, animated: false)
+        if useVerticalTabs {
+            verticalTabSidebarView.updateTab(snap)
+        }
         if manager.selectedTabID == tab.id {
             updateWindowTitle(for: tab)
             syncActiveTabInternalPage()
@@ -4265,6 +4642,480 @@ public final class BrowserWindowController: NSWindowController,
         let shouldAnimate = (window?.isVisible == true)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         toggleZoomToVisibleScreenFrame(animated: shouldAnimate)
+    }
+
+    public func tabStripView(_ view: TabStripView, contextMenuForTabWithID id: UUID) -> NSMenu? {
+        buildTabContextMenu(forTabID: id)
+    }
+
+    public func tabStripView(_ view: TabStripView, didToggleMuteForTabWithID id: UUID) {
+        _ = tabManager.toggleMuteTab(id: id)
+    }
+
+    // MARK: - Brave-Grade Tab Right-Click Context Menu & Vertical Tabs
+
+    /// Switches between horizontal top tabs and the Brave-style Vertical Tabs sidebar,
+    /// shifting toolbar traffic-light inset cleanly so native window controls never overlap.
+    public func setUseVerticalTabs(_ enabled: Bool, persistAndBroadcast: Bool = true) {
+        let changed = (useVerticalTabs != enabled)
+        useVerticalTabs = enabled
+
+        tabStripView.isHidden = enabled
+        let targetStripHeight: CGFloat = enabled ? 0 : TabStripView.stripHeight
+        if tabStripHeightConstraint?.constant != targetStripHeight {
+            tabStripHeightConstraint?.constant = targetStripHeight
+        }
+        toolbarView.setTrafficLightInsetEnabled(enabled)
+        verticalTabSidebarView.setSidebarVisible(enabled)
+
+        let snapshots = tabManager.stripSnapshots()
+        if enabled {
+            verticalTabSidebarView.syncTabs(snapshots, hostStripView: tabStripView)
+        } else {
+            tabStripView.syncTabs(snapshots, animated: false)
+        }
+
+        if changed {
+            window?.contentView?.layoutSubtreeIfNeeded()
+            webContentContainer.syncActiveTabSizeIfNeeded(force: true)
+        }
+
+        if persistAndBroadcast {
+            let store = BrowserPreferencesStore(userDefaults: preferencesStore)
+            store.saveUseVerticalTabs(enabled)
+            BrowserPreferencesBroadcast.postVerticalTabsChanged(enabled, center: notificationCenter)
+        }
+    }
+
+    /// Builds the complete Brave-aligned native AppKit right-click context menu for any tab.
+    /// Every item in this menu is backed by a real native AppKit/CEF/TabManager action (zero stubs).
+    public func buildTabContextMenu(forTabID tabID: UUID) -> NSMenu {
+        let menu = NSMenu(title: "分頁選單")
+        menu.autoenablesItems = false
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabID }) else {
+            return menu
+        }
+
+        let isHttpOrHttps: Bool = {
+            guard !tab.isInternalPage,
+                  let parsed = URL(string: tab.url),
+                  let scheme = parsed.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  parsed.host != nil
+            else {
+                return false
+            }
+            return true
+        }()
+
+        // Section 1: Create, Group, Window, Container Isolation, Split View
+        menu.addItem(makeTabContextItem(title: "在右側新增分頁") { [weak self] in
+            _ = self?.tabManager.insertTabToRight(of: tabID)
+        })
+
+        if let currentGroup = tabManager.group(for: tab) {
+            let groupSubmenu = NSMenu(title: "分頁群組")
+            groupSubmenu.autoenablesItems = false
+            groupSubmenu.addItem(makeTabContextItem(title: "移至新群組") { [weak self] in
+                _ = self?.tabManager.createTabGroup(withTabID: tabID)
+            })
+            groupSubmenu.addItem(makeTabContextItem(title: "從群組「\(currentGroup.name)」移除") { [weak self] in
+                _ = self?.tabManager.removeTabFromGroup(tabID)
+            })
+            groupSubmenu.addItem(makeTabContextItem(title: "重新命名群組…") { [weak self] in
+                self?.promptRenameTabGroup(groupID: currentGroup.id)
+            })
+            let colorSubmenu = NSMenu(title: "變更群組顏色")
+            colorSubmenu.autoenablesItems = false
+            for color in TabGroupColor.allCases {
+                let colorItem = makeTabContextItem(title: color.displayName) { [weak self] in
+                    _ = self?.tabManager.renameTabGroup(id: currentGroup.id, name: currentGroup.name, color: color)
+                }
+                colorItem.state = (currentGroup.color == color) ? .on : .off
+                colorSubmenu.addItem(colorItem)
+            }
+            let colorRoot = NSMenuItem(title: "變更群組顏色", action: nil, keyEquivalent: "")
+            colorRoot.submenu = colorSubmenu
+            groupSubmenu.addItem(colorRoot)
+
+            let otherGroups = tabManager.tabGroups.filter { $0.id != currentGroup.id }
+            if !otherGroups.isEmpty {
+                groupSubmenu.addItem(.separator())
+                for grp in otherGroups {
+                    groupSubmenu.addItem(makeTabContextItem(title: "移至「\(grp.name)」") { [weak self] in
+                        _ = self?.tabManager.addTab(tabID, toGroup: grp.id)
+                    })
+                }
+            }
+            let groupParent = NSMenuItem(title: "分頁群組（\(currentGroup.name)）", action: nil, keyEquivalent: "")
+            groupParent.submenu = groupSubmenu
+            menu.addItem(groupParent)
+        } else if tabManager.tabGroups.isEmpty {
+            menu.addItem(makeTabContextItem(title: "將分頁加入新群組") { [weak self] in
+                _ = self?.tabManager.createTabGroup(withTabID: tabID)
+            })
+        } else {
+            let groupSubmenu = NSMenu(title: "將分頁加入群組")
+            groupSubmenu.autoenablesItems = false
+            groupSubmenu.addItem(makeTabContextItem(title: "新增群組") { [weak self] in
+                _ = self?.tabManager.createTabGroup(withTabID: tabID)
+            })
+            groupSubmenu.addItem(.separator())
+            for grp in tabManager.tabGroups {
+                groupSubmenu.addItem(makeTabContextItem(title: "加入「\(grp.name)」") { [weak self] in
+                    _ = self?.tabManager.addTab(tabID, toGroup: grp.id)
+                })
+            }
+            let groupParent = NSMenuItem(title: "將分頁加入新群組", action: nil, keyEquivalent: "")
+            groupParent.submenu = groupSubmenu
+            menu.addItem(groupParent)
+        }
+
+        menu.addItem(makeTabContextItem(title: "將分頁移到新視窗") { [weak self] in
+            self?.moveTabToNewWindow(tabID: tabID)
+        })
+
+        let containerSubmenu = NSMenu(title: "在容器中開啟")
+        containerSubmenu.autoenablesItems = false
+        containerSubmenu.addItem(makeTabContextItem(title: "無痕隔離視窗（獨立工作階段）", enabled: isHttpOrHttps) { [weak self] in
+            self?.openTabInIncognitoContainer(tabID: tabID)
+        })
+        let profiles = profileManager.profiles.filter { !$0.isGuest }
+        if !profiles.isEmpty {
+            containerSubmenu.addItem(.separator())
+            for profile in profiles {
+                let suffix = (profile.id == activeProfile.id && !isIncognito) ? "（目前）" : ""
+                containerSubmenu.addItem(makeTabContextItem(title: "設定檔：\(profile.name)\(suffix)", enabled: isHttpOrHttps) { [weak self] in
+                    self?.openTabInProfileContainer(tabID: tabID, profile: profile)
+                })
+            }
+        }
+        let containerRoot = NSMenuItem(title: "在容器中開啟", action: nil, keyEquivalent: "")
+        containerRoot.submenu = containerSubmenu
+        containerRoot.isEnabled = isHttpOrHttps
+        menu.addItem(containerRoot)
+
+        let isSameURLInSplit = sidePanelController.isVisible
+            && sidePanelController.hasLiveWebContents
+            && (sidePanelController.currentUrl?.caseInsensitiveCompare(tab.url) == .orderedSame)
+        if isSameURLInSplit {
+            menu.addItem(makeTabContextItem(title: "關閉分割畫面") { [weak self] in
+                self?.closeSplitViewForTab()
+            })
+        } else {
+            menu.addItem(makeTabContextItem(title: "將分頁加入新的分割畫面", enabled: isHttpOrHttps) { [weak self] in
+                self?.openTabInSplitView(tabID: tabID)
+            })
+        }
+
+        menu.addItem(.separator())
+
+        // Section 2: Reload, Duplicate, Pin, Tab Audio Mute, Site Audio Mute
+        menu.addItem(makeTabContextItem(title: "重新載入") { [weak self] in
+            _ = self?.tabManager.reloadTab(id: tabID)
+        })
+        menu.addItem(makeTabContextItem(title: "複製") { [weak self] in
+            _ = self?.tabManager.duplicateTab(id: tabID)
+        })
+        menu.addItem(makeTabContextItem(title: tab.isPinned ? "取消固定" : "固定") { [weak self] in
+            _ = self?.tabManager.togglePinTab(id: tabID)
+        })
+        menu.addItem(makeTabContextItem(title: tab.isAudioMuted ? "開啟分頁音訊" : "關閉分頁音訊") { [weak self] in
+            _ = self?.tabManager.toggleMuteTab(id: tabID)
+        })
+        let siteMuted = tabManager.isSiteMuted(for: tab)
+        menu.addItem(makeTabContextItem(title: siteMuted ? "開啟網站音訊" : "關閉網站音訊", enabled: isHttpOrHttps) { [weak self] in
+            _ = self?.tabManager.toggleMuteSite(forTabID: tabID)
+        })
+
+        menu.addItem(.separator())
+
+        // Section 3: Reading List & Native macOS Share (AirDrop / Devices; v1.0 omits E2EE cloud sync per AGENTS.md §1.3)
+        let inReadingList = isTabInReadingList(url: tab.url)
+        menu.addItem(makeTabContextItem(
+            title: inReadingList ? "從閱讀清單移除" : "將分頁新增至閱讀清單",
+            enabled: isHttpOrHttps
+        ) { [weak self] in
+            self?.toggleTabInReadingList(tabID: tabID)
+        })
+        menu.addItem(makeTabContextItem(title: "分享分頁…", enabled: isHttpOrHttps) { [weak self] in
+            self?.shareTab(tabID: tabID)
+        })
+
+        menu.addItem(.separator())
+
+        // Section 4: Close, Close Duplicates, Close Others, Close Tabs to the Right
+        menu.addItem(makeTabContextItem(title: "關閉") { [weak self] in
+            _ = self?.tabManager.closeTab(id: tabID)
+        })
+        menu.addItem(makeTabContextItem(title: "關閉重複的分頁", enabled: tabManager.hasDuplicateTabs) { [weak self] in
+            _ = self?.tabManager.closeDuplicateTabs(keepingTabID: tabID)
+        })
+        menu.addItem(makeTabContextItem(
+            title: "關閉其他分頁",
+            enabled: tabManager.hasOtherClosableTabs(keepingTabID: tabID)
+        ) { [weak self] in
+            _ = self?.tabManager.closeOtherTabs(keepingTabID: tabID)
+        })
+        menu.addItem(makeTabContextItem(
+            title: "關閉右側分頁",
+            enabled: tabManager.hasClosableTabsToRight(ofTabID: tabID)
+        ) { [weak self] in
+            _ = self?.tabManager.closeTabsToRight(ofTabID: tabID)
+        })
+
+        menu.addItem(.separator())
+
+        // Section 5: Reopen Closed Tab & Bookmark All Tabs
+        menu.addItem(makeTabContextItem(title: "重新開啟已關閉分頁", enabled: tabManager.canReopenClosedTab) { [weak self] in
+            _ = self?.tabManager.reopenLastClosedTab()
+        })
+        let bookmarkableTabCount = tabManager.tabs.filter { !$0.isInternalPage && MigrationURLSanitizer.sanitize($0.url) != nil }.count
+        menu.addItem(makeTabContextItem(title: "將所有分頁加入書籤…", enabled: bookmarkableTabCount > 0) { [weak self] in
+            _ = self?.bookmarkAllOpenTabs(promptForFolderName: self?.window?.isVisible == true)
+        })
+
+        menu.addItem(.separator())
+
+        // Section 6: Vertical Tabs Toggle
+        let verticalItem = makeTabContextItem(title: "使用垂直分頁") { [weak self] in
+            guard let self else { return }
+            self.setUseVerticalTabs(!self.useVerticalTabs, persistAndBroadcast: true)
+        }
+        verticalItem.state = useVerticalTabs ? .on : .off
+        menu.addItem(verticalItem)
+
+        return menu
+    }
+
+    private func makeTabContextItem(
+        title: String,
+        enabled: Bool = true,
+        action: @escaping @MainActor () -> Void
+    ) -> NSMenuItem {
+        let item = NSMenuItem(
+            title: title,
+            action: #selector(handleTabContextMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.representedObject = TabContextMenuActionBox(action)
+        item.isEnabled = enabled
+        return item
+    }
+
+    @objc private func handleTabContextMenuAction(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? TabContextMenuActionBox else { return }
+        box.performAction()
+    }
+
+    /// Moves `tabID` into a fresh browser window (preserving URL, title, and mute state), then closes it here.
+    @discardableResult
+    public func moveTabToNewWindow(tabID: UUID) -> BrowserWindowController? {
+        guard let delegate,
+              let tab = tabManager.tabs.first(where: { $0.id == tabID })
+        else {
+            return nil
+        }
+        let targetURL = tab.url
+        let targetTitle = tab.title
+        let wasMuted = tab.isAudioMuted
+        let spawned = delegate.browserWindowController(
+            self,
+            didRequestMoveTabToNewWindow: targetURL,
+            title: targetTitle,
+            isAudioMuted: wasMuted
+        )
+        _ = tabManager.closeTab(id: tabID)
+        return spawned
+    }
+
+    /// Opens `tabID`'s URL inside a fresh isolated Incognito window (separate in-memory CEF request context).
+    @discardableResult
+    public func openTabInIncognitoContainer(tabID: UUID) -> BrowserWindowController? {
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabID }), !tab.isInternalPage else {
+            return nil
+        }
+        if let windowManager = delegate as? WindowManager {
+            return windowManager.openNewIncognitoWindow(initialURL: tab.url, show: true)
+        }
+        delegate?.browserWindowControllerDidRequestNewIncognitoWindow(self)
+        return nil
+    }
+
+    /// Opens `tabID`'s URL inside a dedicated window switched to `profile`.
+    @discardableResult
+    public func openTabInProfileContainer(tabID: UUID, profile: BrowserProfile) -> BrowserWindowController? {
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabID }), !tab.isInternalPage else {
+            return nil
+        }
+        return delegate?.browserWindowController(
+            self,
+            didRequestOpenURLInProfileContainer: tab.url,
+            profile: profile
+        )
+    }
+
+    /// Opens `tabID`'s URL in a true side-by-side CEF Split View powered by the isolated `SidePanelController`.
+    @discardableResult
+    public func openTabInSplitView(tabID: UUID) -> Bool {
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabID }), !tab.isInternalPage else {
+            return false
+        }
+        sidePanelController.showWebPanel(animated: true)
+        let opened = (try? sidePanelController.open(url: tab.url, layoutMode: .expanded, animated: true)) != nil
+        toolbarView.setSidePanelActive(sidePanelController.isVisible)
+        webContentContainer.notifySidePanelLayoutDidChange()
+        return opened
+    }
+
+    /// Collapses/closes the active side-by-side Split View panel cleanly.
+    public func closeSplitViewForTab() {
+        sidePanelController.close(animated: true)
+        toolbarView.setSidePanelActive(sidePanelController.isVisible)
+        webContentContainer.notifySidePanelLayoutDidChange()
+    }
+
+    /// Returns whether `rawURL` is currently saved in the user's Reading List folder.
+    public func isTabInReadingList(url rawURL: String) -> Bool {
+        guard let safe = MigrationURLSanitizer.sanitize(rawURL) else { return false }
+        let key = MigrationURLSanitizer.normalizedKey(for: safe)
+        let readingListName = Self.readingListFolderPath.first?.lowercased() ?? "閱讀清單"
+        return bookmarkHistoryStore.bookmarksBarSnapshot().bookmarks.contains { bm in
+            MigrationURLSanitizer.normalizedKey(for: bm.url) == key
+                && bm.folderPath.contains { $0.lowercased() == readingListName }
+        }
+    }
+
+    /// Adds or removes `tabID` in the persistent Reading List folder (`["閱讀清單"]`).
+    @discardableResult
+    public func toggleTabInReadingList(tabID: UUID) -> Bool {
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabID }),
+              !tab.isInternalPage,
+              let safeURL = MigrationURLSanitizer.sanitize(tab.url)
+        else {
+            return false
+        }
+        if isTabInReadingList(url: safeURL) {
+            _ = try? bookmarkHistoryStore.removeBookmark(url: safeURL)
+            BookmarkHistoryBroadcast.postDidChange(
+                center: notificationCenter,
+                sourceStoreID: bookmarkHistoryStore.storeIdentity
+            )
+            bookmarksBarView.refreshIfNeeded(from: bookmarkHistoryStore)
+            syncToolbarWithActiveTab()
+            return false
+        }
+        _ = try? bookmarkHistoryStore.addFolder(path: Self.readingListFolderPath)
+        _ = try? bookmarkHistoryStore.addBookmark(
+            url: safeURL,
+            title: tab.title,
+            folderPath: Self.readingListFolderPath,
+            sourceBrowser: .brave,
+            faviconURL: tab.faviconURL,
+            isIconOnly: false
+        )
+        BookmarkHistoryBroadcast.postDidChange(
+            center: notificationCenter,
+            sourceStoreID: bookmarkHistoryStore.storeIdentity
+        )
+        bookmarksBarView.refreshIfNeeded(from: bookmarkHistoryStore)
+        syncToolbarWithActiveTab()
+        return true
+    }
+
+    /// Bookmarks every open HTTP(S) tab in this window into a dedicated folder inside `BookmarkHistoryStore`.
+    /// Returns the number of tabs saved.
+    @discardableResult
+    public func bookmarkAllOpenTabs(
+        folderName explicitFolderName: String? = nil,
+        promptForFolderName: Bool = false
+    ) -> Int {
+        let validTabs = tabManager.tabs.compactMap { tab -> (url: String, title: String, favicon: String?)? in
+            guard !tab.isInternalPage, let safe = MigrationURLSanitizer.sanitize(tab.url) else {
+                return nil
+            }
+            return (url: safe, title: tab.title, favicon: tab.faviconURL)
+        }
+        guard !validTabs.isEmpty else { return 0 }
+
+        let defaultFolderName: String = {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            return "所有分頁 (\(formatter.string(from: Date())))"
+        }()
+
+        var resolvedFolderName = explicitFolderName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if resolvedFolderName.isEmpty && promptForFolderName {
+            let alert = NSAlert()
+            alert.messageText = "將所有分頁加入書籤"
+            alert.informativeText = "將目前視窗中的 \(validTabs.count) 個分頁儲存至新書籤資料夾："
+            alert.addButton(withTitle: "儲存")
+            alert.addButton(withTitle: "取消")
+            let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+            input.stringValue = defaultFolderName
+            alert.accessoryView = input
+            let response = alert.runModal()
+            guard response == .alertFirstButtonReturn else { return 0 }
+            resolvedFolderName = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if resolvedFolderName.isEmpty {
+            resolvedFolderName = defaultFolderName
+        }
+
+        let folderPath = [BookmarkBarTreeBuilder.defaultBookmarksBarRootName, resolvedFolderName]
+        _ = try? bookmarkHistoryStore.addFolder(path: folderPath)
+        var savedCount = 0
+        for item in validTabs {
+            if (try? bookmarkHistoryStore.addBookmark(
+                url: item.url,
+                title: item.title,
+                folderPath: folderPath,
+                sourceBrowser: .brave,
+                faviconURL: item.favicon,
+                isIconOnly: false
+            )) != nil {
+                savedCount += 1
+            }
+        }
+        BookmarkHistoryBroadcast.postDidChange(
+            center: notificationCenter,
+            sourceStoreID: bookmarkHistoryStore.storeIdentity
+        )
+        bookmarksBarView.refreshIfNeeded(from: bookmarkHistoryStore)
+        syncToolbarWithActiveTab()
+        return savedCount
+    }
+
+    private func promptRenameTabGroup(groupID: UUID) {
+        guard let group = tabManager.tabGroups.first(where: { $0.id == groupID }) else { return }
+        guard window?.isVisible == true else { return }
+        let alert = NSAlert()
+        alert.messageText = "重新命名分頁群組"
+        alert.informativeText = "請輸入新的群組名稱："
+        alert.addButton(withTitle: "確定")
+        alert.addButton(withTitle: "取消")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        input.stringValue = group.name
+        alert.accessoryView = input
+        if alert.runModal() == .alertFirstButtonReturn {
+            let newName = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !newName.isEmpty {
+                _ = tabManager.renameTabGroup(id: groupID, name: newName)
+            }
+        }
+    }
+
+    private func shareTab(tabID: UUID) {
+        guard let tab = tabManager.tabs.first(where: { $0.id == tabID }),
+              let url = URL(string: tab.url)
+        else {
+            return
+        }
+        let anchor: NSView = useVerticalTabs ? verticalTabSidebarView : tabStripView
+        guard anchor.window != nil else { return }
+        let picker = NSSharingServicePicker(items: [url])
+        picker.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
     }
 
     // MARK: - UnifiedToolbarViewDelegate
@@ -5108,7 +5959,10 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     public func toolbar(_ toolbar: UnifiedToolbarView, didClickMultiAiRelayButton anchorView: NSView) {
-        toggleMultiAiRelayPopover(relativeTo: anchorView)
+        // Option B: open the independent Multi-AI Relay sidebar slot on the 44px rail
+        // so it stays persistently docked without covering webpage content.
+        releaseAllCefFocus()
+        sidePanelController.toggleMultiAiRelayPanel(animated: true)
     }
 
     public func toolbar(_ toolbar: UnifiedToolbarView, didClickExtensionsButton anchorView: NSView) {

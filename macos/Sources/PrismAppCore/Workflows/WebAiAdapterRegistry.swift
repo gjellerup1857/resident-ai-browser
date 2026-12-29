@@ -210,23 +210,38 @@ public final class WebAiAdapterRegistry: ObservableObject {
             hostPatterns: ["muse.ai", "chat.muse.ai"],
             inputSelectors: [
                 "textarea",
+                "div[contenteditable='true']",
                 "div[role='textbox'][contenteditable='true']",
+                "div[role='textbox']",
                 "input[type='text']",
             ],
             sendButtonSelectors: [
-                "button[type='submit']",
-                "button[aria-label*='Send']",
+                "button[aria-label*='傳送']",
                 "button[aria-label*='送出']",
+                "button[aria-label*='Send']",
+                "button[data-testid*='send']",
+                "button[type='submit']",
             ],
             streamingIndicatorSelectors: [
                 "button[aria-label*='Stop']",
                 "button[aria-label*='停止']",
-                "[aria-busy='true']",
+                "button[aria-label*='中斷']",
+                "button[data-testid*='stop']",
+                "[data-streaming='true']",
+                "[data-is-streaming='true']",
             ],
             responseContainerSelectors: [
                 "[data-role='assistant']",
+                "[data-message-author-role='assistant']",
+                "[data-author='assistant']",
                 ".assistant-message",
+                ".prose",
+                "[class*='prose']",
                 ".markdown",
+                "[class*='markdown']",
+                "[class*='assistant']",
+                "[class*='response']",
+                "[class*='message-content']",
                 "article",
             ],
             submitWithEnterKey: true
@@ -322,7 +337,7 @@ public final class WebAiAdapterRegistry: ObservableObject {
         if let rawStreaming, !rawStreaming.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             streamingList = [rawStreaming.trimmingCharacters(in: .whitespacesAndNewlines)]
         } else {
-            streamingList = ["button[aria-label*='Stop']", "button[aria-label*='停止']", "[aria-busy='true']"]
+            streamingList = ["button[aria-label*='Stop']", "button[aria-label*='停止']", "[data-is-streaming='true']", "[data-streaming='true']"]
         }
 
         let adapter = WebAiDomAdapter(

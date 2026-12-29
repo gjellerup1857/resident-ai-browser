@@ -942,6 +942,9 @@ public enum BrowserPreferencesBroadcast {
     public static let didChangeToolbarButtonsVisibilityNotification = Notification.Name(
         "com.projectprism.browser.toolbarButtonsVisibilityDidChange"
     )
+    public static let didChangeVerticalTabsNotification = Notification.Name(
+        "com.projectprism.browser.verticalTabsDidChange"
+    )
     public static let didChangeContentPreferencesNotification = Notification.Name(
         "com.projectprism.browser.contentPreferencesDidChange"
     )
@@ -986,6 +989,7 @@ public enum BrowserPreferencesBroadcast {
     public static let showAllBookmarksButtonUserInfoKey = "showAllBookmarksButton"
     public static let showAiToolboxButtonUserInfoKey = "showAiToolboxButton"
     public static let showWorkflowRecorderButtonUserInfoKey = "showWorkflowRecorderButton"
+    public static let useVerticalTabsUserInfoKey = "useVerticalTabs"
     public static let newTabUseAuroraBackgroundUserInfoKey = "newTabUseAuroraBackground"
     public static let newTabShowStatsCardUserInfoKey = "newTabShowStatsCard"
     public static let newTabShowQuickAccessCardUserInfoKey = "newTabShowQuickAccessCard"
@@ -1086,6 +1090,17 @@ public enum BrowserPreferencesBroadcast {
                 showAiToolboxButtonUserInfoKey: showAiToolboxButton,
                 showWorkflowRecorderButtonUserInfoKey: showWorkflowRecorderButton,
             ]
+        )
+    }
+
+    public static func postVerticalTabsChanged(
+        _ enabled: Bool,
+        center: NotificationCenter = .default
+    ) {
+        center.post(
+            name: didChangeVerticalTabsNotification,
+            object: nil,
+            userInfo: [useVerticalTabsUserInfoKey: enabled]
         )
     }
 
@@ -1396,6 +1411,7 @@ public struct BrowserPreferencesStore {
         public static let showAllBookmarksButton = "com.projectprism.browser.showAllBookmarksButton"
         public static let showAiToolboxButton = "com.projectprism.browser.showAiToolboxButton"
         public static let showWorkflowRecorderButton = "com.projectprism.browser.showWorkflowRecorderButton"
+        public static let useVerticalTabs = "com.projectprism.browser.useVerticalTabs"
 
         // Content
         public static let newTabUseAuroraBackground = "com.projectprism.browser.newTabUseAuroraBackground"
@@ -1610,6 +1626,14 @@ public struct BrowserPreferencesStore {
 
     public func saveSidePanelDisplayBehavior(_ behavior: SidePanelDisplayBehavior) {
         userDefaults?.set(behavior.rawValue, forKey: Keys.sidePanelDisplayBehavior)
+    }
+
+    public func loadUseVerticalTabs() -> Bool {
+        loadBool(forKey: Keys.useVerticalTabs, default: false)
+    }
+
+    public func saveUseVerticalTabs(_ enabled: Bool) {
+        saveBool(enabled, forKey: Keys.useVerticalTabs)
     }
 
     public func loadSidePanelPosition() -> SidePanelPosition {

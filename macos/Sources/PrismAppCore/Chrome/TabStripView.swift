@@ -1,6 +1,7 @@
 import AppKit
 
-/// Lightweight value snapshot rendered by a single Brave-style card in `TabStripView`.
+/// Lightweight value snapshot rendered by a single Brave-style card in `TabStripView`
+/// and `VerticalTabSidebarView`.
 public struct TabStripItemSnapshot: Equatable, Sendable {
     public let id: UUID
     public let title: String
@@ -9,6 +10,11 @@ public struct TabStripItemSnapshot: Equatable, Sendable {
     public let isSelected: Bool
     public let faviconURL: String?
     public let isHibernated: Bool
+    public let isPinned: Bool
+    public let isAudioMuted: Bool
+    public let groupID: UUID?
+    public let groupName: String?
+    public let groupColor: TabGroupColor?
 
     public init(
         id: UUID,
@@ -17,7 +23,12 @@ public struct TabStripItemSnapshot: Equatable, Sendable {
         blockedCount: Int,
         isSelected: Bool,
         faviconURL: String? = nil,
-        isHibernated: Bool = false
+        isHibernated: Bool = false,
+        isPinned: Bool = false,
+        isAudioMuted: Bool = false,
+        groupID: UUID? = nil,
+        groupName: String? = nil,
+        groupColor: TabGroupColor? = nil
     ) {
         self.id = id
         self.title = title
@@ -26,6 +37,11 @@ public struct TabStripItemSnapshot: Equatable, Sendable {
         self.isSelected = isSelected
         self.faviconURL = faviconURL
         self.isHibernated = isHibernated
+        self.isPinned = isPinned
+        self.isAudioMuted = isAudioMuted
+        self.groupID = groupID
+        self.groupName = groupName
+        self.groupColor = groupColor
     }
 }
 
@@ -37,12 +53,16 @@ public protocol TabStripViewDelegate: AnyObject {
     func tabStripView(_ view: TabStripView, didMoveTabFrom sourceIndex: Int, to destinationIndex: Int)
     func tabStripView(_ view: TabStripView, didClickTabSearchButton anchorView: NSView)
     func tabStripViewDidDoubleClickEmptySpace(_ view: TabStripView)
+    func tabStripView(_ view: TabStripView, contextMenuForTabWithID id: UUID) -> NSMenu?
+    func tabStripView(_ view: TabStripView, didToggleMuteForTabWithID id: UUID)
 }
 
 public extension TabStripViewDelegate {
     func tabStripView(_ view: TabStripView, didMoveTabFrom sourceIndex: Int, to destinationIndex: Int) {}
     func tabStripView(_ view: TabStripView, didClickTabSearchButton anchorView: NSView) {}
     func tabStripViewDidDoubleClickEmptySpace(_ view: TabStripView) {}
+    func tabStripView(_ view: TabStripView, contextMenuForTabWithID id: UUID) -> NSMenu? { nil }
+    func tabStripView(_ view: TabStripView, didToggleMuteForTabWithID id: UUID) {}
 }
 
 /// Brave-style top-row native AppKit tab strip (Layer 1, inline with macOS traffic lights).
@@ -60,6 +80,7 @@ public extension TabStripViewDelegate {
 public final class TabStripView: NSView {
     public static let stripHeight: CGFloat = 38
     public static let trafficLightLeadingInset: CGFloat = 78
+    public static let pinnedTabWidth: CGFloat = 38
     public static let maxTabWidth: CGFloat = 220
     public static let minTabWidth: CGFloat = 56
     public static let tabSpacing: CGFloat = 4
@@ -317,6 +338,9 @@ public final class TabStripView: NSView {
                     if card.hitsCloseButton(atPointInCard: pointInCard) {
                         return card.closeButtonView
                     }
+                    if card.hitsMuteButton(atPointInCard: pointInCard) {
+                        return card.muteButtonView
+                    }
                     return card
                 }
             }
@@ -410,6 +434,14 @@ public final class TabStripView: NSView {
                     guard let self else { return }
                     self.delegate?.tabStripView(self, didCloseTabWithID: id)
                 }
+                card.onToggleMute = { [weak self] id in
+                    guard let self else { return }
+                    self.delegate?.tabStripView(self, didToggleMuteForTabWithID: id)
+                }
+                card.onContextMenuRequested = { [weak self] id in
+                    guard let self else { return nil }
+                    return self.delegate?.tabStripView(self, contextMenuForTabWithID: id)
+                }
                 card.onMiddleClick = { [weak self] id in
                     self?.handleMiddleClick(onTabID: id)
                 }
@@ -444,13 +476,22 @@ public final class TabStripView: NSView {
 
     /// O(1) single-tab metadata update without touching sibling tabs.
     public func updateTab(_ snapshot: TabStripItemSnapshot, animated: Bool = false) {
+        let previousPinned = cardViewsByID[snapshot.id]?.isPinnedCard ?? false
         if snapshot.isSelected {
             selectedID = snapshot.id
         } else if selectedID == snapshot.id {
             selectedID = nil
         }
         cardViewsByID[snapshot.id]?.apply(snapshot, animated: animated)
+        if previousPinned != snapshot.isPinned {
+            recalculateTabWidths()
+        }
         refreshTabDividers()
+    }
+
+    /// Testable entry point returning the native right-click context menu for `id`.
+    public func contextMenuForTab(id: UUID) -> NSMenu? {
+        delegate?.tabStripView(self, contextMenuForTabWithID: id)
     }
 
     /// Testable entry point for middle-clicking a tab card (buttonNumber == 2) to close it.
@@ -498,28 +539,46 @@ public final class TabStripView: NSView {
         return card.convert(card.bounds, to: self)
     }
 
-    /// Computes dynamic tab width for the current strip width (`220pt` down to `56pt`).
+    /// Computes dynamic tab width for the current strip width (`38pt` pinned, `220pt` down to `56pt` regular).
     public func recalculateTabWidths() {
         let count = orderedIDs.count
         let available = availableWidthForTabs()
 
         guard count > 0 else {
             currentTabWidth = Self.maxTabWidth
-            scrollViewWidthConstraint?.constant = 0
+            if scrollViewWidthConstraint?.constant != 0 {
+                scrollViewWidthConstraint?.constant = 0
+            }
             return
         }
 
+        let pinnedCount = orderedIDs.reduce(into: 0) { acc, id in
+            if cardViewsByID[id]?.isPinnedCard == true { acc += 1 }
+        }
+        let regularCount = count - pinnedCount
         let totalSpacing = CGFloat(max(0, count - 1)) * Self.tabSpacing
-        let rawWidth = (available - totalSpacing) / CGFloat(count)
-        let targetWidth = min(Self.maxTabWidth, max(Self.minTabWidth, floor(rawWidth)))
+        let pinnedTotalWidth = CGFloat(pinnedCount) * Self.pinnedTabWidth
+
+        let targetWidth: CGFloat
+        if regularCount > 0 {
+            let remainingForRegular = max(Self.minTabWidth, available - totalSpacing - pinnedTotalWidth)
+            let rawWidth = remainingForRegular / CGFloat(regularCount)
+            targetWidth = min(Self.maxTabWidth, max(Self.minTabWidth, floor(rawWidth)))
+        } else {
+            targetWidth = Self.maxTabWidth
+        }
         currentTabWidth = targetWidth
 
         for id in orderedIDs {
-            cardViewsByID[id]?.updateTargetWidth(targetWidth)
+            guard let card = cardViewsByID[id] else { continue }
+            card.updateTargetWidth(card.isPinnedCard ? Self.pinnedTabWidth : targetWidth)
         }
 
-        let contentWidth = CGFloat(count) * targetWidth + totalSpacing
-        scrollViewWidthConstraint?.constant = min(available, contentWidth)
+        let contentWidth = pinnedTotalWidth + CGFloat(regularCount) * targetWidth + totalSpacing
+        let clampedScrollWidth = min(available, contentWidth)
+        if scrollViewWidthConstraint?.constant != clampedScrollWidth {
+            scrollViewWidthConstraint?.constant = clampedScrollWidth
+        }
     }
 
     private func applyTabSearchButtonVisibility() {
@@ -907,17 +966,27 @@ private final class TabCardView: NSView {
 
     var onSelect: ((UUID) -> Void)?
     var onClose: ((UUID) -> Void)?
+    var onToggleMute: ((UUID) -> Void)?
+    var onContextMenuRequested: ((UUID) -> NSMenu?)?
     var onMiddleClick: ((UUID) -> Void)?
     var onDragMoved: ((UUID, NSPoint) -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
 
     private let faviconView = NSImageView()
+    private let groupDotView = NSView()
+    private let groupUnderlineView = NSView()
     private let titleLabel = NSTextField(labelWithString: "新分頁")
+    private let muteButton = NSButton()
     private let closeButton = TabCloseButton()
     private let trailingDivider = NSView()
     private var widthConstraint: NSLayoutConstraint?
+    private var faviconLeadingConstraint: NSLayoutConstraint?
+    private var faviconCenterXConstraint: NSLayoutConstraint?
     private var titleTrailingToCloseConstraint: NSLayoutConstraint?
+    private var titleTrailingToMuteConstraint: NSLayoutConstraint?
     private var titleTrailingToEdgeConstraint: NSLayoutConstraint?
+    private var muteTrailingToCloseConstraint: NSLayoutConstraint?
+    private var muteTrailingToEdgeConstraint: NSLayoutConstraint?
     private var trackingArea: NSTrackingArea?
 
     private var currentSnapshot: TabStripItemSnapshot?
@@ -928,12 +997,20 @@ private final class TabCardView: NSView {
 
     private(set) var displayedFaviconURL: String?
 
+    var isPinnedCard: Bool {
+        currentSnapshot?.isPinned ?? false
+    }
+
     var isCloseButtonHidden: Bool {
         closeButton.isHidden
     }
 
     var closeButtonView: NSView {
         closeButton
+    }
+
+    var muteButtonView: NSView {
+        muteButton
     }
 
     var isSelectedOrHovered: Bool {
@@ -952,6 +1029,10 @@ private final class TabCardView: NSView {
         !closeButton.isHidden && closeButton.frame.insetBy(dx: -3, dy: -3).contains(localPoint)
     }
 
+    func hitsMuteButton(atPointInCard localPoint: NSPoint) -> Bool {
+        !muteButton.isHidden && muteButton.frame.insetBy(dx: -2, dy: -2).contains(localPoint)
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden, alphaValue > 0 else { return nil }
         let localPoint = convert(point, from: superview)
@@ -959,7 +1040,22 @@ private final class TabCardView: NSView {
         if hitsCloseButton(atPointInCard: localPoint) {
             return closeButton
         }
+        if hitsMuteButton(atPointInCard: localPoint) {
+            return muteButton
+        }
         return self
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onContextMenuRequested?(tabID)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let contextMenu = onContextMenuRequested?(tabID) {
+            NSMenu.popUpContextMenu(contextMenu, with: event, for: self)
+            return
+        }
+        super.rightMouseDown(with: event)
     }
 
     init(tabID: UUID, faviconCache: FaviconCache) {
@@ -990,10 +1086,30 @@ private final class TabCardView: NSView {
         faviconView.contentTintColor = TabStripPalette.globeIconTint
         faviconView.translatesAutoresizingMaskIntoConstraints = false
 
+        groupDotView.wantsLayer = true
+        groupDotView.layer?.cornerRadius = 3
+        groupDotView.isHidden = true
+        groupDotView.translatesAutoresizingMaskIntoConstraints = false
+
+        groupUnderlineView.wantsLayer = true
+        groupUnderlineView.layer?.cornerRadius = 1.25
+        groupUnderlineView.isHidden = true
+        groupUnderlineView.translatesAutoresizingMaskIntoConstraints = false
+
         titleLabel.font = .systemFont(ofSize: 12, weight: .regular)
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        muteButton.isBordered = false
+        muteButton.image = NSImage(systemSymbolName: "speaker.slash.fill", accessibilityDescription: "取消靜音")?
+            .withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+        muteButton.contentTintColor = TabStripPalette.chromeIconTint
+        muteButton.target = self
+        muteButton.action = #selector(handleToggleMute)
+        muteButton.toolTip = "點擊開啟分頁音訊"
+        muteButton.isHidden = true
+        muteButton.translatesAutoresizingMaskIntoConstraints = false
 
         closeButton.target = self
         closeButton.action = #selector(handleClose)
@@ -1002,24 +1118,49 @@ private final class TabCardView: NSView {
         trailingDivider.wantsLayer = true
         trailingDivider.translatesAutoresizingMaskIntoConstraints = false
 
+        addSubview(groupUnderlineView)
+        addSubview(groupDotView)
         addSubview(faviconView)
         addSubview(titleLabel)
+        addSubview(muteButton)
         addSubview(closeButton)
         addSubview(trailingDivider)
 
         let width = widthAnchor.constraint(equalToConstant: TabStripView.maxTabWidth)
         widthConstraint = width
 
+        let favLeading = faviconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9)
+        let favCenterX = faviconView.centerXAnchor.constraint(equalTo: centerXAnchor)
+        faviconLeadingConstraint = favLeading
+        faviconCenterXConstraint = favCenterX
+
         let trailingClose = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -4)
+        let trailingMute = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteButton.leadingAnchor, constant: -4)
         let trailingEdge = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
         titleTrailingToCloseConstraint = trailingClose
+        titleTrailingToMuteConstraint = trailingMute
         titleTrailingToEdgeConstraint = trailingEdge
+
+        let muteToClose = muteButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -3)
+        let muteToEdge = muteButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
+        muteTrailingToCloseConstraint = muteToClose
+        muteTrailingToEdgeConstraint = muteToEdge
 
         NSLayoutConstraint.activate([
             width,
             heightAnchor.constraint(equalToConstant: 30),
 
-            faviconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            groupUnderlineView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            groupUnderlineView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            groupUnderlineView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
+            groupUnderlineView.heightAnchor.constraint(equalToConstant: 2.5),
+
+            groupDotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            groupDotView.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            groupDotView.widthAnchor.constraint(equalToConstant: 6),
+            groupDotView.heightAnchor.constraint(equalToConstant: 6),
+
+            favLeading,
             faviconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             faviconView.widthAnchor.constraint(equalToConstant: 14),
             faviconView.heightAnchor.constraint(equalToConstant: 14),
@@ -1027,6 +1168,11 @@ private final class TabCardView: NSView {
             titleLabel.leadingAnchor.constraint(equalTo: faviconView.trailingAnchor, constant: 6),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             trailingEdge,
+
+            muteButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            muteButton.widthAnchor.constraint(equalToConstant: 15),
+            muteButton.heightAnchor.constraint(equalToConstant: 15),
+            muteToEdge,
 
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -1048,7 +1194,14 @@ private final class TabCardView: NSView {
     }
 
     func updateTargetWidth(_ width: CGFloat) {
-        widthConstraint?.constant = width
+        if widthConstraint?.constant != width {
+            widthConstraint?.constant = width
+        }
+        let isPinned = currentSnapshot?.isPinned ?? false
+        if isPinned {
+            titleLabel.isHidden = true
+            return
+        }
         // When compressed very narrowly, hide the title label cleanly if space is tight, keeping favicon/close usable.
         let isUltraCompact = width <= 64
         titleLabel.isHidden = isUltraCompact && !isCloseButtonHidden
@@ -1068,7 +1221,18 @@ private final class TabCardView: NSView {
         titleLabel.stringValue = "\(prefix)\(snapshot.title)"
         titleLabel.font = .systemFont(ofSize: 12, weight: snapshot.isSelected ? .medium : .regular)
         titleLabel.textColor = resolvedTitleColor(for: snapshot)
-        toolTip = snapshot.title
+
+        var tooltipParts: [String] = [snapshot.title]
+        if let groupName = snapshot.groupName, !groupName.isEmpty {
+            tooltipParts.append("群組：\(groupName)")
+        }
+        if snapshot.isPinned {
+            tooltipParts.append("已固定")
+        }
+        if snapshot.isAudioMuted {
+            tooltipParts.append("已靜音")
+        }
+        toolTip = tooltipParts.joined(separator: " · ")
 
         let hasFaviconURL = !(snapshot.faviconURL?.isEmpty ?? true)
         if faviconChanged || loadingChanged || (!hasFaviconURL && (titleChanged || selectionChanged)) {
@@ -1157,13 +1321,40 @@ private final class TabCardView: NSView {
 
     private func refreshInteractiveAppearance(animated: Bool) {
         let isSelected = currentSnapshot?.isSelected ?? false
-        let showClose = isSelected || isHovered
+        let isPinned = currentSnapshot?.isPinned ?? false
+        let isMuted = currentSnapshot?.isAudioMuted ?? false
+        let groupColor = currentSnapshot?.groupColor
+
+        let showClose = !isPinned && (isSelected || isHovered)
         closeButton.isHidden = !showClose
-        titleTrailingToCloseConstraint?.isActive = showClose
-        titleTrailingToEdgeConstraint?.isActive = !showClose
+        muteButton.isHidden = !isMuted
+        muteButton.contentTintColor = isSelected ? TabStripPalette.activeTitleText : TabStripPalette.chromeIconTint
+
+        faviconLeadingConstraint?.isActive = !isPinned
+        faviconCenterXConstraint?.isActive = isPinned
+
+        muteTrailingToCloseConstraint?.isActive = isMuted && showClose
+        muteTrailingToEdgeConstraint?.isActive = isMuted && !showClose
+
+        titleTrailingToMuteConstraint?.isActive = !isPinned && isMuted
+        titleTrailingToCloseConstraint?.isActive = !isPinned && !isMuted && showClose
+        titleTrailingToEdgeConstraint?.isActive = !isPinned && !isMuted && !showClose
+
         trailingDivider.isHidden = isSelected || isHovered || isDividerSuppressed
 
-        if let currentWidth = widthConstraint?.constant, currentWidth <= 64 {
+        if let groupColor, !isPinned {
+            groupUnderlineView.isHidden = false
+            groupDotView.isHidden = false
+            groupUnderlineView.layer?.backgroundColor = groupColor.nsColor.cgColor
+            groupDotView.layer?.backgroundColor = groupColor.nsColor.cgColor
+        } else {
+            groupUnderlineView.isHidden = true
+            groupDotView.isHidden = true
+        }
+
+        if isPinned {
+            titleLabel.isHidden = true
+        } else if let currentWidth = widthConstraint?.constant, currentWidth <= 64 {
             titleLabel.isHidden = showClose
         } else {
             titleLabel.isHidden = false
@@ -1228,8 +1419,14 @@ private final class TabCardView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            if let contextMenu = onContextMenuRequested?(tabID) {
+                NSMenu.popUpContextMenu(contextMenu, with: event, for: self)
+                return
+            }
+        }
         let locationInSelf = convert(event.locationInWindow, from: nil)
-        if hitsCloseButton(atPointInCard: locationInSelf) {
+        if hitsCloseButton(atPointInCard: locationInSelf) || hitsMuteButton(atPointInCard: locationInSelf) {
             return
         }
         dragOriginInWindow = event.locationInWindow
@@ -1263,5 +1460,9 @@ private final class TabCardView: NSView {
 
     @objc private func handleClose() {
         onClose?(tabID)
+    }
+
+    @objc private func handleToggleMute() {
+        onToggleMute?(tabID)
     }
 }

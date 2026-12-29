@@ -36,6 +36,12 @@ public final class BookmarkHistoryStore: Sendable {
         var historyByKey: [String: ImportedHistoryEntry] = [:]
         var customFolders: [[String]] = []
         var updatedAt: Date = Date(timeIntervalSince1970: 0)
+        var bookmarksVersion: UInt64 = 1
+    }
+
+    private struct PendingPersistState: @unchecked Sendable {
+        var workItem: DispatchWorkItem?
+        var isDirty: Bool = false
     }
 
     public static let defaultFileName = "bookmarks-history.json"
@@ -43,6 +49,22 @@ public final class BookmarkHistoryStore: Sendable {
     /// On-disk JSON destination (`nil` when initialized in `:memory:` mode).
     public let storageURL: URL?
     private let stateLock = OSAllocatedUnfairLock<StoreState>(initialState: StoreState())
+    private let persistStateLock = OSAllocatedUnfairLock<PendingPersistState>(initialState: PendingPersistState())
+    private let persistenceQueue = DispatchQueue(
+        label: "com.projectprism.bookmark-history.persist",
+        qos: .utility
+    )
+
+    /// Stable process-local identity token used in `BookmarkHistoryBroadcast` notifications
+    /// so the originating window can skip redundant 27 MB `reloadFromDisk()` round-trips.
+    public var storeIdentity: UInt {
+        UInt(bitPattern: ObjectIdentifier(self))
+    }
+
+    /// Monotonically increasing version counter bumped whenever bookmarks, folders, or favicons mutate.
+    public var bookmarksVersion: UInt64 {
+        stateLock.withLock { $0.bookmarksVersion }
+    }
 
     /// On-disk directory for migrated website favicon bitmaps alongside `bookmarks-history.json`
     /// (`nil` when initialized in `:memory:` mode).
@@ -85,10 +107,121 @@ public final class BookmarkHistoryStore: Sendable {
         try? reloadFromDisk()
     }
 
+    deinit {
+        flushPendingPersistence()
+    }
+
     /// Returns a point-in-time snapshot of all stored bookmarks, custom folders, and history entries.
     public func snapshot() -> BookmarkHistorySnapshot {
         stateLock.withLock { state in
             Self.makeSnapshot(from: state)
+        }
+    }
+
+    /// Lightweight O(1) lookup checking whether `rawURL` is bookmarked without copying history entries.
+    public func containsBookmark(url rawURL: String) -> Bool {
+        guard let safeURL = MigrationURLSanitizer.sanitize(rawURL) else {
+            return false
+        }
+        let key = MigrationURLSanitizer.normalizedKey(for: safeURL)
+        return stateLock.withLock { state in
+            state.bookmarksByKey[key] != nil
+        }
+    }
+
+    /// Lightweight snapshot containing ONLY bookmarks, custom folders, and the monotonic `bookmarksVersion`
+    /// (skips copying tens of thousands of browsing history entries on UI hot paths).
+    public func bookmarksBarSnapshot() -> (bookmarks: [ImportedBookmark], customFolders: [[String]], version: UInt64) {
+        stateLock.withLock { state in
+            let bookmarks = state.bookmarkOrder.compactMap { state.bookmarksByKey[$0] }
+            return (bookmarks: bookmarks, customFolders: state.customFolders, version: state.bookmarksVersion)
+        }
+    }
+
+    /// Returns up to `limit` most-recently-visited history entries without sorting tens of thousands of records.
+    public func recentHistory(limit: Int) -> [ImportedHistoryEntry] {
+        guard limit > 0 else { return [] }
+        return stateLock.withLock { state in
+            let total = state.historyOrder.count
+            guard total > 0 else { return [] }
+            if total <= limit * 4 {
+                let all = state.historyOrder.compactMap { state.historyByKey[$0] }
+                return Array(all.sorted { ($0.lastVisitedAt ?? .distantPast) > ($1.lastVisitedAt ?? .distantPast) }.prefix(limit))
+            }
+            var top: [ImportedHistoryEntry] = []
+            top.reserveCapacity(limit + 1)
+            var minTimestamp: Date = .distantPast
+            for key in state.historyOrder {
+                guard let entry = state.historyByKey[key] else { continue }
+                let ts = entry.lastVisitedAt ?? .distantPast
+                if top.count < limit {
+                    top.append(entry)
+                    if top.count == limit {
+                        top.sort { ($0.lastVisitedAt ?? .distantPast) > ($1.lastVisitedAt ?? .distantPast) }
+                        minTimestamp = top.last?.lastVisitedAt ?? .distantPast
+                    }
+                } else if ts > minTimestamp {
+                    top.append(entry)
+                    top.sort { ($0.lastVisitedAt ?? .distantPast) > ($1.lastVisitedAt ?? .distantPast) }
+                    top.removeLast()
+                    minTimestamp = top.last?.lastVisitedAt ?? .distantPast
+                }
+            }
+            if top.count < limit {
+                top.sort { ($0.lastVisitedAt ?? .distantPast) > ($1.lastVisitedAt ?? .distantPast) }
+            }
+            return top
+        }
+    }
+
+    /// Synchronously flushes any coalesced background disk write queued by `recordVisitAsync` / `updateFaviconURLAsync`.
+    public func flushPendingPersistence() {
+        guard let storageURL else { return }
+        let shouldWrite: Bool = persistStateLock.withLock { state in
+            state.workItem?.cancel()
+            state.workItem = nil
+            let dirty = state.isDirty
+            state.isDirty = false
+            return dirty
+        }
+        guard shouldWrite else { return }
+        let latest = snapshot()
+        persistenceQueue.sync {
+            try? Self.persistSnapshotToDisk(latest, destinationURL: storageURL)
+        }
+    }
+
+    private func persistSynchronously(_ snapshot: BookmarkHistorySnapshot) throws {
+        guard let storageURL else { return }
+        persistStateLock.withLock { state in
+            state.workItem?.cancel()
+            state.workItem = nil
+            state.isDirty = false
+        }
+        try persistenceQueue.sync {
+            try Self.persistSnapshotToDisk(snapshot, destinationURL: storageURL)
+        }
+    }
+
+    private func scheduleCoalescedBackgroundPersist(delaySeconds: TimeInterval = 1.5) {
+        guard let storageURL else { return }
+        persistStateLock.withLock { state in
+            state.isDirty = true
+            state.workItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let stillDirty: Bool = self.persistStateLock.withLock { s in
+                    let dirty = s.isDirty
+                    s.isDirty = false
+                    s.workItem = nil
+                    return dirty
+                }
+                guard stillDirty else { return }
+                let latest = self.snapshot()
+                try? Self.persistSnapshotToDisk(latest, destinationURL: storageURL)
+            }
+            state.workItem = item
+            persistenceQueue.asyncAfter(deadline: .now() + delaySeconds, execute: item)
         }
     }
 
@@ -173,6 +306,9 @@ public final class BookmarkHistoryStore: Sendable {
             }
 
             state.updatedAt = Date()
+            if importedBookmarksCount > 0 || deduplicatedBookmarksCount > 0 {
+                state.bookmarksVersion &+= 1
+            }
 
             let currentSnapshot = Self.makeSnapshot(from: state)
             let result = MergeOutcome(
@@ -185,9 +321,7 @@ public final class BookmarkHistoryStore: Sendable {
             return (result, currentSnapshot)
         }
 
-        if let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
-        }
+        try persistSynchronously(snapshotToPersist)
 
         return outcome
     }
@@ -207,6 +341,7 @@ public final class BookmarkHistoryStore: Sendable {
             }
             state.bookmarkOrder.removeAll { $0 == key }
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return Self.makeSnapshot(from: state)
         }
 
@@ -214,9 +349,7 @@ public final class BookmarkHistoryStore: Sendable {
             return false
         }
 
-        if let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
-        }
+        try persistSynchronously(snapshotToPersist)
         return true
     }
 
@@ -260,12 +393,11 @@ public final class BookmarkHistoryStore: Sendable {
                 state.bookmarkOrder.append(key)
             }
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return (entry, Self.makeSnapshot(from: state))
         }
 
-        if let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
-        }
+        try persistSynchronously(snapshotToPersist)
         return saved
     }
 
@@ -333,11 +465,12 @@ public final class BookmarkHistoryStore: Sendable {
             }
 
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return (updated, Self.makeSnapshot(from: state))
         }
 
-        if let snapshotToPersist, let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        if let snapshotToPersist {
+            try persistSynchronously(snapshotToPersist)
         }
         return updatedBookmark
     }
@@ -399,16 +532,77 @@ public final class BookmarkHistoryStore: Sendable {
 
             guard didMutate else { return nil }
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return Self.makeSnapshot(from: state)
         }
 
         guard let snapshotToPersist else {
             return false
         }
-        if let storageURL {
-            try? Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        try? persistSynchronously(snapshotToPersist)
+        BookmarkHistoryBroadcast.postDidChange(center: notificationCenter, sourceStoreID: storeIdentity)
+        return true
+    }
+
+    /// Non-blocking variant of `updateFaviconURL` for live browser main-thread hot paths:
+    /// updates in-memory bookmarks immediately, coalesces 27 MB JSON persistence onto a background
+    /// utility queue, and tags the broadcast with `storeIdentity` to avoid redundant `reloadFromDisk()`.
+    @discardableResult
+    public func updateFaviconURLAsync(
+        _ faviconURL: String,
+        forPageURL pageURL: String,
+        notificationCenter: NotificationCenter = .default
+    ) -> Bool {
+        guard let safeFaviconURL = MigrationURLSanitizer.sanitize(faviconURL),
+              let safePageURL = MigrationURLSanitizer.sanitize(pageURL)
+        else {
+            return false
         }
-        BookmarkHistoryBroadcast.postDidChange(center: notificationCenter)
+
+        let targetKey = MigrationURLSanitizer.normalizedKey(for: safePageURL)
+        let targetHost = URL(string: safePageURL)?.host?.lowercased()
+
+        let didMutate: Bool = stateLock.withLock { state in
+            var mutated = false
+            for key in state.bookmarkOrder {
+                guard let existing = state.bookmarksByKey[key] else { continue }
+                let isExactMatch = (key == targetKey)
+                let isHostBackfill: Bool
+                if !isExactMatch,
+                   existing.faviconURL == nil,
+                   let targetHost,
+                   let existingHost = URL(string: existing.url)?.host?.lowercased(),
+                   existingHost == targetHost
+                {
+                    isHostBackfill = true
+                } else {
+                    isHostBackfill = false
+                }
+                guard isExactMatch || isHostBackfill else { continue }
+                if existing.faviconURL == safeFaviconURL {
+                    continue
+                }
+                state.bookmarksByKey[key] = ImportedBookmark(
+                    url: existing.url,
+                    title: existing.title,
+                    folderPath: existing.folderPath,
+                    sourceBrowser: existing.sourceBrowser,
+                    dateAdded: existing.dateAdded,
+                    faviconURL: safeFaviconURL,
+                    isIconOnly: existing.isIconOnly
+                )
+                mutated = true
+            }
+            if mutated {
+                state.updatedAt = Date()
+                state.bookmarksVersion &+= 1
+            }
+            return mutated
+        }
+
+        guard didMutate else { return false }
+        scheduleCoalescedBackgroundPersist(delaySeconds: 1.5)
+        BookmarkHistoryBroadcast.postDidChange(center: notificationCenter, sourceStoreID: storeIdentity)
         return true
     }
 
@@ -427,11 +621,12 @@ public final class BookmarkHistoryStore: Sendable {
             }
             state.customFolders.append(cleaned)
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return Self.makeSnapshot(from: state)
         }
 
-        if let snapshotToPersist, let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        if let snapshotToPersist {
+            try persistSynchronously(snapshotToPersist)
         }
         return cleaned
     }
@@ -493,11 +688,12 @@ public final class BookmarkHistoryStore: Sendable {
                 return (false, nil)
             }
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return (true, Self.makeSnapshot(from: state))
         }
 
-        if let snapshotToPersist, let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        if let snapshotToPersist {
+            try persistSynchronously(snapshotToPersist)
         }
         return didChange ? newPath : nil
     }
@@ -539,11 +735,12 @@ public final class BookmarkHistoryStore: Sendable {
             }
 
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return (removedCount, Self.makeSnapshot(from: state))
         }
 
-        if let snapshotToPersist, let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        if let snapshotToPersist {
+            try persistSynchronously(snapshotToPersist)
         }
         return removedBookmarksCount
     }
@@ -609,11 +806,12 @@ public final class BookmarkHistoryStore: Sendable {
 
             state.bookmarkOrder.insert(sourceKey, at: min(insertIndex, state.bookmarkOrder.count))
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return (true, Self.makeSnapshot(from: state))
         }
 
-        if moved, let snapshotToPersist, let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        if moved, let snapshotToPersist {
+            try persistSynchronously(snapshotToPersist)
         }
         return moved
     }
@@ -726,11 +924,12 @@ public final class BookmarkHistoryStore: Sendable {
             }
 
             state.updatedAt = Date()
+            state.bookmarksVersion &+= 1
             return (true, Self.makeSnapshot(from: state))
         }
 
-        if moved, let snapshotToPersist, let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        if moved, let snapshotToPersist {
+            try persistSynchronously(snapshotToPersist)
         }
         return moved
     }
@@ -757,9 +956,7 @@ public final class BookmarkHistoryStore: Sendable {
             return false
         }
 
-        if let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
-        }
+        try persistSynchronously(snapshotToPersist)
         return true
     }
 
@@ -809,8 +1006,8 @@ public final class BookmarkHistoryStore: Sendable {
             return (removed, Self.makeSnapshot(from: state))
         }
 
-        if let snapshotToPersist, let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        if let snapshotToPersist {
+            try persistSynchronously(snapshotToPersist)
         }
         return removedCount
     }
@@ -864,13 +1061,62 @@ public final class BookmarkHistoryStore: Sendable {
             return Self.makeSnapshot(from: state)
         }
 
-        if let storageURL {
-            try Self.persistSnapshotToDisk(snapshotToPersist, destinationURL: storageURL)
+        try persistSynchronously(snapshotToPersist)
+    }
+
+    /// Non-blocking variant of `recordVisit` for main-thread navigation hot paths:
+    /// updates in-memory history immediately and coalesces full JSON serialization + `fsync`
+    /// onto a background utility queue so 20+ MB history stores never stutter the UI thread.
+    public func recordVisitAsync(url: String, title: String, visitedAt: Date = Date()) {
+        guard let safeURL = MigrationURLSanitizer.sanitize(url) else {
+            return
         }
+        let key = MigrationURLSanitizer.normalizedKey(for: safeURL)
+        let cleanedExplicitTitle = title
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        stateLock.withLock { state in
+            if let existing = state.historyByKey[key] {
+                let (nextVisits, overflow) = existing.visitCount.addingReportingOverflow(1)
+                let updatedVisits = overflow ? Int.max : nextVisits
+                let updatedVisitedAt = Self.latestDate(existing.lastVisitedAt, visitedAt)
+                let updatedTitle = cleanedExplicitTitle.isEmpty ? existing.title : cleanedExplicitTitle
+
+                state.historyByKey[key] = ImportedHistoryEntry(
+                    url: existing.url,
+                    title: updatedTitle,
+                    visitCount: updatedVisits,
+                    lastVisitedAt: updatedVisitedAt,
+                    sourceBrowser: existing.sourceBrowser
+                )
+                if state.historyOrder.first != key {
+                    state.historyOrder.removeAll { $0 == key }
+                    state.historyOrder.insert(key, at: 0)
+                }
+            } else {
+                let resolvedTitle = cleanedExplicitTitle.isEmpty
+                    ? MigrationURLSanitizer.cleanTitle(nil, fallbackURL: safeURL)
+                    : cleanedExplicitTitle
+                state.historyByKey[key] = ImportedHistoryEntry(
+                    url: safeURL,
+                    title: resolvedTitle,
+                    visitCount: 1,
+                    lastVisitedAt: visitedAt,
+                    sourceBrowser: .chrome
+                )
+                state.historyOrder.insert(key, at: 0)
+            }
+            state.updatedAt = Date()
+        }
+
+        scheduleCoalescedBackgroundPersist(delaySeconds: 1.5)
     }
 
     /// Reloads persisted state from `<dataDir>/bookmarks-history.json`, re-sanitizing all URLs.
     public func reloadFromDisk() throws {
+        flushPendingPersistence()
         guard let storageURL else { return }
         guard FileManager.default.fileExists(atPath: storageURL.path) else {
             stateLock.withLock { $0 = StoreState() }
@@ -950,12 +1196,25 @@ public final class BookmarkHistoryStore: Sendable {
         }
 
         let finalState = nextState
-        stateLock.withLock { $0 = finalState }
+        stateLock.withLock { state in
+            var updated = finalState
+            updated.bookmarksVersion = state.bookmarksVersion &+ 1
+            state = updated
+        }
     }
 
     /// Clears all in-memory entries and removes the persisted JSON file if present.
     public func removeAll() throws {
-        stateLock.withLock { $0 = StoreState() }
+        persistStateLock.withLock { state in
+            state.workItem?.cancel()
+            state.workItem = nil
+            state.isDirty = false
+        }
+        stateLock.withLock { state in
+            let nextVersion = state.bookmarksVersion &+ 1
+            state = StoreState()
+            state.bookmarksVersion = nextVersion
+        }
         if let storageURL, FileManager.default.fileExists(atPath: storageURL.path) {
             do {
                 try FileManager.default.removeItem(at: storageURL)

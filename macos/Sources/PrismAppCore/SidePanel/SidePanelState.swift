@@ -66,8 +66,10 @@ public enum SidePanelLayoutMode: String, CaseIterable, Codable, Hashable, Sendab
 public enum SidePanelContentKind: String, Codable, Hashable, Sendable {
     /// Independent CEF `@sidepanel` webpage container (`webContentHostSlot`).
     case web
-    /// Native AppKit / SwiftUI custom sidebar panel slot (e.g. Ora AI).
+    /// Native AppKit / SwiftUI custom sidebar panel slot (Ora AI).
     case oraAI
+    /// Native AppKit / SwiftUI Multi-AI Tab Relay sidebar panel slot.
+    case multiAiRelay
 }
 
 /// Lightweight snapshot of the active main browser tab used when pinning it into the 44px Side Panel Rail.

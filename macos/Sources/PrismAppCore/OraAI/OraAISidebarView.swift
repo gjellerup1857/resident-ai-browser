@@ -28,6 +28,8 @@ public final class OraAIViewModel: ObservableObject {
     public var onRequestPageContext: (@MainActor () async -> OraAIPageContext?)?
     /// Callback invoked when the user clicks "前往設定" (e.g. missing API key or gear icon).
     public var onOpenSettings: (@MainActor (OraAIProvider?) -> Void)?
+    /// Callback invoked when the user clicks "啟用瀏覽器操控 (MCP)" directly inside Ora AI's MCP popover.
+    public var onRequestEnableBrowserMcp: (@MainActor () async -> Bool)?
 
     @Published public var activeConversation: OraAIConversation
     @Published public var inputText: String = ""
@@ -37,6 +39,7 @@ public final class OraAIViewModel: ObservableObject {
     @Published public var isHistoryPopoverPresented: Bool = false
     @Published public var isMcpPopoverPresented: Bool = false
     @Published public var isSyncingMcpTools: Bool = false
+    @Published public var isEnablingBrowserMcp: Bool = false
     @Published public var disabledMcpServerIDsForSession: Set<String> = []
     @Published public var pendingToolConfirmation: OraMcpPendingToolConfirmation?
     @Published public var errorMessage: String?
@@ -60,7 +63,8 @@ public final class OraAIViewModel: ObservableObject {
         coreService: PrismCoreService? = nil,
         zeroAIGuard: OraAIZeroAIDomainGuard = OraAIZeroAIDomainGuard(),
         onRequestPageContext: (@MainActor () async -> OraAIPageContext?)? = nil,
-        onOpenSettings: (@MainActor (OraAIProvider?) -> Void)? = nil
+        onOpenSettings: (@MainActor (OraAIProvider?) -> Void)? = nil,
+        onRequestEnableBrowserMcp: (@MainActor () async -> Bool)? = nil
     ) {
         self.configStore = configStore
         self.mcpManager = mcpManager
@@ -69,6 +73,7 @@ public final class OraAIViewModel: ObservableObject {
         self.zeroAIGuard = zeroAIGuard
         self.onRequestPageContext = onRequestPageContext
         self.onOpenSettings = onOpenSettings
+        self.onRequestEnableBrowserMcp = onRequestEnableBrowserMcp
         self.includePageContext = configStore.settings.includePageContextByDefault
 
         if let latest = configStore.conversations.first {
@@ -423,9 +428,12 @@ public final class OraAIViewModel: ObservableObject {
             self.activeConversation.messages.append(assistantPlaceholder)
             self.persistActiveConversationIfNonEmpty()
 
-            // 4. Dispatch real multi-round MCP tool-calling loop when external MCP tools are active,
+            // 4. Dispatch real multi-round MCP tool-calling loop when external or built-in Prism MCP tools are active,
             //    otherwise stream directly via SSE / NDJSON for lowest TTFT.
             do {
+                if self.mcpManager === OraMcpClientManager.shared {
+                    _ = self.mcpManager.syncBuiltInFromRunningLocalServerIfAvailable()
+                }
                 if self.enabledMcpServerCount > 0 {
                     await self.mcpManager.syncEnabledServersIfNeeded(
                         excludingServerIDs: self.disabledMcpServerIDsForSession
@@ -1139,7 +1147,7 @@ public struct OraAISidebarView: View {
     private var mcpServersPopover: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("外部 MCP 工具")
+                Text("MCP 瀏覽器與外部工具")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.primaryText)
                 Spacer()
@@ -1159,6 +1167,65 @@ public struct OraAISidebarView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+
+            Divider()
+
+            // Built-in Prism Browser Control MCP quick status / one-click activation bar.
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(viewModel.mcpManager.isBuiltInPrismBrowserMcpConnected ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(
+                        viewModel.mcpManager.isBuiltInPrismBrowserMcpConnected
+                            ? "Prism 瀏覽器操控已連線"
+                            : "尚未啟用瀏覽器操控 (MCP)"
+                    )
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+                    if let remote = viewModel.mcpManager.builtInRemotePublicEndpoint, !remote.isEmpty {
+                        Text("已與遠端 MCP 同步：\(remote)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if viewModel.mcpManager.isBuiltInPrismBrowserMcpConnected {
+                        Text("Ora AI 可直接透過 MCP 讀寫與操作分頁")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.secondaryText)
+                    } else {
+                        Text("啟用後 Ora AI 即可直接操縱瀏覽器分頁")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.secondaryText)
+                    }
+                }
+                Spacer(minLength: 4)
+                if !viewModel.mcpManager.isBuiltInPrismBrowserMcpConnected,
+                   let enableAction = viewModel.onRequestEnableBrowserMcp
+                {
+                    Button {
+                        viewModel.isEnablingBrowserMcp = true
+                        Task {
+                            _ = await enableAction()
+                            await viewModel.syncEnabledMcpServers()
+                            viewModel.isEnablingBrowserMcp = false
+                        }
+                    } label: {
+                        if viewModel.isEnablingBrowserMcp {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Text("啟用")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(viewModel.isEnablingBrowserMcp)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(theme.subtleSurface.opacity(0.65))
 
             Divider()
 
@@ -1761,7 +1828,8 @@ public final class OraAISidebarHostingView: NSView {
         coreService: PrismCoreService? = nil,
         topBannerView: AnyView? = nil,
         onRequestPageContext: (@MainActor () async -> OraAIPageContext?)? = nil,
-        onOpenSettings: (@MainActor (OraAIProvider?) -> Void)? = nil
+        onOpenSettings: (@MainActor (OraAIProvider?) -> Void)? = nil,
+        onRequestEnableBrowserMcp: (@MainActor () async -> Bool)? = nil
     ) {
         let vm = OraAIViewModel(
             configStore: configStore,
@@ -1769,7 +1837,8 @@ public final class OraAISidebarHostingView: NSView {
             client: client,
             coreService: coreService,
             onRequestPageContext: onRequestPageContext,
-            onOpenSettings: onOpenSettings
+            onOpenSettings: onOpenSettings,
+            onRequestEnableBrowserMcp: onRequestEnableBrowserMcp
         )
         self.init(viewModel: vm, topBannerView: topBannerView)
     }
@@ -1786,7 +1855,8 @@ public final class OraAISidebarHostingView: NSView {
         coreService: PrismCoreService? = nil,
         topBannerView: AnyView? = nil,
         onRequestPageContext: (@MainActor () async -> OraAIPageContext?)? = nil,
-        onOpenSettings: (@MainActor (OraAIProvider?) -> Void)? = nil
+        onOpenSettings: (@MainActor (OraAIProvider?) -> Void)? = nil,
+        onRequestEnableBrowserMcp: (@MainActor () async -> Bool)? = nil
     ) -> OraAISidebarHostingView {
         OraAISidebarHostingView(
             configStore: configStore,
@@ -1794,7 +1864,8 @@ public final class OraAISidebarHostingView: NSView {
             coreService: coreService,
             topBannerView: topBannerView,
             onRequestPageContext: onRequestPageContext,
-            onOpenSettings: onOpenSettings
+            onOpenSettings: onOpenSettings,
+            onRequestEnableBrowserMcp: onRequestEnableBrowserMcp
         )
     }
 

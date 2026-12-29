@@ -841,6 +841,10 @@ public final class OraMcpClientManager: ObservableObject {
         public static let servers = "com.projectprism.browser.oraAI.mcpServers.v1"
     }
 
+    /// Canonical ID of the built-in auto-synced Prism Browser MCP server (`127.0.0.1:<port>/mcp`).
+    /// Ephemeral bearer tokens are kept strictly in memory (`RedactedSecretValue`) and never serialized to disk.
+    public static let builtInPrismBrowserServerID = "builtin.prism.browser_mcp"
+
     public static let shared = OraMcpClientManager()
 
     public let keychainStore: PrismKeychainStore
@@ -851,9 +855,12 @@ public final class OraMcpClientManager: ObservableObject {
 
     @Published public private(set) var servers: [OraMcpServerConfig] = []
     @Published public private(set) var connectionStates: [String: OraMcpConnectionState] = [:]
+    /// Non-nil when the built-in Prism Browser MCP is synchronized alongside an active Remote MCP HTTPS tunnel.
+    @Published public private(set) var builtInRemotePublicEndpoint: String?
 
     private var stdioSessions: [String: OraMcpStdioSession] = [:]
     private var httpSessionIDs: [String: String] = [:]
+    private var inMemoryBearerTokens: [String: RedactedSecretValue] = [:]
 
     public init(
         keychainStore: PrismKeychainStore = .system(),
@@ -980,6 +987,102 @@ public final class OraMcpClientManager: ObservableObject {
         return (try? keychainStore.hasSecret(for: identifier)) ?? false
     }
 
+    /// Whether the built-in Prism Browser MCP server is currently registered and enabled for Ora AI.
+    public var isBuiltInPrismBrowserMcpConnected: Bool {
+        servers.contains { $0.id == Self.builtInPrismBrowserServerID && $0.isEnabled }
+    }
+
+    /// Registers or updates the built-in Prism Browser MCP loopback server (`127.0.0.1:<port>/mcp`)
+    /// so Ora AI and the Side Panel Web-LLM MCP Bridge can directly control browser tabs whenever
+    /// Local MCP or Remote MCP is running. Rejects any non-loopback endpoint URL.
+    @discardableResult
+    public func syncBuiltInPrismBrowserMcp(
+        endpointURL: URL,
+        bearerToken: RedactedSecretValue?,
+        remotePublicEndpoint: String? = nil
+    ) -> Bool {
+        guard endpointURL.scheme?.lowercased() == "http",
+              endpointURL.host == "127.0.0.1",
+              let port = endpointURL.port, port > 0
+        else {
+            return false
+        }
+
+        let urlString = endpointURL.absoluteString
+        if let bearerToken, !bearerToken.isEmpty {
+            inMemoryBearerTokens[Self.builtInPrismBrowserServerID] = bearerToken
+        } else {
+            inMemoryBearerTokens.removeValue(forKey: Self.builtInPrismBrowserServerID)
+        }
+        builtInRemotePublicEndpoint = remotePublicEndpoint
+
+        if let idx = servers.firstIndex(where: { $0.id == Self.builtInPrismBrowserServerID }) {
+            let endpointChanged = (servers[idx].endpointURL != urlString)
+            servers[idx].endpointURL = urlString
+            servers[idx].requiresBearerToken = (bearerToken != nil)
+            if endpointChanged {
+                httpSessionIDs.removeValue(forKey: Self.builtInPrismBrowserServerID)
+                servers[idx].cachedTools = []
+            }
+        } else {
+            // Built-in Rust `prism-mcp-server` already enforces PrismGuard (Zero-AI, Taint, Red-Action NSPanel),
+            // so `requireConfirmationForWriteTools` is false to avoid redundant double confirmation prompts.
+            let builtIn = OraMcpServerConfig(
+                id: Self.builtInPrismBrowserServerID,
+                name: "Prism 瀏覽器控制 (MCP)",
+                transport: .streamableHTTP,
+                isEnabled: true,
+                endpointURL: urlString,
+                requiresBearerToken: bearerToken != nil,
+                timeoutSeconds: 30,
+                requireConfirmationForWriteTools: false
+            )
+            servers.insert(builtIn, at: 0)
+        }
+        OraAIBroadcast.postMcpServersChanged(center: notificationCenter)
+        return true
+    }
+
+    /// Removes the ephemeral built-in Prism Browser MCP entry and wipes its in-memory bearer token.
+    public func clearBuiltInPrismBrowserMcp() {
+        inMemoryBearerTokens.removeValue(forKey: Self.builtInPrismBrowserServerID)
+        builtInRemotePublicEndpoint = nil
+        disconnectServer(id: Self.builtInPrismBrowserServerID)
+        let before = servers.count
+        servers.removeAll { $0.id == Self.builtInPrismBrowserServerID }
+        connectionStates.removeValue(forKey: Self.builtInPrismBrowserServerID)
+        if servers.count != before {
+            OraAIBroadcast.postMcpServersChanged(center: notificationCenter)
+        }
+    }
+
+    /// Automatically pulls the currently running `LocalMcpServerController.shared` (including when
+    /// Remote MCP Tunnel is active) into `OraMcpClientManager` without any manual copy-paste.
+    @discardableResult
+    public func syncBuiltInFromRunningLocalServerIfAvailable(
+        localController: LocalMcpServerController = .shared,
+        remoteTunnel: RemoteMcpTunnelController = .shared
+    ) -> Bool {
+        localController.refreshProcessState()
+        guard localController.isRunning, let endpointURL = localController.endpointURL else {
+            return false
+        }
+        let token = try? localController.readBearerToken()
+        let remoteURL = remoteTunnel.isRunning ? remoteTunnel.status?.publicMcpEndpoint : nil
+        return syncBuiltInPrismBrowserMcp(
+            endpointURL: endpointURL,
+            bearerToken: token,
+            remotePublicEndpoint: remoteURL
+        )
+    }
+
+    private func resolveBearerToken(for config: OraMcpServerConfig) -> RedactedSecretValue? {
+        if let ephemeral = inMemoryBearerTokens[config.id], !ephemeral.isEmpty {
+            return ephemeral
+        }
+        return try? keychainStore.getSecret(for: config.bearerTokenSecretIdentifier)
+    }
+
     // MARK: - Tool Discovery & Live Connection
 
     /// Available tools across all enabled servers (optionally excluding session-disabled server IDs).
@@ -1024,7 +1127,7 @@ public final class OraMcpClientManager: ObservableObject {
                 tools = try await session.listTools()
 
             case .streamableHTTP:
-                let token = try? keychainStore.getSecret(for: config.bearerTokenSecretIdentifier)
+                let token = resolveBearerToken(for: config)
                 let (sessionID, listedTools) = try await httpClient.initializeAndListTools(
                     config: config,
                     bearerToken: token
@@ -1103,7 +1206,7 @@ public final class OraMcpClientManager: ObservableObject {
             return output
 
         case .streamableHTTP:
-            let token = try? keychainStore.getSecret(for: config.bearerTokenSecretIdentifier)
+            let token = resolveBearerToken(for: config)
             let (output, updatedSessionID) = try await httpClient.callTool(
                 config: config,
                 bearerToken: token,
@@ -1193,7 +1296,8 @@ public final class OraMcpClientManager: ObservableObject {
 
     private func persistServers() {
         guard let defaults = userDefaults else { return }
-        if let data = try? JSONEncoder().encode(servers) {
+        let persistable = servers.filter { $0.id != Self.builtInPrismBrowserServerID }
+        if let data = try? JSONEncoder().encode(persistable) {
             defaults.set(data, forKey: Keys.servers)
         }
     }
@@ -1216,7 +1320,11 @@ public final class OraMcpClientManager: ObservableObject {
             guard let self else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let reloaded = Self.loadServers(from: self.userDefaults)
+                let existingBuiltIn = self.servers.first { $0.id == Self.builtInPrismBrowserServerID }
+                var reloaded = Self.loadServers(from: self.userDefaults)
+                if let existingBuiltIn {
+                    reloaded.insert(existingBuiltIn, at: 0)
+                }
                 if reloaded != self.servers {
                     self.servers = reloaded
                 }

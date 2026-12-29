@@ -240,6 +240,10 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     public var activeMainTabProvider: (() -> SidePanelMainTabSnapshot?)?
     /// Optional integration hook invoked when the user selects the Ora AI entry button on the 44px rail.
     public var onSelectOraAI: (() -> Void)?
+    /// Optional integration hook invoked when the user selects the independent Multi-AI Relay entry button on the 44px rail.
+    public var onSelectMultiAiRelay: (() -> Void)?
+    /// Optional integration hook invoked when the user clicks the MCP Bridge button on the 44px rail.
+    public var onClickMcpBridgeButton: ((NSView) -> Void)?
 
     // MARK: - SidePanelSlotProviding
 
@@ -269,7 +273,7 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
                     aiReadEnabled: state.isAiReadEnabled,
                     animated: animated
                 )
-            } else if state.activeContentKind == .oraAI {
+            } else if state.activeContentKind == .oraAI || state.activeContentKind == .multiAiRelay {
                 _ = setLayoutMode(targetMode, animated: animated)
             } else if !hasLiveWebContents {
                 _ = try? open(
@@ -306,6 +310,11 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
     /// Currently mounted custom native panel view (e.g. Ora AI), if any.
     public var customPanelView: NSView? {
         railView.mountedCustomPanelView
+    }
+
+    /// Currently mounted Multi-AI Relay sidebar panel view, if any.
+    public var relayPanelView: NSView? {
+        railView.mountedRelayPanelView
     }
 
     public var currentUrl: String? {
@@ -504,6 +513,50 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
         } else {
             showOraAIPanel(animated: animated)
         }
+    }
+
+    // MARK: - Independent Multi-AI Tab Relay Sidebar Slot (Option B)
+
+    /// Mounts or clears the native `MultiAiRelayHostingView` inside the dedicated relay slot
+    /// without disturbing Ora AI or the independent CEF webpage view.
+    public func setRelayPanelView(_ view: NSView?) {
+        railView.setRelayPanelView(view)
+    }
+
+    /// Expands the Side Panel and switches the content pane to the independent Multi-AI Tab Relay slot.
+    public func showMultiAiRelayPanel(animated: Bool = false) {
+        state.isFeatureEnabled = true
+        state.shouldResetToGoogleOnNextOpen = false
+        state.activeContentKind = .multiAiRelay
+        state.activePinnedAppID = nil
+        state.layoutMode = .expanded
+        lastNonDisabledMode = .expanded
+        modeBeforeCollapse = .expanded
+        clearNavigationError()
+        onSelectMultiAiRelay?()
+        commitState(animated: animated)
+    }
+
+    /// Toggles the Multi-AI Tab Relay sidebar panel between expanded and collapsed 44px rail.
+    public func toggleMultiAiRelayPanel(animated: Bool = false) {
+        if state.layoutMode == .expanded && state.activeContentKind == .multiAiRelay {
+            _ = setLayoutMode(.railOnly, animated: animated)
+        } else {
+            showMultiAiRelayPanel(animated: animated)
+        }
+    }
+
+    /// Updates visual readiness/active status on the 44px rail MCP Bridge button.
+    public func updateMcpBridgeStatus(
+        isMcpReady: Bool,
+        isBridgeActive: Bool,
+        isRemoteActive: Bool
+    ) {
+        railView.updateMcpBridgeStatus(
+            isMcpReady: isMcpReady,
+            isBridgeActive: isBridgeActive,
+            isRemoteActive: isRemoteActive
+        )
     }
 
     /// Switches the expanded content pane back to the isolated CEF webpage view.
@@ -1233,6 +1286,14 @@ public final class SidePanelController: SidePanelSlotProviding, SidePanelRailVie
 
     public func sidePanelRailViewDidClickOraAI(_ view: SidePanelRailView) {
         toggleOraAIPanel(animated: true)
+    }
+
+    public func sidePanelRailViewDidClickMultiAiRelay(_ view: SidePanelRailView) {
+        toggleMultiAiRelayPanel(animated: true)
+    }
+
+    public func sidePanelRailView(_ view: SidePanelRailView, didClickMcpBridgeButton anchorView: NSView) {
+        onClickMcpBridgeButton?(anchorView)
     }
 
     public func sidePanelRailViewDidClickAddActiveTab(_ view: SidePanelRailView) {

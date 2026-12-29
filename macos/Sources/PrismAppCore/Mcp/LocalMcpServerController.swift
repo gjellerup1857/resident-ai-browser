@@ -692,13 +692,31 @@ public final class LocalMcpServerController: ObservableObject {
             startupTimeoutSeconds: startupTimeoutSeconds
         )
 
-        return LocalMcpServerStatus(
+        let status = LocalMcpServerStatus(
             boundAddress: payload.bindAddr,
             endpointURL: endpointURL,
             tokenFilePath: payload.tokenFile,
             pid: resolvedPID,
             executablePath: executableURL.path
         )
+
+        if self === Self.shared {
+            let remoteEndpoint = RemoteMcpTunnelController.shared.isRunning
+                ? RemoteMcpTunnelController.shared.status?.publicMcpEndpoint
+                : (trimmedRemoteHost.map { "https://\($0)\(trimmedBasePath ?? "")/mcp" })
+            OraMcpClientManager.shared.syncBuiltInPrismBrowserMcp(
+                endpointURL: endpointURL,
+                bearerToken: tokenValue,
+                remotePublicEndpoint: remoteEndpoint
+            )
+            Task { @MainActor in
+                _ = try? await OraMcpClientManager.shared.testConnectionAndSyncTools(
+                    serverID: OraMcpClientManager.builtInPrismBrowserServerID
+                )
+            }
+        }
+
+        return status
     }
 
     /// Reads the active `0600` Bearer Token wrapped in `RedactedSecretValue` so it can never be
@@ -821,6 +839,9 @@ public final class LocalMcpServerController: ObservableObject {
         extensionsEnabled = false
         remotePublicHost = nil
         sessionBridgeAddress = sessionBridgeServer.boundAddress
+        if self === Self.shared {
+            OraMcpClientManager.shared.clearBuiltInPrismBrowserMcp()
+        }
     }
 
     /// Refreshes `isRunning` from the live process state (clearing metadata if the process exited).

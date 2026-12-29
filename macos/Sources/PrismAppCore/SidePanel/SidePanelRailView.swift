@@ -23,6 +23,8 @@ public protocol SidePanelRailViewDelegate: AnyObject {
     func sidePanelRailViewDidRequestClose(_ view: SidePanelRailView)
     func sidePanelRailViewDidTriggerEmergencyCancel(_ view: SidePanelRailView)
     func sidePanelRailViewDidClickOraAI(_ view: SidePanelRailView)
+    func sidePanelRailViewDidClickMultiAiRelay(_ view: SidePanelRailView)
+    func sidePanelRailView(_ view: SidePanelRailView, didClickMcpBridgeButton anchorView: NSView)
     func sidePanelRailViewDidClickAddActiveTab(_ view: SidePanelRailView)
     func sidePanelRailView(_ view: SidePanelRailView, didRequestRemovePinnedApp app: SidePanelPinnedApp)
     func sidePanelRailViewDidDismissErrorBanner(_ view: SidePanelRailView)
@@ -30,6 +32,8 @@ public protocol SidePanelRailViewDelegate: AnyObject {
 
 public extension SidePanelRailViewDelegate {
     func sidePanelRailViewDidClickOraAI(_ view: SidePanelRailView) {}
+    func sidePanelRailViewDidClickMultiAiRelay(_ view: SidePanelRailView) {}
+    func sidePanelRailView(_ view: SidePanelRailView, didClickMcpBridgeButton anchorView: NSView) {}
     func sidePanelRailViewDidClickAddActiveTab(_ view: SidePanelRailView) {}
     func sidePanelRailView(_ view: SidePanelRailView, didRequestRemovePinnedApp app: SidePanelPinnedApp) {}
     func sidePanelRailViewDidDismissErrorBanner(_ view: SidePanelRailView) {}
@@ -54,10 +58,12 @@ public final class SidePanelRailView: NSView {
     private let railBarView = NSView()
     private let railLeadingSeparator = NSBox()
     private let oraAIButton = NSButton()
+    private let multiAiRelayButton = NSButton()
     private let railTopSeparator = NSBox()
     private let pinnedAppsScrollView = NSScrollView()
     private let pinnedAppsDocumentView = FlippedClipDocumentView()
     private let pinnedAppsStack = NSStackView()
+    private let mcpBridgeButton = NSButton()
     private let railAiReadIndicator = NSButton()
     private let railBottomSeparator = NSBox()
     private let addActiveTabButton = NSButton()
@@ -90,6 +96,14 @@ public final class SidePanelRailView: NSView {
     )
     private let customPanelPlaceholderLabel = NSTextField(labelWithString: "Ora AI")
 
+    /// Dedicated opaque native container hosting the Multi-AI Tab Relay sidebar panel.
+    public let relayPanelHostSlot: NSView = OpaqueSidePanelSurfaceView(
+        darkRed: 0x1B / 255.0,
+        darkGreen: 0x1C / 255.0,
+        darkBlue: 0x20 / 255.0
+    )
+    private let relayPanelPlaceholderLabel = NSTextField(labelWithString: "多 AI 跨分頁互聊")
+
     private var totalWidthConstraint: NSLayoutConstraint!
     private var backgroundEffectWidthConstraint: NSLayoutConstraint!
     private var contentPaneWidthConstraint: NSLayoutConstraint!
@@ -107,11 +121,16 @@ public final class SidePanelRailView: NSView {
     private var dragStartContentWidth: CGFloat = SidePanelMetrics.defaultContentWidth
     private weak var hostedWebView: NSView?
     private weak var hostedCustomPanelView: NSView?
+    private weak var hostedRelayPanelView: NSView?
+    private var isMcpBridgeReady: Bool = false
+    private var isMcpBridgeActive: Bool = false
+    private var isRemoteMcpActive: Bool = false
 
     private var currentExpandSymbolName: String = "chevron.left"
     private let currentCloseSymbolName: String = "xmark"
     private let currentAddSymbolName: String = "plus"
     private let currentOraAISymbolName: String = "sparkles"
+    private let currentMultiAiRelaySymbolName: String = "bubble.left.and.bubble.right"
 
     // MARK: - Inspectable Read-Only Properties
 
@@ -145,6 +164,10 @@ public final class SidePanelRailView: NSView {
         isContentPaneVisible && !customPanelHostSlot.isHidden
     }
 
+    public var isRelayPanelVisible: Bool {
+        isContentPaneVisible && !relayPanelHostSlot.isHidden
+    }
+
     public var addressText: String {
         currentState.currentUrl ?? ""
     }
@@ -173,6 +196,10 @@ public final class SidePanelRailView: NSView {
         hostedCustomPanelView
     }
 
+    public var mountedRelayPanelView: NSView? {
+        hostedRelayPanelView
+    }
+
     public var renderedPinnedAppCount: Int {
         renderedPinnedApps.count
     }
@@ -195,6 +222,22 @@ public final class SidePanelRailView: NSView {
 
     public var oraAIButtonSymbolName: String {
         currentOraAISymbolName
+    }
+
+    public var multiAiRelayButtonSymbolName: String {
+        currentMultiAiRelaySymbolName
+    }
+
+    public var multiAiRelayButtonFrameInRail: CGRect {
+        multiAiRelayButton.frame
+    }
+
+    public var mcpBridgeAnchorView: NSView {
+        mcpBridgeButton
+    }
+
+    public var mcpBridgeButtonFrameInRail: CGRect {
+        mcpBridgeButton.frame
     }
 
     /// Frame of the `+` button in `railBarView` coordinates (for layout verification).
@@ -341,6 +384,8 @@ public final class SidePanelRailView: NSView {
                 webContentHostSlot.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
                 customPanelHostSlot.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
                 customPanelHostSlot.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
+                relayPanelHostSlot.leadingAnchor.constraint(equalTo: resizeHandleView.trailingAnchor),
+                relayPanelHostSlot.trailingAnchor.constraint(equalTo: contentPaneView.trailingAnchor),
             ]
         case .left:
             positionConstraints = [
@@ -360,6 +405,8 @@ public final class SidePanelRailView: NSView {
                 webContentHostSlot.trailingAnchor.constraint(equalTo: resizeHandleView.leadingAnchor),
                 customPanelHostSlot.leadingAnchor.constraint(equalTo: contentPaneView.leadingAnchor),
                 customPanelHostSlot.trailingAnchor.constraint(equalTo: resizeHandleView.leadingAnchor),
+                relayPanelHostSlot.leadingAnchor.constraint(equalTo: contentPaneView.leadingAnchor),
+                relayPanelHostSlot.trailingAnchor.constraint(equalTo: resizeHandleView.leadingAnchor),
             ]
         }
 
@@ -381,7 +428,7 @@ public final class SidePanelRailView: NSView {
         railLeadingSeparator.translatesAutoresizingMaskIntoConstraints = false
         railBarView.addSubview(railLeadingSeparator)
 
-        // Top: Ora AI dedicated entry button
+        // Top: Ora AI dedicated entry button + independent Multi-AI Relay entry button directly beneath
         configureRailIconButton(
             oraAIButton,
             symbol: currentOraAISymbolName,
@@ -389,6 +436,15 @@ public final class SidePanelRailView: NSView {
             tooltip: "Ora AI",
             accessibilityID: "prism.sidePanel.oraAIButton",
             action: #selector(handleOraAIClicked)
+        )
+
+        configureRailIconButton(
+            multiAiRelayButton,
+            symbol: currentMultiAiRelaySymbolName,
+            pointSize: 14,
+            tooltip: "多 AI 跨分頁互聊（Relay）",
+            accessibilityID: "prism.sidePanel.multiAiRelayButton",
+            action: #selector(handleMultiAiRelayClicked)
         )
 
         railTopSeparator.boxType = .separator
@@ -416,11 +472,21 @@ public final class SidePanelRailView: NSView {
         pinnedAppsScrollView.documentView = pinnedAppsDocumentView
 
         // Bottom controls (top-to-bottom):
+        //   [MCP Browser Bridge for SidePanel Web LLMs]
         //   [AI Read eye toggle]
         //   --- separator ---
         //   [+]  (directly above > / <)
         //   [> / <]
         //   [X]  (very bottom)
+        configureRailIconButton(
+            mcpBridgeButton,
+            symbol: "bolt.horizontal.circle",
+            pointSize: 13.5,
+            tooltip: "側邊欄網頁 AI ⇄ MCP 瀏覽器操控橋接",
+            accessibilityID: "prism.sidePanel.mcpBridgeButton",
+            action: #selector(handleMcpBridgeClicked)
+        )
+
         configureRailIconButton(
             railAiReadIndicator,
             symbol: "eye",
@@ -461,8 +527,10 @@ public final class SidePanelRailView: NSView {
         )
 
         railBarView.addSubview(oraAIButton)
+        railBarView.addSubview(multiAiRelayButton)
         railBarView.addSubview(railTopSeparator)
         railBarView.addSubview(pinnedAppsScrollView)
+        railBarView.addSubview(mcpBridgeButton)
         railBarView.addSubview(railAiReadIndicator)
         railBarView.addSubview(railBottomSeparator)
         railBarView.addSubview(addActiveTabButton)
@@ -474,14 +542,19 @@ public final class SidePanelRailView: NSView {
             railLeadingSeparator.bottomAnchor.constraint(equalTo: railBarView.bottomAnchor),
             railLeadingSeparator.widthAnchor.constraint(equalToConstant: 1),
 
-            // Top: Ora AI
+            // Top: Ora AI -> Multi-AI Relay
             oraAIButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
             oraAIButton.topAnchor.constraint(equalTo: railBarView.topAnchor, constant: 10),
             oraAIButton.widthAnchor.constraint(equalToConstant: 32),
             oraAIButton.heightAnchor.constraint(equalToConstant: 32),
 
+            multiAiRelayButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
+            multiAiRelayButton.topAnchor.constraint(equalTo: oraAIButton.bottomAnchor, constant: 10),
+            multiAiRelayButton.widthAnchor.constraint(equalToConstant: 32),
+            multiAiRelayButton.heightAnchor.constraint(equalToConstant: 32),
+
             railTopSeparator.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
-            railTopSeparator.topAnchor.constraint(equalTo: oraAIButton.bottomAnchor, constant: 8),
+            railTopSeparator.topAnchor.constraint(equalTo: multiAiRelayButton.bottomAnchor, constant: 8),
             railTopSeparator.widthAnchor.constraint(equalToConstant: 20),
             railTopSeparator.heightAnchor.constraint(equalToConstant: 1),
 
@@ -489,7 +562,7 @@ public final class SidePanelRailView: NSView {
             pinnedAppsScrollView.leadingAnchor.constraint(equalTo: railBarView.leadingAnchor, constant: 4),
             pinnedAppsScrollView.trailingAnchor.constraint(equalTo: railBarView.trailingAnchor, constant: -4),
             pinnedAppsScrollView.topAnchor.constraint(equalTo: railTopSeparator.bottomAnchor, constant: 8),
-            pinnedAppsScrollView.bottomAnchor.constraint(equalTo: railAiReadIndicator.topAnchor, constant: -8),
+            pinnedAppsScrollView.bottomAnchor.constraint(equalTo: mcpBridgeButton.topAnchor, constant: -8),
 
             pinnedAppsDocumentView.leadingAnchor.constraint(equalTo: pinnedAppsScrollView.contentView.leadingAnchor),
             pinnedAppsDocumentView.topAnchor.constraint(equalTo: pinnedAppsScrollView.contentView.topAnchor),
@@ -501,7 +574,7 @@ public final class SidePanelRailView: NSView {
             pinnedAppsStack.bottomAnchor.constraint(equalTo: pinnedAppsDocumentView.bottomAnchor),
 
             // Bottom stack anchored cleanly from the bottom edge upward:
-            // X (bottom) <- >/< <- + <- separator <- AI Read
+            // X (bottom) <- >/< <- + <- separator <- AI Read <- MCP Bridge
             railCloseButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
             railCloseButton.bottomAnchor.constraint(equalTo: railBarView.bottomAnchor, constant: -10),
             railCloseButton.widthAnchor.constraint(equalToConstant: 30),
@@ -526,6 +599,11 @@ public final class SidePanelRailView: NSView {
             railAiReadIndicator.bottomAnchor.constraint(equalTo: railBottomSeparator.topAnchor, constant: -8),
             railAiReadIndicator.widthAnchor.constraint(equalToConstant: 30),
             railAiReadIndicator.heightAnchor.constraint(equalToConstant: 28),
+
+            mcpBridgeButton.centerXAnchor.constraint(equalTo: railBarView.centerXAnchor),
+            mcpBridgeButton.bottomAnchor.constraint(equalTo: railAiReadIndicator.topAnchor, constant: -8),
+            mcpBridgeButton.widthAnchor.constraint(equalToConstant: 30),
+            mcpBridgeButton.heightAnchor.constraint(equalToConstant: 28),
         ])
     }
 
@@ -603,10 +681,27 @@ public final class SidePanelRailView: NSView {
         customPanelPlaceholderLabel.translatesAutoresizingMaskIntoConstraints = false
         customPanelHostSlot.addSubview(customPanelPlaceholderLabel)
 
+        relayPanelHostSlot.translatesAutoresizingMaskIntoConstraints = false
+        relayPanelHostSlot.wantsLayer = true
+        relayPanelHostSlot.layer?.masksToBounds = true
+        relayPanelHostSlot.setContentHuggingPriority(.init(1), for: .vertical)
+        relayPanelHostSlot.setContentHuggingPriority(.init(1), for: .horizontal)
+        relayPanelHostSlot.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        relayPanelHostSlot.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        relayPanelHostSlot.isHidden = true
+        relayPanelHostSlot.setAccessibilityIdentifier("prism.sidePanel.relayPanelHostSlot")
+
+        relayPanelPlaceholderLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        relayPanelPlaceholderLabel.textColor = .secondaryLabelColor
+        relayPanelPlaceholderLabel.alignment = .center
+        relayPanelPlaceholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        relayPanelHostSlot.addSubview(relayPanelPlaceholderLabel)
+
         contentPaneView.addSubview(resizeHandleView)
         contentPaneView.addSubview(errorBannerView)
         contentPaneView.addSubview(webContentHostSlot)
         contentPaneView.addSubview(customPanelHostSlot)
+        contentPaneView.addSubview(relayPanelHostSlot)
 
         errorBannerHeightConstraint = errorBannerView.heightAnchor.constraint(equalToConstant: 0)
 
@@ -636,6 +731,12 @@ public final class SidePanelRailView: NSView {
 
             customPanelPlaceholderLabel.centerXAnchor.constraint(equalTo: customPanelHostSlot.centerXAnchor),
             customPanelPlaceholderLabel.centerYAnchor.constraint(equalTo: customPanelHostSlot.centerYAnchor),
+
+            relayPanelHostSlot.topAnchor.constraint(equalTo: errorBannerView.bottomAnchor),
+            relayPanelHostSlot.bottomAnchor.constraint(equalTo: contentPaneView.bottomAnchor),
+
+            relayPanelPlaceholderLabel.centerXAnchor.constraint(equalTo: relayPanelHostSlot.centerXAnchor),
+            relayPanelPlaceholderLabel.centerYAnchor.constraint(equalTo: relayPanelHostSlot.centerYAnchor),
         ])
     }
 
@@ -674,7 +775,9 @@ public final class SidePanelRailView: NSView {
             : SidePanelMetrics.disabledWidth
 
         let isExpanded = hasVisibleChrome && renderedMode == .expanded
-        let showingCustomPanel = isExpanded && state.activeContentKind == .oraAI
+        let showingOraAI = isExpanded && state.activeContentKind == .oraAI
+        let showingRelay = isExpanded && state.activeContentKind == .multiAiRelay
+        let showingWeb = isExpanded && state.activeContentKind == .web
 
         let applyLayout: @MainActor () -> Void = {
             self.totalWidthConstraint.constant = targetWidth
@@ -685,8 +788,9 @@ public final class SidePanelRailView: NSView {
             self.contentPaneView.isHidden = !isExpanded
             self.leadingBorder.isHidden = !hasVisibleChrome
             self.railLeadingSeparator.isHidden = !isExpanded
-            self.webContentHostSlot.isHidden = showingCustomPanel
-            self.customPanelHostSlot.isHidden = !showingCustomPanel
+            self.webContentHostSlot.isHidden = !showingWeb
+            self.customPanelHostSlot.isHidden = !showingOraAI
+            self.relayPanelHostSlot.isHidden = !showingRelay
         }
 
         // Skip implicit superview layout animation while hosted inside a floating child window
@@ -709,12 +813,14 @@ public final class SidePanelRailView: NSView {
         }
 
         updateExpandToggleAppearance(isExpanded: isExpanded)
-        updateOraAIAppearance(isSelected: showingCustomPanel)
+        updateOraAIAppearance(isSelected: showingOraAI)
+        updateMultiAiRelayAppearance(isSelected: showingRelay)
+        updateMcpBridgeAppearance()
         updateAiReadAppearance(enabled: state.isAiReadEnabled)
         updateErrorBanner(message: state.lastNavigationErrorMessage)
         syncPinnedAppButtons(
             apps: state.pinnedApps,
-            activeAppID: showingCustomPanel ? nil : state.activePinnedAppID
+            activeAppID: showingWeb ? state.activePinnedAppID : nil
         )
     }
 
@@ -784,6 +890,53 @@ public final class SidePanelRailView: NSView {
         hostedCustomPanelView = view
     }
 
+    /// Mounts or clears the native Multi-AI Tab Relay view inside `relayPanelHostSlot`.
+    public func setRelayPanelView(_ view: NSView?) {
+        if let existing = hostedRelayPanelView, existing !== view {
+            existing.removeFromSuperview()
+            hostedRelayPanelView = nil
+        }
+
+        for subview in relayPanelHostSlot.subviews where subview !== view && subview !== relayPanelPlaceholderLabel {
+            subview.removeFromSuperview()
+        }
+
+        guard let view else {
+            hostedRelayPanelView = nil
+            relayPanelPlaceholderLabel.isHidden = false
+            return
+        }
+
+        relayPanelPlaceholderLabel.isHidden = true
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.setContentHuggingPriority(.init(1), for: .vertical)
+        view.setContentHuggingPriority(.init(1), for: .horizontal)
+        view.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        view.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        if view.superview !== relayPanelHostSlot {
+            relayPanelHostSlot.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: relayPanelHostSlot.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: relayPanelHostSlot.trailingAnchor),
+                view.topAnchor.constraint(equalTo: relayPanelHostSlot.topAnchor),
+                view.bottomAnchor.constraint(equalTo: relayPanelHostSlot.bottomAnchor),
+            ])
+        }
+        hostedRelayPanelView = view
+    }
+
+    /// Updates visual indicator on the 44px rail MCP Bridge button reflecting local/remote MCP readiness and active bridging.
+    public func updateMcpBridgeStatus(
+        isMcpReady: Bool,
+        isBridgeActive: Bool,
+        isRemoteActive: Bool
+    ) {
+        self.isMcpBridgeReady = isMcpReady
+        self.isMcpBridgeActive = isBridgeActive
+        self.isRemoteMcpActive = isRemoteActive
+        updateMcpBridgeAppearance()
+    }
+
     /// Kept for source compatibility; with the top address bar removed, focuses the side panel container.
     public func focusAddressField() {
         window?.makeFirstResponder(self)
@@ -833,6 +986,14 @@ public final class SidePanelRailView: NSView {
         handleOraAIClicked()
     }
 
+    public func simulateMultiAiRelayButtonClick() {
+        handleMultiAiRelayClicked()
+    }
+
+    public func simulateMcpBridgeButtonClick() {
+        handleMcpBridgeClicked()
+    }
+
     public func simulatePinnedAppClick(id: String) {
         guard let app = renderedPinnedApps.first(where: { $0.id == id }) else { return }
         delegate?.sidePanelRailView(self, didSelectPinnedApp: app)
@@ -875,6 +1036,50 @@ public final class SidePanelRailView: NSView {
         oraAIButton.layer?.borderColor = isSelected
             ? NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
             : NSColor.clear.cgColor
+    }
+
+    private func updateMultiAiRelayAppearance(isSelected: Bool) {
+        multiAiRelayButton.contentTintColor = isSelected ? .controlAccentColor : .secondaryLabelColor
+        multiAiRelayButton.layer?.backgroundColor = isSelected
+            ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+            : NSColor.clear.cgColor
+        multiAiRelayButton.layer?.borderWidth = isSelected ? 0.75 : 0
+        multiAiRelayButton.layer?.borderColor = isSelected
+            ? NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+            : NSColor.clear.cgColor
+    }
+
+    private func updateMcpBridgeAppearance() {
+        if isMcpBridgeActive {
+            mcpBridgeButton.image = NSImage(systemSymbolName: "bolt.horizontal.circle.fill", accessibilityDescription: "MCP 橋接運作中")
+            mcpBridgeButton.contentTintColor = .systemGreen
+            mcpBridgeButton.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.16).cgColor
+            mcpBridgeButton.layer?.borderWidth = 0.75
+            mcpBridgeButton.layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.45).cgColor
+            mcpBridgeButton.toolTip = isRemoteMcpActive
+                ? "側邊欄網頁 AI ⇄ MCP 操控橋接已啟用（遠端 MCP 同步中）"
+                : "側邊欄網頁 AI ⇄ MCP 操控橋接已啟用（本機 MCP）"
+        } else if isRemoteMcpActive {
+            mcpBridgeButton.image = NSImage(systemSymbolName: "bolt.horizontal.circle.fill", accessibilityDescription: "遠端 MCP 已就緒")
+            mcpBridgeButton.contentTintColor = .controlAccentColor
+            mcpBridgeButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
+            mcpBridgeButton.layer?.borderWidth = 0.75
+            mcpBridgeButton.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.35).cgColor
+            mcpBridgeButton.toolTip = "遠端 MCP 已開啟 — 點擊讓側邊欄網頁 AI 直接操縱瀏覽器"
+        } else if isMcpBridgeReady {
+            mcpBridgeButton.image = NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: "本機 MCP 已就緒")
+            mcpBridgeButton.contentTintColor = .labelColor
+            mcpBridgeButton.layer?.backgroundColor = NSColor.clear.cgColor
+            mcpBridgeButton.layer?.borderWidth = 0
+            mcpBridgeButton.toolTip = "本機 MCP 已就緒 — 點擊讓側邊欄網頁 AI 直接操縱瀏覽器"
+        } else {
+            mcpBridgeButton.image = NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: "側邊欄 MCP 橋接")
+            mcpBridgeButton.contentTintColor = .secondaryLabelColor
+            mcpBridgeButton.layer?.backgroundColor = NSColor.clear.cgColor
+            mcpBridgeButton.layer?.borderWidth = 0
+            mcpBridgeButton.toolTip = "側邊欄網頁 AI ⇄ MCP 瀏覽器操控橋接（點擊設定或啟用）"
+        }
+        mcpBridgeButton.symbolConfiguration = .init(pointSize: 13.5, weight: .regular)
     }
 
     private func updateAiReadAppearance(enabled: Bool) {
@@ -1015,6 +1220,14 @@ public final class SidePanelRailView: NSView {
 
     @objc private func handleOraAIClicked() {
         delegate?.sidePanelRailViewDidClickOraAI(self)
+    }
+
+    @objc private func handleMultiAiRelayClicked() {
+        delegate?.sidePanelRailViewDidClickMultiAiRelay(self)
+    }
+
+    @objc private func handleMcpBridgeClicked() {
+        delegate?.sidePanelRailView(self, didClickMcpBridgeButton: mcpBridgeButton)
     }
 
     @objc private func handleAddActiveTabClicked() {

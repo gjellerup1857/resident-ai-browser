@@ -287,6 +287,11 @@ bool prism_cef_host_is_loading(const PrismCefHostHandle * _Nullable handle);
 void prism_cef_host_set_zoom_level(PrismCefHostHandle * _Nullable handle, double zoom_level);
 double prism_cef_host_get_zoom_level(const PrismCefHostHandle * _Nullable handle);
 
+/// Mutes or unmutes tab audio via `CefBrowserHost::SetAudioMuted` (works both before and after live creation).
+void prism_cef_host_set_audio_muted(PrismCefHostHandle * _Nullable handle, bool muted);
+/// Returns whether tab audio is currently muted on this host.
+bool prism_cef_host_is_audio_muted(const PrismCefHostHandle * _Nullable handle);
+
 void prism_cef_host_find(
     PrismCefHostHandle * _Nullable handle,
     const char *search_text,

@@ -84,9 +84,21 @@ public enum BookmarkHistoryBroadcast {
     public static let didChangeNotification = Notification.Name(
         "com.projectprism.browser.bookmarkHistoryDidChange"
     )
+    public static let sourceStoreIDUserInfoKey = "sourceStoreID"
 
-    public static func postDidChange(center: NotificationCenter = .default) {
-        center.post(name: didChangeNotification, object: nil)
+    public static func postDidChange(
+        center: NotificationCenter = .default,
+        sourceStoreID: UInt? = nil
+    ) {
+        if let sourceStoreID {
+            center.post(
+                name: didChangeNotification,
+                object: nil,
+                userInfo: [sourceStoreIDUserInfoKey: sourceStoreID]
+            )
+        } else {
+            center.post(name: didChangeNotification, object: nil)
+        }
     }
 }
 

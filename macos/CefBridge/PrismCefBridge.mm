@@ -111,6 +111,10 @@
 // Message Pump Main-Thread Fallback Timer Target
 // ============================================================================
 
+// Forward declaration for the low-frequency fallback tick helper implemented below
+// once the anonymous-namespace pump state atomics are in scope.
+static void prism_cef_handle_fallback_pump_tick(void);
+
 @interface PrismCefMessagePumpDriver : NSObject
 @property (nonatomic, strong, nullable) NSTimer *fallbackTimer;
 - (void)startFallbackTimer;
@@ -129,13 +133,16 @@
     if (self.fallbackTimer != nil) {
         return;
     }
-    NSTimer *timer = [NSTimer timerWithTimeInterval:0.016
+    // Low-frequency safety-net timer restricted strictly to `NSDefaultRunLoopMode` (never
+    // `NSRunLoopCommonModes`) so scrolling, tab dragging, and menu tracking stay 100% stutter-free.
+    // Active work is driven precisely on demand by `OnScheduleMessagePumpWork(delay_ms)`.
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.5
                                              target:self
                                            selector:@selector(handleFallbackTick:)
                                            userInfo:nil
                                             repeats:YES];
-    timer.tolerance = 0.002;
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    timer.tolerance = 0.1;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSDefaultRunLoopMode];
     self.fallbackTimer = timer;
 }
 
@@ -148,7 +155,7 @@
 
 - (void)handleFallbackTick:(NSTimer *)timer {
     (void)timer;
-    prism_cef_do_message_loop_work();
+    prism_cef_handle_fallback_pump_tick();
 }
 
 - (void)dealloc {
@@ -170,6 +177,25 @@ std::atomic<bool> g_pump_work_scheduled{false};
 std::atomic<uint64_t> g_delayed_pump_generation{0};
 std::atomic<bool> g_in_message_loop_work{false};
 std::atomic<bool> g_reentrant_pump_requested{false};
+std::atomic<uint64_t> g_last_pump_work_ns{0};
+
+}  // namespace
+
+static void prism_cef_handle_fallback_pump_tick(void) {
+    // Skip redundant ticks when `OnScheduleMessagePumpWork` already pumped recently or has work queued.
+    if (g_pump_work_scheduled.load(std::memory_order_acquire)
+        || g_in_message_loop_work.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t last_ns = g_last_pump_work_ns.load(std::memory_order_acquire);
+    if (last_ns > 0 && now_ns >= last_ns && (now_ns - last_ns) < 400ULL * NSEC_PER_MSEC) {
+        return;
+    }
+    prism_cef_do_message_loop_work();
+}
+
+namespace {
 
 std::mutex g_runtime_lifecycle_mutex;
 PrismCefMessagePumpDriver * __strong g_message_pump_driver = nil;
@@ -3298,6 +3324,7 @@ struct PrismCefHostState : public std::enable_shared_from_this<PrismCefHostState
     bool live_can_go_forward{false};
     bool has_live_browser{false};
     double zoom_level{0.0};
+    bool audio_muted{false};
     std::string last_find_query;
     bool find_active{false};
     double scroll_x{0.0};
@@ -6212,6 +6239,7 @@ public:
         }
         bool should_close = false;
         double pending_zoom = 0.0;
+        bool pending_audio_muted = false;
         std::string pending_url;
         std::string created_url;
         bool pending_reload = false;
@@ -6227,6 +6255,7 @@ public:
                 state->has_live_browser = true;
                 is_chrome_runtime = state->uses_chrome_runtime;
                 pending_zoom = state->zoom_level;
+                pending_audio_muted = state->audio_muted;
                 pending_url = std::move(state->pending_live_url);
                 state->pending_live_url.clear();
                 created_url = state->created_initial_url;
@@ -6259,6 +6288,9 @@ public:
         }
         if (browser->GetHost() != nullptr && pending_zoom != 0.0) {
             browser->GetHost()->SetZoomLevel(pending_zoom);
+        }
+        if (browser->GetHost() != nullptr && pending_audio_muted) {
+            browser->GetHost()->SetAudioMuted(true);
         }
         if (!pending_url.empty() && (pending_url != created_url || pending_reload)) {
             if (is_chrome_runtime) {
@@ -7465,6 +7497,8 @@ void prism_cef_do_message_loop_work(void) {
         return;
     }
 
+    g_last_pump_work_ns.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+
 #if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
     CefDoMessageLoopWork();
 #endif
@@ -7474,7 +7508,16 @@ void prism_cef_do_message_loop_work(void) {
     if (g_reentrant_pump_requested.exchange(false, std::memory_order_acq_rel)) {
         if (g_runtime_initialized.load(std::memory_order_acquire)
             && !g_shutting_down.load(std::memory_order_acquire)) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            // Coalesce reentrant requests over one frame interval (16ms) instead of tight zero-delay
+            // recursion so nested runloops cannot starve AppKit input or scrolling.
+            const uint64_t generation =
+                g_delayed_pump_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+            const dispatch_time_t when =
+                dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC);
+            dispatch_after(when, dispatch_get_main_queue(), ^{
+                if (g_delayed_pump_generation.load(std::memory_order_acquire) != generation) {
+                    return;
+                }
                 prism_cef_do_message_loop_work();
             });
         }
@@ -8294,6 +8337,65 @@ double prism_cef_host_get_zoom_level(const PrismCefHostHandle *handle) {
     }
 #endif
     return cached_zoom;
+}
+
+void prism_cef_host_set_audio_muted(PrismCefHostHandle *handle, bool muted) {
+    if (handle == nullptr || !handle->state
+        || handle->state->torn_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto &state = *handle->state;
+#if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
+    CefRefPtr<CefBrowser> live_browser;
+#endif
+    {
+        std::lock_guard<std::mutex> lock(state.state_mutex);
+        if (state.torn_down.load(std::memory_order_acquire)) {
+            return;
+        }
+        state.audio_muted = muted;
+#if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
+        live_browser = state.cef_browser;
+#endif
+    }
+#if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
+    if (live_browser != nullptr && live_browser->GetHost() != nullptr) {
+        if (CefCurrentlyOn(TID_UI)) {
+            live_browser->GetHost()->SetAudioMuted(muted);
+        } else {
+            CefRefPtr<CefBrowser> browser_copy = live_browser;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (browser_copy != nullptr && browser_copy->GetHost() != nullptr) {
+                    browser_copy->GetHost()->SetAudioMuted(muted);
+                }
+            });
+        }
+    }
+#endif
+}
+
+bool prism_cef_host_is_audio_muted(const PrismCefHostHandle *handle) {
+    if (handle == nullptr || !handle->state
+        || handle->state->torn_down.load(std::memory_order_acquire)) {
+        return false;
+    }
+    bool cached_muted = false;
+#if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
+    CefRefPtr<CefBrowser> live_browser;
+#endif
+    {
+        std::lock_guard<std::mutex> lock(handle->state->state_mutex);
+        cached_muted = handle->state->audio_muted;
+#if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
+        live_browser = handle->state->cef_browser;
+#endif
+    }
+#if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
+    if (live_browser != nullptr && live_browser->GetHost() != nullptr && CefCurrentlyOn(TID_UI)) {
+        return live_browser->GetHost()->IsAudioMuted();
+    }
+#endif
+    return cached_muted;
 }
 
 void prism_cef_host_find(

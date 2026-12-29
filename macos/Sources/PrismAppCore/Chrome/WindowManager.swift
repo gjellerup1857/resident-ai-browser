@@ -239,6 +239,36 @@ public final class WindowManager: BrowserWindowControllerDelegate {
 
     public func browserWindowController(
         _ controller: BrowserWindowController,
+        didRequestMoveTabToNewWindow url: String,
+        title: String,
+        isAudioMuted: Bool
+    ) -> BrowserWindowController? {
+        let newWindow = controller.isIncognito
+            ? openNewIncognitoWindow(initialURL: url, show: true)
+            : openNewWindow(initialURL: url, show: true)
+        if let transferredTab = newWindow.tabManager.activeTab {
+            if !title.isEmpty && transferredTab.title != title {
+                transferredTab.updateTitle(title)
+            }
+            if isAudioMuted {
+                transferredTab.setAudioMuted(true)
+            }
+        }
+        return newWindow
+    }
+
+    public func browserWindowController(
+        _ controller: BrowserWindowController,
+        didRequestOpenURLInProfileContainer url: String,
+        profile: BrowserProfile
+    ) -> BrowserWindowController? {
+        let newWindow = openNewWindow(initialURL: url, show: true)
+        newWindow.switchActiveProfile(profile)
+        return newWindow
+    }
+
+    public func browserWindowController(
+        _ controller: BrowserWindowController,
         didRequestSettingsTab tab: SettingsTab?
     ) {
         // Brave-style in-tab Settings is already opened inside `controller` via `openSettingsInTab`;

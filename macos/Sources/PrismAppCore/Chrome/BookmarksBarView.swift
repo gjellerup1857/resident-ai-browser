@@ -321,6 +321,8 @@ public final class BookmarksBarView: NSView {
     private weak var highlightedDropFolderButton: BookmarkFolderButton?
 
     private weak var boundStore: BookmarkHistoryStore?
+    private var lastSyncedStoreIdentity: UInt?
+    private var lastSyncedBookmarksVersion: UInt64?
     private var localClipboardBookmark: ImportedBookmark?
     private var topLevelItemViews: [BookmarkBarControlView] = []
     private var barHierarchy = BookmarkBarHierarchy()
@@ -693,8 +695,24 @@ public final class BookmarksBarView: NSView {
     public func refresh(from store: BookmarkHistoryStore) {
         boundStore = store
         faviconCache.registerDiskCacheDirectory(store.faviconsDirectoryURL)
-        let snap = store.snapshot()
+        let snap = store.bookmarksBarSnapshot()
+        lastSyncedStoreIdentity = store.storeIdentity
+        lastSyncedBookmarksVersion = snap.version
         reloadBookmarks(snap.bookmarks, customFolders: snap.customFolders)
+    }
+
+    /// O(1) version-checked refresh: skips rebuilding all bookmark buttons when neither the backing
+    /// store identity nor its `bookmarksVersion` has changed (eliminates UI hot-path view churn).
+    public func refreshIfNeeded(from store: BookmarkHistoryStore) {
+        let storeID = store.storeIdentity
+        let currentVersion = store.bookmarksVersion
+        if boundStore === store,
+           lastSyncedStoreIdentity == storeID,
+           lastSyncedBookmarksVersion == currentVersion
+        {
+            return
+        }
+        refresh(from: store)
     }
 
     /// Replaces rendered bookmark items and rebuilds the folder tree cleanly without leaking old subviews.

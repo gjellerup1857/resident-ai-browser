@@ -235,6 +235,57 @@ public final class CefHostBox: @unchecked Sendable {
     }
 }
 
+/// Brave-aligned accent colors for native browser tab groups.
+public enum TabGroupColor: String, CaseIterable, Sendable, Codable, Equatable, Hashable {
+    case blue
+    case purple
+    case pink
+    case red
+    case orange
+    case yellow
+    case green
+    case cyan
+
+    public var displayName: String {
+        switch self {
+        case .blue: return "藍色"
+        case .purple: return "紫色"
+        case .pink: return "粉紅"
+        case .red: return "紅色"
+        case .orange: return "橘色"
+        case .yellow: return "黃色"
+        case .green: return "綠色"
+        case .cyan: return "青色"
+        }
+    }
+
+    public var nsColor: NSColor {
+        switch self {
+        case .blue: return NSColor(srgbRed: 0.35, green: 0.58, blue: 1.00, alpha: 1.0)
+        case .purple: return NSColor(srgbRed: 0.67, green: 0.46, blue: 0.98, alpha: 1.0)
+        case .pink: return NSColor(srgbRed: 0.96, green: 0.43, blue: 0.69, alpha: 1.0)
+        case .red: return NSColor(srgbRed: 0.95, green: 0.38, blue: 0.36, alpha: 1.0)
+        case .orange: return NSColor(srgbRed: 0.98, green: 0.60, blue: 0.27, alpha: 1.0)
+        case .yellow: return NSColor(srgbRed: 0.96, green: 0.78, blue: 0.25, alpha: 1.0)
+        case .green: return NSColor(srgbRed: 0.29, green: 0.80, blue: 0.48, alpha: 1.0)
+        case .cyan: return NSColor(srgbRed: 0.25, green: 0.78, blue: 0.88, alpha: 1.0)
+        }
+    }
+}
+
+/// Named, color-coded tab group owned by a window's `TabManager`.
+public struct TabGroup: Identifiable, Sendable, Equatable, Hashable {
+    public let id: UUID
+    public var name: String
+    public var color: TabGroupColor
+
+    public init(id: UUID = UUID(), name: String, color: TabGroupColor = .blue) {
+        self.id = id
+        self.name = name
+        self.color = color
+    }
+}
+
 /// Represents a single isolated browser tab backed by its own `PrismCefHostHandle` and native `NSView`,
 /// with full support for stateful hibernation (physical CEF teardown), `< 300ms` fast wake,
 /// live CEF display/popup synchronization, zoom, find-in-page, stop loading, and view resize/focus.
@@ -262,6 +313,12 @@ public final class TabItem: Identifiable, HibernatableTab {
     public private(set) var zoomLevel: Double = 0.0
     public private(set) var lastFindQuery: String = ""
     public var shieldMode: ShieldMode
+    /// Whether this tab is pinned to the leading pinned cluster (compact icon-only width, protected from accidental close).
+    public private(set) var isPinned: Bool = false
+    /// Whether this tab's audio output is muted via `CefBrowserHost::SetAudioMuted`.
+    public private(set) var isAudioMuted: Bool = false
+    /// Optional owning `TabGroup.id` when this tab belongs to a color-coded tab group.
+    public private(set) var groupID: UUID?
 
     /// Whether this tab is currently hibernated with its `PrismCefHostHandle` physically destroyed.
     public private(set) var isHibernated: Bool = false
@@ -517,6 +574,9 @@ public final class TabItem: Identifiable, HibernatableTab {
             }
             if zoomLevel != 0.0 {
                 prism_cef_host_set_zoom_level(handle, zoomLevel)
+            }
+            if isAudioMuted {
+                prism_cef_host_set_audio_muted(handle, true)
             }
             prism_cef_host_refresh_view_display(handle)
         }
@@ -841,6 +901,32 @@ public final class TabItem: Identifiable, HibernatableTab {
         setZoomLevel(0.0)
     }
 
+    /// Mutes or unmutes this tab's audio via native CEF `SetAudioMuted` and notifies listeners.
+    public func setAudioMuted(_ muted: Bool) {
+        let changed = (isAudioMuted != muted)
+        isAudioMuted = muted
+        if let handle = cefHost {
+            prism_cef_host_set_audio_muted(handle, muted)
+        }
+        if changed {
+            onStateUpdated?(self)
+        }
+    }
+
+    /// Updates pinned state on this tab (ordering invariants are maintained by `TabManager.setTabPinned`).
+    public func setPinned(_ pinned: Bool) {
+        guard isPinned != pinned else { return }
+        isPinned = pinned
+        onStateUpdated?(self)
+    }
+
+    /// Assigns or removes this tab's owning `TabGroup` identifier.
+    public func setGroupID(_ newGroupID: UUID?) {
+        guard groupID != newGroupID else { return }
+        groupID = newGroupID
+        onStateUpdated?(self)
+    }
+
     public func find(query: String, forward: Bool = true, matchCase: Bool = false, findNext: Bool = false) {
         lastFindQuery = query
         guard let handle = cefHost else { return }
@@ -1103,15 +1189,24 @@ public final class TabItem: Identifiable, HibernatableTab {
         if isInternalPage && !isNavigatingToExternalURL {
             return
         }
-        if Self.hasDifferentOrigin(url, trimmed) {
+        let originChanged = Self.hasDifferentOrigin(url, trimmed)
+        let nextShieldMode = originChanged ? coreService.getShieldMode(origin: AddressBarInputResolver.origin(for: trimmed)) : shieldMode
+        let nextTitle: String
+        if title.isEmpty || title == "New Tab" || title == "新分頁" {
+            nextTitle = AddressBarInputResolver.displayTitle(for: trimmed)
+        } else {
+            nextTitle = title
+        }
+        if url == trimmed && shieldMode == nextShieldMode && title == nextTitle {
+            return
+        }
+        if originChanged {
             faviconURL = nil
             hasResolvedFaviconForCurrentNavigation = false
         }
         url = trimmed
-        shieldMode = coreService.getShieldMode(origin: currentOrigin)
-        if title.isEmpty || title == "New Tab" || title == "新分頁" {
-            title = AddressBarInputResolver.displayTitle(for: trimmed)
-        }
+        shieldMode = nextShieldMode
+        title = nextTitle
         onStateUpdated?(self)
     }
 
@@ -1121,6 +1216,7 @@ public final class TabItem: Identifiable, HibernatableTab {
         if isInternalPage && !isNavigatingToExternalURL {
             return
         }
+        guard title != trimmed else { return }
         title = trimmed
         onStateUpdated?(self)
     }
@@ -1129,9 +1225,17 @@ public final class TabItem: Identifiable, HibernatableTab {
         if isInternalPage && !isNavigatingToExternalURL {
             return
         }
+        let nextCanGoBack = canGoBack || !internalBackStack.isEmpty
+        let nextCanGoForward = canGoForward || !internalForwardStack.isEmpty
+        if self.isLoading == isLoading
+            && self.canGoBack == nextCanGoBack
+            && self.canGoForward == nextCanGoForward
+        {
+            return
+        }
         self.isLoading = isLoading
-        self.canGoBack = canGoBack || !internalBackStack.isEmpty
-        self.canGoForward = canGoForward || !internalForwardStack.isEmpty
+        self.canGoBack = nextCanGoBack
+        self.canGoForward = nextCanGoForward
         onStateUpdated?(self)
     }
 
@@ -1140,13 +1244,13 @@ public final class TabItem: Identifiable, HibernatableTab {
             return
         }
         let trimmed = newFaviconUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            faviconURL = nil
-            hasResolvedFaviconForCurrentNavigation = false
-        } else {
-            faviconURL = trimmed
-            hasResolvedFaviconForCurrentNavigation = true
+        let nextFavicon: String? = trimmed.isEmpty ? nil : trimmed
+        let nextResolved = !trimmed.isEmpty
+        if faviconURL == nextFavicon && hasResolvedFaviconForCurrentNavigation == nextResolved {
+            return
         }
+        faviconURL = nextFavicon
+        hasResolvedFaviconForCurrentNavigation = nextResolved
         onStateUpdated?(self)
     }
 
@@ -1257,6 +1361,8 @@ private final class MainActorTabCallbackRelay: @unchecked Sendable {
 
     private struct WeakTabBox {
         weak var tab: TabItem?
+        var pendingBlockedHitSourceURL: String?
+        var blockedHitFlushScheduled: Bool = false
     }
 
     @MainActor
@@ -1265,11 +1371,26 @@ private final class MainActorTabCallbackRelay: @unchecked Sendable {
     }
 
     func notifyBlockedHit(sourceUrl: String) {
-        // Always schedule idempotent reconciliation after CefBridge increments its atomic counter.
+        // Coalesce bursts of subresource ad-block callbacks (often 20-80 per page load) into a single
+        // main-thread reconciliation pass instead of flooding `tabManager(_:didUpdateTab:)`.
+        let shouldSchedule: Bool = lock.withLock { box in
+            box.pendingBlockedHitSourceURL = sourceUrl
+            if box.blockedHitFlushScheduled {
+                return false
+            }
+            box.blockedHitFlushScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
         DispatchQueue.main.async { [self] in
+            let (tab, latestSource): (TabItem?, String) = self.lock.withLock { box in
+                let src = box.pendingBlockedHitSourceURL ?? ""
+                box.pendingBlockedHitSourceURL = nil
+                box.blockedHitFlushScheduled = false
+                return (box.tab, src)
+            }
             MainActor.assumeIsolated {
-                let tab = self.lock.withLock { $0.tab }
-                tab?.recordBlockedHit(sourceUrl: sourceUrl)
+                tab?.recordBlockedHit(sourceUrl: latestSource)
             }
         }
     }

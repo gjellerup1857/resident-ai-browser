@@ -66,6 +66,7 @@ public protocol MultiAiRelayTabTransport: AnyObject {
 @MainActor
 public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
     private let bridgeProvider: @MainActor () -> DualTargetCdpBridge?
+    private var lastSentPromptByTarget: [String: String] = [:]
 
     public init(bridgeProvider: @escaping @MainActor () -> DualTargetCdpBridge?) {
         self.bridgeProvider = bridgeProvider
@@ -111,6 +112,7 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
 
         // Bring target tab active so Chromium renderer timers & React/Angular composers stay unthrottled.
         _ = bridge.activateTarget(targetID: targetID)
+        lastSentPromptByTarget[targetID] = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let focusAndInsertScript = Self.buildFocusAndInsertPromptScript(text: text, adapter: adapter)
         let insertEval = try? await bridge.dispatchCdp(
@@ -262,7 +264,11 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             throw MultiAiRelayError.transportFailure(targetID: targetID, detail: "無使用中的瀏覽器視窗")
         }
 
-        let observeScript = Self.buildObserveResponseScript(adapter: adapter)
+        let lastPrompt = lastSentPromptByTarget[targetID]
+        let observeScript = Self.buildObserveResponseScript(
+            adapter: adapter,
+            excludedPromptText: lastPrompt
+        )
         if let evalRecord = try? await bridge.dispatchCdp(
             targetID: targetID,
             method: "Runtime.evaluate",
@@ -282,20 +288,30 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let messageCount = (parsed["messageCount"] as? NSNumber)?.intValue ?? 0
             let isStreaming = (parsed["isStreaming"] as? Bool) ?? false
-            return RelayResponseObservation(
-                latestMessageText: latestText,
-                messageCount: messageCount,
-                isStreaming: isStreaming
-            )
+            // If we already sent a prompt and selector + generic DOM extraction still returned empty,
+            // fall through to `readPageAsync` instead of polling empty strings until the 90s timeout.
+            if !latestText.isEmpty || lastPrompt == nil {
+                return RelayResponseObservation(
+                    latestMessageText: latestText,
+                    messageCount: messageCount,
+                    isStreaming: isStreaming
+                )
+            }
         }
 
-        // Async fallback when DOM adapter script cannot execute (e.g. non-live bridge host tests).
+        // Async fallback when DOM adapter script cannot execute or yielded empty text after sending a prompt.
         let page = try await bridge.readPageAsync(targetID: targetID, mode: .reader, deltaSinceRev: nil, maxTokens: 4096)
         let content = page.content.trimmingCharacters(in: .whitespacesAndNewlines)
         let paragraphs = content
             .components(separatedBy: "\n\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { para in
+                guard !para.isEmpty else { return false }
+                if let lastPrompt, !lastPrompt.isEmpty, para == lastPrompt {
+                    return false
+                }
+                return true
+            }
         let latest = paragraphs.last ?? content
         let streamingMarkers = ["Stop generating", "Stop response", "Stop streaming", "停止生成", "停止回應"]
         let isStreaming = streamingMarkers.contains { content.localizedCaseInsensitiveContains($0) }
@@ -455,11 +471,16 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
     }
 
     /// Builds a self-contained script that extracts the latest assistant message block, count,
-    /// and streaming indicator state using the adapter's response and streaming selectors.
-    public static func buildObserveResponseScript(adapter: WebAiDomAdapter) -> String {
+    /// and streaming indicator state using the adapter's response and streaming selectors, with
+    /// an automatic main-conversation DOM fallback when provider CSS classes change (e.g. Muse Web).
+    public static func buildObserveResponseScript(
+        adapter: WebAiDomAdapter,
+        excludedPromptText: String? = nil
+    ) -> String {
         let payloadJSON = encodeJSON([
             "responseContainerSelectors": adapter.responseContainerSelectors,
             "streamingIndicatorSelectors": adapter.streamingIndicatorSelectors,
+            "excludedPromptText": excludedPromptText ?? "",
         ])
         return """
         (function(cfg){
@@ -472,18 +493,52 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
               var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
               return r.width>0&&r.height>0;
             };
-            var queryDeepAll=function(root,sel,out){
+            var isInsideChromeOrComposer=function(el){
+              var cur=el;
+              while(cur&&cur.nodeType===1){
+                var tag=String(cur.tagName||'').toLowerCase();
+                if(tag==='nav'||tag==='aside'||tag==='header'||tag==='footer'||tag==='form'||tag==='textarea'||tag==='input'||tag==='button'){
+                  return true;
+                }
+                var role=String(cur.getAttribute?cur.getAttribute('role')||'':'').toLowerCase();
+                if(role==='navigation'||role==='complementary'||role==='banner'||role==='contentinfo'||role==='textbox'){
+                  return true;
+                }
+                if(cur.isContentEditable||cur.getAttribute&&cur.getAttribute('contenteditable')==='true'){
+                  return true;
+                }
+                cur=cur.parentElement;
+              }
+              return false;
+            };
+            var normalizeText=function(s){
+              return String(s||'').replace(/\\s+/g,' ').trim();
+            };
+            var excludedNorm=normalizeText(cfg.excludedPromptText||'');
+            var isSameAsExcludedPrompt=function(txt){
+              if(!excludedNorm){return false;}
+              var norm=normalizeText(txt);
+              if(!norm){return false;}
+              if(norm===excludedNorm){return true;}
+              if(excludedNorm.length>=24&&norm.length<=excludedNorm.length+12&&excludedNorm.indexOf(norm)>=0){
+                return true;
+              }
+              return false;
+            };
+            var queryDeepAll=function(root,sel,out,skipChrome){
               if(!root||!sel){return;}
               try{
                 var direct=root.querySelectorAll(sel);
                 for(var i=0;i<direct.length;i++){
-                  if(isVisible(direct[i])){out.push(direct[i]);}
+                  if(isVisible(direct[i])&&(!skipChrome||!isInsideChromeOrComposer(direct[i]))){
+                    out.push(direct[i]);
+                  }
                 }
               }catch(_e){}
               var all=root.querySelectorAll?root.querySelectorAll('*'):[];
               for(var j=0;j<all.length;j++){
                 if(all[j].shadowRoot){
-                  queryDeepAll(all[j].shadowRoot,sel,out);
+                  queryDeepAll(all[j].shadowRoot,sel,out,skipChrome);
                 }
               }
             };
@@ -491,32 +546,100 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
             var streamSels=cfg.streamingIndicatorSelectors||[];
             for(var k=0;k<streamSels.length&&!streaming;k++){
               var hits=[];
-              queryDeepAll(document,streamSels[k],hits);
+              queryDeepAll(document,streamSels[k],hits,false);
               if(hits.length>0){streaming=true;}
             }
             var bestNodes=[];
             var respSels=cfg.responseContainerSelectors||[];
             for(var r=0;r<respSels.length;r++){
               var nodes=[];
-              queryDeepAll(document,respSels[r],nodes);
+              queryDeepAll(document,respSels[r],nodes,true);
               if(nodes.length>0){
                 bestNodes=nodes;
                 break;
               }
             }
             var latestText='';
+            var messageCount=0;
             for(var idx=bestNodes.length-1;idx>=0;idx--){
               var txt=String(bestNodes[idx].innerText||bestNodes[idx].textContent||'').trim();
-              if(txt.length>0){
+              if(txt.length>0&&!isSameAsExcludedPrompt(txt)){
                 latestText=txt;
+                messageCount=bestNodes.length;
                 break;
+              }
+            }
+            var usedFallback=false;
+            if(!latestText){
+              usedFallback=true;
+              var vw=window.innerWidth||1200;
+              var vh=window.innerHeight||800;
+              var root=document.querySelector('main,[role="main"]');
+              if(!root||!isVisible(root)){
+                var composer=document.querySelector('textarea,[contenteditable="true"],[role="textbox"]');
+                if(composer){
+                  var p=composer.parentElement;
+                  while(p&&p!==document.body){
+                    var pr=p.getBoundingClientRect?p.getBoundingClientRect():{width:0,height:0};
+                    if(pr.width>=vw*0.35&&pr.height>=vh*0.4){
+                      root=p;
+                      break;
+                    }
+                    p=p.parentElement;
+                  }
+                }
+              }
+              if(!root){root=document.body;}
+              var candidates=[];
+              var blocks=root?root.querySelectorAll('div,section,article,li,p'):[];
+              for(var b=0;b<blocks.length;b++){
+                var el=blocks[b];
+                if(!isVisible(el)||isInsideChromeOrComposer(el)){continue;}
+                if(el.querySelector('textarea,[contenteditable="true"],form,nav,aside')){continue;}
+                var rect=el.getBoundingClientRect();
+                if(rect.width<vw*0.22||rect.height<18){continue;}
+                var raw=String(el.innerText||el.textContent||'').trim();
+                if(raw.length<20||isSameAsExcludedPrompt(raw)){continue;}
+                // Prefer leaf-ish message containers (not the giant scroll wrapper holding every turn).
+                if(rect.height>vh*6&&el.children&&el.children.length>6){continue;}
+                var hasMultipleParagraphs=el.querySelectorAll('p,li,h1,h2,h3,h4,pre,blockquote').length>=2;
+                var isLeafTextBlock=el.children.length===0||(el.tagName==='P'||el.tagName==='ARTICLE'||el.tagName==='SECTION');
+                if(hasMultipleParagraphs||isLeafTextBlock||raw.length>=40){
+                  candidates.push({el:el,text:raw,bottom:rect.bottom,height:rect.height});
+                }
+              }
+              // Deduplicate nested ancestors: keep the tightest meaningful message container at the bottom.
+              var filtered=[];
+              for(var c=0;c<candidates.length;c++){
+                var cand=candidates[c];
+                var containsAnother=false;
+                for(var d=0;d<candidates.length;d++){
+                  if(c!==d&&cand.el.contains(candidates[d].el)){
+                    var childText=candidates[d].text;
+                    if(childText.length>=cand.text.length*0.85){
+                      containsAnother=true;
+                      break;
+                    }
+                  }
+                }
+                if(!containsAnother){
+                  filtered.push(cand);
+                }
+              }
+              if(filtered.length>0){
+                // Choose the bottom-most message block in the main conversation viewport/scroll stream.
+                filtered.sort(function(a,b){return a.bottom-b.bottom;});
+                var chosen=filtered[filtered.length-1];
+                latestText=chosen.text;
+                messageCount=filtered.length;
               }
             }
             return JSON.stringify({
               ok:true,
-              messageCount:bestNodes.length,
+              messageCount:messageCount,
               latestMessageText:latestText,
-              isStreaming:streaming
+              isStreaming:streaming,
+              usedFallback:usedFallback
             });
           }catch(e){
             return JSON.stringify({ok:false,error:String(e)});
@@ -919,6 +1042,7 @@ public final class MultiAiRelayEngine: ObservableObject {
                     target: target,
                     adapter: adapter,
                     baseline: baseline,
+                    sentPrompt: pendingPayload,
                     guardrails: guardrails,
                     transport: transport,
                     policy: policy
@@ -1039,24 +1163,37 @@ public final class MultiAiRelayEngine: ObservableObject {
         }
     }
 
-    /// Dual streaming-completion detector: requires new non-empty text, `isStreaming == false`,
-    /// and continuous DOM text stability for `guardrails.domStabilityWindowMs`.
+    /// Dual streaming-completion detector: requires new non-empty text (distinct from the sent prompt),
+    /// `isStreaming == false` with stability for `guardrails.domStabilityWindowMs`, plus a stale-streaming
+    /// safeguard so false-positive spinner/busy indicators elsewhere on the page never hang until 90s timeout.
     private func waitForStableResponse(
         target: MultiAiRelayParticipant,
         adapter: WebAiDomAdapter,
         baseline: RelayResponseObservation,
+        sentPrompt: String,
         guardrails: MultiAiRelayGuardrails,
         transport: MultiAiRelayTabTransport,
         policy: SecurityPolicyConfig
     ) async throws -> String {
         let timeoutNanos = UInt64(guardrails.perTurnTimeoutSeconds) * 1_000_000_000
         let stabilityNanos = UInt64(guardrails.domStabilityWindowMs) * 1_000_000
+        // If a false-positive streaming indicator stays true while generated text stops changing completely
+        // for `max(6s, 3 * stabilityWindow)`, treat generation as finished instead of timing out at 90s.
+        let staleStreamingFallbackNanos = max(UInt64(6_000) * 1_000_000, stabilityNanos * 3)
         let pollMs = max(10, pollIntervalMs)
         let startNanos = DispatchTime.now().uptimeNanoseconds
+        let normalizedSentPrompt = sentPrompt
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let displayLabel = target.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? target.targetID
+            : target.displayName
 
         var lastObservedText = baseline.latestMessageText
         var sawNewContent = false
         var stableSinceNanos: UInt64?
+        var lastTextChangeNanos: UInt64?
 
         while true {
             try Task.checkCancellation()
@@ -1064,7 +1201,7 @@ public final class MultiAiRelayEngine: ObservableObject {
             let now = DispatchTime.now().uptimeNanoseconds
             if now - startNanos > timeoutNanos {
                 throw MultiAiRelayError.turnTimedOut(
-                    targetID: target.targetID,
+                    targetID: displayLabel,
                     timeoutSeconds: guardrails.perTurnTimeoutSeconds
                 )
             }
@@ -1074,27 +1211,42 @@ public final class MultiAiRelayEngine: ObservableObject {
 
             let obs = try await transport.observeLatestResponse(on: target.targetID, adapter: adapter)
             let trimmed = obs.latestMessageText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedObserved = trimmed
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            let echoesSentPrompt = !normalizedSentPrompt.isEmpty && normalizedObserved == normalizedSentPrompt
 
             let isDifferentFromBaseline =
                 !trimmed.isEmpty
+                && !echoesSentPrompt
                 && (obs.messageCount > baseline.messageCount || trimmed != baseline.latestMessageText)
 
             if isDifferentFromBaseline {
+                if !sawNewContent && lastTextChangeNanos == nil {
+                    lastTextChangeNanos = now
+                }
                 sawNewContent = true
             }
 
             if sawNewContent {
-                if obs.isStreaming {
+                if trimmed != lastObservedText {
                     lastObservedText = trimmed
+                    lastTextChangeNanos = now
+                    stableSinceNanos = obs.isStreaming ? nil : now
+                } else if obs.isStreaming {
                     stableSinceNanos = nil
-                } else if trimmed != lastObservedText {
-                    lastObservedText = trimmed
-                    stableSinceNanos = now
+                    if let changedAt = lastTextChangeNanos,
+                       !trimmed.isEmpty,
+                       now - changedAt >= staleStreamingFallbackNanos
+                    {
+                        return trimmed
+                    }
                 } else {
                     if let since = stableSinceNanos {
                         if now - since >= stabilityNanos {
                             guard !trimmed.isEmpty else {
-                                throw MultiAiRelayError.emptyResponseExtracted(targetID: target.targetID)
+                                throw MultiAiRelayError.emptyResponseExtracted(targetID: displayLabel)
                             }
                             return trimmed
                         }
