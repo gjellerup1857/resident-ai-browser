@@ -59,7 +59,7 @@ resident-ai-browser/
 │   └── Tests/                         # Swift Testing suites (46 suites / 376 tests)
 ├── relay/
 │   └── cloudflare-worker/             # Cloudflare Worker + SQLite Durable Object WebSocket relay for Remote MCP
-├── docs/                              # macOS PRD & Remote MCP / Multi-AI Relay technical specifications
+├── docs/                              # Technical specifications (Remote MCP Gateway & Multi-AI Relay)
 ├── scripts/                           # Contract checksum & security gate scripts
 └── tests/
     ├── cdp-harness/                   # Chrome CDP integration harness (--remote-debugging-port=9222)

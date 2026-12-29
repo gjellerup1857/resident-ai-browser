@@ -13,8 +13,10 @@ node_modules/
 # Download prebuilt CEF via: ./macos/scripts/download-cef.sh
 /macos/ThirdParty/CEF/
 
-# Local agent runtime & editor files
+# Local agent runtime, private PRDs & editor files
 /.agents/
+docs/PRD*.md
+*PRD*.md
 .DS_Store
 *.swp
 *.swo
