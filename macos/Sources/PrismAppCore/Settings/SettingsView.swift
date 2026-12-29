@@ -25,6 +25,13 @@ public struct SettingsView: View {
     @State private var addressPostalCode: String = ""
     @State private var addressPhone: String = ""
     @State private var addressEmail: String = ""
+    @State private var isAddPaymentExpanded: Bool = false
+    @State private var paymentCardNickname: String = ""
+    @State private var paymentCardholderName: String = ""
+    @State private var paymentCardNumber: String = ""
+    @State private var paymentExpiryMonth: String = ""
+    @State private var paymentExpiryYear: String = ""
+    @State private var paymentSecurityCode: String = ""
     @State private var isResetConfirmationVisible: Bool = false
     @State private var expandedExtensionIDs: Set<String> = []
 
@@ -41,6 +48,7 @@ public struct SettingsView: View {
     @State private var importedProfileIDRecently: String?
 
     public var onTabSelected: ((SettingsTab) -> Void)?
+    public var onAutofillSubpageSelected: ((AutofillSubpage) -> Void)?
     /// Optional integration slot for embedding `OraAISettingsView` inside the `Ora AI` section.
     public var oraAISettingsContent: (() -> AnyView)?
     /// Optional integration slot for embedding external extension manager items in `擴充功能`.
@@ -95,12 +103,14 @@ public struct SettingsView: View {
     public init(
         viewModel: SettingsViewModel,
         onTabSelected: ((SettingsTab) -> Void)? = nil,
+        onAutofillSubpageSelected: ((AutofillSubpage) -> Void)? = nil,
         oraAISettingsContent: (() -> AnyView)? = nil,
         extensionsSettingsContent: (() -> AnyView)? = nil,
         profilesManagementContent: (() -> AnyView)? = nil
     ) {
         self.viewModel = viewModel
         self.onTabSelected = onTabSelected
+        self.onAutofillSubpageSelected = onAutofillSubpageSelected
         self.oraAISettingsContent = oraAISettingsContent
         self.extensionsSettingsContent = extensionsSettingsContent
         self.profilesManagementContent = profilesManagementContent
@@ -127,14 +137,31 @@ public struct SettingsView: View {
         .onAppear {
             draftProfileName = viewModel.profileDisplayName
             draftHomeCustomURL = viewModel.homeButtonCustomURL
+            if let focusedID = viewModel.focusedExtensionID {
+                expandedExtensionIDs.insert(focusedID)
+            }
         }
         .onChange(of: viewModel.profileDisplayName) { _, newValue in
             if draftProfileName != newValue {
                 draftProfileName = newValue
             }
         }
+        .onChange(of: viewModel.focusedExtensionID) { _, newValue in
+            if let newValue {
+                expandedExtensionIDs.insert(newValue)
+            }
+        }
+        .onChange(of: viewModel.selectedTab) { _, newTab in
+            onTabSelected?(newTab)
+        }
+        .onChange(of: viewModel.autofillSubpage) { _, newSubpage in
+            if viewModel.selectedTab == .autofill {
+                onAutofillSubpageSelected?(newSubpage)
+            }
+        }
         .onDisappear {
             viewModel.hideAllRevealedPasswords()
+            viewModel.hideAllRevealedPaymentCards()
         }
     }
 
@@ -271,6 +298,10 @@ public struct SettingsView: View {
     private func selectTab(_ tab: SettingsTab) {
         if viewModel.selectedTab == .autofill && tab != .autofill {
             viewModel.hideAllRevealedPasswords()
+            viewModel.hideAllRevealedPaymentCards()
+        }
+        if tab == .autofill {
+            viewModel.autofillSubpage = .overview
         }
         viewModel.selectedTab = tab
         viewModel.clearSearch()
@@ -286,9 +317,11 @@ public struct SettingsView: View {
                     searchResultsHeader
                     searchResultsContent
                 } else {
-                    Text(viewModel.selectedTab.title)
-                        .font(typographyScale.font(size: 17, weight: .bold))
-                        .foregroundStyle(theme.primaryText)
+                    if !(viewModel.selectedTab == .autofill && viewModel.autofillSubpage != .overview) {
+                        Text(viewModel.selectedTab.title)
+                            .font(typographyScale.font(size: 17, weight: .bold))
+                            .foregroundStyle(theme.primaryText)
+                    }
 
                     switch viewModel.selectedTab {
                     case .migration:
@@ -2166,23 +2199,63 @@ public struct SettingsView: View {
                         .truncationMode(.middle)
 
                     if !record.permissions.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(record.permissions, id: \.self) { perm in
-                                    Text(perm)
-                                        .font(.system(size: 11).monospaced())
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(theme.dropdownBackground)
-                                        .foregroundStyle(theme.secondaryText)
-                                        .clipShape(Capsule())
-                                        .overlay(
-                                            Capsule()
-                                                .stroke(theme.cardBorder, lineWidth: 1)
-                                        )
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("權限")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.primaryText)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(record.permissions, id: \.self) { perm in
+                                        Text(localizedExtensionPermissionLabel(perm))
+                                            .font(.system(size: 11))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(theme.dropdownBackground)
+                                            .foregroundStyle(theme.secondaryText)
+                                            .clipShape(Capsule())
+                                            .overlay(
+                                                Capsule()
+                                                    .stroke(theme.cardBorder, lineWidth: 1)
+                                            )
+                                    }
                                 }
                             }
                         }
+                    }
+
+                    if LanguageDownloadAutofillApplier.isActivePasswordManagerExtension(record) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.accentPeriwinkle)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("預設自動填入和密碼管理工具")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(theme.primaryText)
+                                Text("取代瀏覽器原生的密碼、付款方式與聯絡資訊自動填入（變更隱私權相關設定）")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(theme.secondaryText)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { viewModel.defaultAutofillProviderMode == .extensionPreferred },
+                                    set: { enabled in
+                                        viewModel.setDefaultAutofillProviderMode(
+                                            enabled ? .extensionPreferred : .browserBuiltIn
+                                        )
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(BraveNalaToggleStyle(theme: theme))
+                        }
+                        .padding(.vertical, 4)
                     }
 
                     HStack(spacing: 8) {
@@ -2334,7 +2407,7 @@ public struct SettingsView: View {
         .padding(.vertical, 14)
     }
 
-    // MARK: - Section 8: 自動填入和密碼 (.autofill)
+    // MARK: - Section 8: 自動填入和密碼 (.autofill) — Brave 1:1 Subpage Navigation + Bitwarden Default Takeover
 
     private var autofillSection: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -2348,40 +2421,265 @@ public struct SettingsView: View {
                 }
             }
 
-            // Card 1: Password Manager (Keychain-backed)
+            switch viewModel.autofillSubpage {
+            case .overview:
+                autofillOverviewPage
+            case .passwords:
+                autofillPasswordsSubpage
+            case .payments:
+                autofillPaymentsSubpage
+            case .contactInfo:
+                autofillContactInfoSubpage
+            }
+        }
+    }
+
+    /// Brave `brave://settings/autofill` top-level overview page.
+    private var autofillOverviewPage: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // Default Autofill & Password Manager Provider Card (Bitwarden Takeover)
+            autofillDefaultProviderStatusCard
+
+            // Brave-aligned Navigation Card: 密碼管理工具 / 付款方式 / 聯絡資訊 / 在無痕式視窗中允許自動填入
             BraveNalaCard(theme: theme) {
                 VStack(alignment: .leading, spacing: 0) {
-                    BraveNalaRow(title: "提示儲存密碼", theme: theme) {
+                    autofillNavigationRow(
+                        title: "密碼管理工具",
+                        trailingBadge: viewModel.isAutofillControlledByExtension
+                            ? (viewModel.controllingAutofillExtensionName ?? "擴充功能控制")
+                            : (viewModel.savedPasswordMetadata.isEmpty ? nil : "\(viewModel.savedPasswordMetadata.count) 筆"),
+                        trailingSymbol: "arrow.up.right.square"
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            viewModel.autofillSubpage = .passwords
+                        }
+                    }
+
+                    BraveNalaRowDivider(theme: theme)
+
+                    autofillNavigationRow(
+                        title: "付款方式",
+                        trailingBadge: viewModel.isAutofillControlledByExtension
+                            ? (viewModel.controllingAutofillExtensionName ?? "擴充功能控制")
+                            : (viewModel.savedPaymentMethodMetadata.isEmpty ? nil : "\(viewModel.savedPaymentMethodMetadata.count) 張"),
+                        trailingSymbol: "chevron.right"
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            viewModel.autofillSubpage = .payments
+                        }
+                    }
+
+                    BraveNalaRowDivider(theme: theme)
+
+                    autofillNavigationRow(
+                        title: "聯絡資訊",
+                        trailingBadge: viewModel.isAutofillControlledByExtension
+                            ? (viewModel.controllingAutofillExtensionName ?? "擴充功能控制")
+                            : (viewModel.savedAddresses.isEmpty ? nil : "\(viewModel.savedAddresses.count) 筆"),
+                        trailingSymbol: "chevron.right"
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            viewModel.autofillSubpage = .contactInfo
+                        }
+                    }
+
+                    BraveNalaRowDivider(theme: theme)
+
+                    BraveNalaRow(
+                        title: "在無痕式視窗中允許自動填入",
+                        subtitle: "可在無痕式視窗中讀取/自動填入一般視窗中的資訊",
+                        theme: theme
+                    ) {
                         Toggle(
                             "",
                             isOn: Binding(
-                                get: { viewModel.offerToSavePasswords },
+                                get: { viewModel.allowAutofillInIncognito },
+                                set: { viewModel.setAllowAutofillInIncognito($0) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(BraveNalaToggleStyle(theme: theme))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Top status/switcher card making Bitwarden (or an enabled password manager extension)
+    /// the explicit default autofill & password manager replacing Chromium's native engine.
+    private var autofillDefaultProviderStatusCard: some View {
+        BraveNalaCard(theme: theme) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    if let ext = viewModel.activeDefaultAutofillExtension ?? viewModel.installedBitwardenExtension {
+                        autofillExtensionSmallIcon(ext, size: 28)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(theme.accentPeriwinkle.opacity(0.16))
+                                .frame(width: 28, height: 28)
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(theme.accentPeriwinkle)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("預設自動填入和密碼管理工具")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(theme.primaryText)
+
+                            if viewModel.isAutofillControlledByExtension {
+                                Text("已由擴充功能接管")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.16))
+                                    .foregroundStyle(Color.green)
+                                    .clipShape(Capsule())
+                            } else {
+                                Text("瀏覽器內建")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(theme.dropdownBackground)
+                                    .foregroundStyle(theme.secondaryText)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        if viewModel.isAutofillControlledByExtension,
+                           let extName = viewModel.controllingAutofillExtensionName
+                        {
+                            Text("目前由「\(extName)」全面取代瀏覽器原生的密碼、付款方式與聯絡資訊自動填入。")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(theme.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if let bw = viewModel.installedBitwardenExtension {
+                            Text(
+                                bw.isEnabled
+                                    ? "已安裝 Bitwarden，可一鍵將其設為預設自動填入和密碼管理工具，避免原生下拉選單衝突。"
+                                    : "Bitwarden 目前已停用，點擊右側按鈕可重新啟用並設為預設管理工具。"
+                            )
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("目前使用 Prism 內建鑰匙圈自動填入。安裝 Bitwarden 擴充功能後將自動接管成為預設管理工具。")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(theme.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Spacer(minLength: 10)
+
+                    if viewModel.isAutofillControlledByExtension {
+                        HStack(spacing: 8) {
+                            autofillCapsuleButton(title: "管理", trailingSymbol: "arrow.up.right.square") {
+                                viewModel.openControllingExtensionManagement()
+                            }
+                            autofillCapsuleButton(title: "停用") {
+                                viewModel.disableExtensionAutofillControl()
+                            }
+                        }
+                    } else if viewModel.installedBitwardenExtension != nil || viewModel.activeDefaultAutofillExtension != nil {
+                        BraveNalaPrimaryButton(title: "設為預設", theme: theme) {
+                            viewModel.enableExtensionAutofillControl()
+                        }
+                    } else {
+                        autofillCapsuleButton(title: "安裝 Bitwarden", trailingSymbol: "arrow.up.right.square") {
+                            viewModel.openBitwardenStoreInstall()
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+    }
+
+    /// Brave `← 密碼管理工具` subpage (`prism://settings/passwords`).
+    private var autofillPasswordsSubpage: some View {
+        let isControlled = viewModel.isAutofillControlledByExtension
+        return VStack(alignment: .leading, spacing: 16) {
+            autofillSubpageHeader(title: "密碼管理工具")
+
+            BraveNalaCard(theme: theme) {
+                VStack(alignment: .leading, spacing: 0) {
+                    BraveNalaRow(
+                        title: "提示儲存密碼",
+                        subtitle: "登入網站時詢問是否儲存帳號與密碼",
+                        theme: theme
+                    ) {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { isControlled ? false : viewModel.offerToSavePasswords },
                                 set: { viewModel.setOfferToSavePasswords($0) }
                             )
                         )
                         .labelsHidden()
+                        .disabled(isControlled)
+                        .opacity(isControlled ? 0.5 : 1.0)
                         .toggleStyle(BraveNalaToggleStyle(theme: theme))
+                    }
+
+                    if isControlled {
+                        extensionControlledAutofillBanner
                     }
 
                     BraveNalaRowDivider(theme: theme)
 
-                    BraveNalaRow(title: "自動登入", theme: theme) {
+                    BraveNalaRow(
+                        title: "自動登入",
+                        subtitle: "使用已儲存的憑證自動登入網站",
+                        theme: theme
+                    ) {
                         Toggle(
                             "",
                             isOn: Binding(
-                                get: { viewModel.autoSignInEnabled },
+                                get: { isControlled ? false : viewModel.autoSignInEnabled },
                                 set: { viewModel.setAutoSignInEnabled($0) }
                             )
                         )
                         .labelsHidden()
+                        .disabled(isControlled)
+                        .opacity(isControlled ? 0.5 : 1.0)
                         .toggleStyle(BraveNalaToggleStyle(theme: theme))
                     }
 
-                    BraveNalaRowDivider(theme: theme)
+                    if isControlled,
+                       let ext = viewModel.activeDefaultAutofillExtension,
+                       let vaultURL = ext.chromeExtensionURLString(relativePath: ext.effectivePopupPath)
+                    {
+                        BraveNalaRowDivider(theme: theme)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("開啟 \(viewModel.controllingAutofillExtensionName ?? ext.name)")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(theme.primaryText)
+                                Text("檢視、新增與管理所有密碼及通行密鑰（Passkeys）")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(theme.secondaryText)
+                            }
+                            Spacer()
+                            autofillCapsuleButton(title: "開啟密碼庫", trailingSymbol: "arrow.up.right.square") {
+                                viewModel.openChromeExtensionURL(vaultURL)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 14)
+                    }
+                }
+            }
 
-                    // Add Password Form
+            // Built-in Keychain Password Store Card
+            BraveNalaCard(theme: theme) {
+                VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("新增密碼")
+                        Text("本機鑰匙圈新增密碼")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(theme.primaryText)
 
@@ -2437,7 +2735,7 @@ public struct SettingsView: View {
 
                     if viewModel.savedPasswordMetadata.isEmpty {
                         BraveNalaRowDivider(theme: theme)
-                        Text("尚未儲存任何密碼。")
+                        Text("尚未在本機鑰匙圈儲存任何密碼。")
                             .font(.system(size: 12.5))
                             .foregroundStyle(theme.secondaryText)
                             .padding(.horizontal, 20)
@@ -2450,49 +2748,240 @@ public struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
 
-            // Card 2: Addresses & Payment Methods
+    /// Brave 1:1 `← 付款方式` subpage (`prism://settings/payments`).
+    private var autofillPaymentsSubpage: some View {
+        let isControlled = viewModel.isAutofillControlledByExtension
+        return VStack(alignment: .leading, spacing: 16) {
+            autofillSubpageHeader(title: "付款方式")
+
             BraveNalaCard(theme: theme) {
                 VStack(alignment: .leading, spacing: 0) {
-                    BraveNalaRow(title: "地址自動填入", theme: theme) {
+                    BraveNalaRow(
+                        title: "儲存及填入付款方式",
+                        subtitle: "在付款表單中填入已儲存的付款方式",
+                        theme: theme
+                    ) {
                         Toggle(
                             "",
                             isOn: Binding(
-                                get: { viewModel.autofillAddressesEnabled },
-                                set: { viewModel.setAutofillAddressesEnabled($0) }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(BraveNalaToggleStyle(theme: theme))
-                    }
-
-                    BraveNalaRowDivider(theme: theme)
-
-                    BraveNalaRow(title: "付款方式自動填入", theme: theme) {
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { viewModel.paymentAutofillEnabled },
+                                get: { isControlled ? false : viewModel.paymentAutofillEnabled },
                                 set: { viewModel.setPaymentAutofillEnabled($0) }
                             )
                         )
                         .labelsHidden()
+                        .disabled(isControlled)
+                        .opacity(isControlled ? 0.5 : 1.0)
+                        .toggleStyle(BraveNalaToggleStyle(theme: theme))
+                    }
+
+                    if isControlled {
+                        extensionControlledAutofillBanner
+                    }
+
+                    BraveNalaRowDivider(theme: theme)
+
+                    BraveNalaRow(
+                        title: "先驗證身分再自動填入付款方式",
+                        subtitle: "使用自動填入功能付款時，建議一律使用指紋、臉孔或其他螢幕鎖定功能驗證，多添一層防護",
+                        theme: theme
+                    ) {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { viewModel.requireAuthBeforePaymentAutofill },
+                                set: { viewModel.setRequireAuthBeforePaymentAutofill($0) }
+                            )
+                        )
+                        .labelsHidden()
                         .toggleStyle(BraveNalaToggleStyle(theme: theme))
                     }
 
                     BraveNalaRowDivider(theme: theme)
 
+                    BraveNalaRow(
+                        title: "儲存安全碼",
+                        subtitle: "儲存信用卡驗證碼可加快結帳速度",
+                        theme: theme
+                    ) {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { viewModel.savePaymentSecurityCodes },
+                                set: { viewModel.setSavePaymentSecurityCodes($0) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(BraveNalaToggleStyle(theme: theme))
+                    }
+
+                    BraveNalaRowDivider(theme: theme)
+
+                    BraveNalaRow(
+                        title: "允許網站檢查是否有已儲存的付款方式",
+                        theme: theme
+                    ) {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { viewModel.allowSitesToCheckPaymentMethods },
+                                set: { viewModel.setAllowSitesToCheckPaymentMethods($0) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(BraveNalaToggleStyle(theme: theme))
+                    }
+                }
+            }
+
+            // Saved Payment Methods Card (Keychain-backed PAN/CVC, metadata-only in UserDefaults)
+            BraveNalaCard(theme: theme) {
+                VStack(alignment: .leading, spacing: 0) {
                     HStack {
-                        Text("地址和其他聯絡資訊（\(viewModel.savedAddresses.count)）")
-                            .font(.system(size: 14, weight: .medium))
+                        Text("付款方式")
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(theme.primaryText)
 
                         Spacer(minLength: 10)
 
-                        BraveNalaOutlineButton(
-                            title: isAddAddressExpanded ? "取消" : "新增地址",
-                            theme: theme
-                        ) {
+                        autofillCapsuleButton(title: isAddPaymentExpanded ? "取消" : "新增") {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isAddPaymentExpanded.toggle()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+
+                    if isAddPaymentExpanded {
+                        BraveNalaRowDivider(theme: theme)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                BraveNalaTextField(
+                                    placeholder: "持卡人姓名",
+                                    text: $paymentCardholderName,
+                                    theme: theme
+                                )
+                                BraveNalaTextField(
+                                    placeholder: "別稱（選填，例如 商務卡）",
+                                    text: $paymentCardNickname,
+                                    theme: theme
+                                )
+                            }
+                            BraveNalaSecureField(
+                                placeholder: "卡號（僅加密儲存於 macOS 鑰匙圈）",
+                                text: $paymentCardNumber,
+                                theme: theme
+                            )
+                            HStack(spacing: 8) {
+                                BraveNalaTextField(
+                                    placeholder: "月 (MM)",
+                                    text: $paymentExpiryMonth,
+                                    theme: theme
+                                )
+                                BraveNalaTextField(
+                                    placeholder: "年 (YYYY)",
+                                    text: $paymentExpiryYear,
+                                    theme: theme
+                                )
+                                if viewModel.savePaymentSecurityCodes {
+                                    BraveNalaSecureField(
+                                        placeholder: "安全碼 (選填)",
+                                        text: $paymentSecurityCode,
+                                        theme: theme
+                                    )
+                                }
+                                BraveNalaPrimaryButton(
+                                    title: "儲存",
+                                    isDisabled: paymentCardNumber.filter(\.isNumber).count < 12,
+                                    theme: theme
+                                ) {
+                                    let month = Int(paymentExpiryMonth.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                                    let year = Int(paymentExpiryYear.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                                    if viewModel.savePaymentMethod(
+                                        cardholderName: paymentCardholderName,
+                                        cardNumber: paymentCardNumber,
+                                        expiryMonth: month,
+                                        expiryYear: year,
+                                        nickname: paymentCardNickname,
+                                        securityCode: paymentSecurityCode
+                                    ) != nil {
+                                        paymentCardNickname = ""
+                                        paymentCardholderName = ""
+                                        paymentCardNumber = ""
+                                        paymentExpiryMonth = ""
+                                        paymentExpiryYear = ""
+                                        paymentSecurityCode = ""
+                                        isAddPaymentExpanded = false
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 14)
+                    }
+
+                    if viewModel.savedPaymentMethodMetadata.isEmpty {
+                        Text("已儲存的付款方式會顯示在這裡")
+                            .font(.system(size: 13))
+                            .foregroundStyle(theme.secondaryText)
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 16)
+                    } else {
+                        ForEach(viewModel.savedPaymentMethodMetadata) { card in
+                            BraveNalaRowDivider(theme: theme)
+                            savedPaymentMethodRow(card)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Brave 1:1 `← 聯絡資訊` subpage (`prism://settings/contactInfo`).
+    private var autofillContactInfoSubpage: some View {
+        let isControlled = viewModel.isAutofillControlledByExtension
+        return VStack(alignment: .leading, spacing: 16) {
+            autofillSubpageHeader(title: "聯絡資訊")
+
+            BraveNalaCard(theme: theme) {
+                VStack(alignment: .leading, spacing: 0) {
+                    BraveNalaRow(
+                        title: "儲存及填入地址",
+                        subtitle: "包括電話號碼、電子郵件地址和運送地址等資訊",
+                        theme: theme
+                    ) {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { isControlled ? false : viewModel.autofillAddressesEnabled },
+                                set: { viewModel.setAutofillAddressesEnabled($0) }
+                            )
+                        )
+                        .labelsHidden()
+                        .disabled(isControlled)
+                        .opacity(isControlled ? 0.5 : 1.0)
+                        .toggleStyle(BraveNalaToggleStyle(theme: theme))
+                    }
+
+                    if isControlled {
+                        extensionControlledAutofillBanner
+                    }
+                }
+            }
+
+            BraveNalaCard(theme: theme) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("地址")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.primaryText)
+
+                        Spacer(minLength: 10)
+
+                        autofillCapsuleButton(title: isAddAddressExpanded ? "取消" : "新增") {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 isAddAddressExpanded.toggle()
                             }
@@ -2539,7 +3028,13 @@ public struct SettingsView: View {
                         .padding(.vertical, 14)
                     }
 
-                    if !viewModel.savedAddresses.isEmpty {
+                    if viewModel.savedAddresses.isEmpty {
+                        Text("你所儲存的地址會顯示在這裡")
+                            .font(.system(size: 13))
+                            .foregroundStyle(theme.secondaryText)
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 16)
+                    } else {
                         ForEach(viewModel.savedAddresses) { address in
                             BraveNalaRowDivider(theme: theme)
                             HStack(alignment: .center, spacing: 12) {
@@ -2576,6 +3071,234 @@ public struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    /// Brave-style subpage back navigation header (`← 付款方式` / `← 聯絡資訊` / `← 密碼管理工具`).
+    private func autofillSubpageHeader(title: String) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    viewModel.hideAllRevealedPasswords()
+                    viewModel.hideAllRevealedPaymentCards()
+                    viewModel.autofillSubpage = .overview
+                }
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(theme.cardBorder, lineWidth: 1)
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "arrow.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.primaryText)
+                }
+            }
+            .buttonStyle(.plain)
+            .help("返回自動填入和密碼")
+
+            Text(title)
+                .font(typographyScale.font(size: 17, weight: .bold))
+                .foregroundStyle(theme.primaryText)
+
+            Spacer()
+        }
+    }
+
+    /// Brave-style navigation list row inside `自動填入和密碼`.
+    private func autofillNavigationRow(
+        title: String,
+        trailingBadge: String?,
+        trailingSymbol: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Text(title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(theme.primaryText)
+
+                Spacer(minLength: 10)
+
+                if let trailingBadge, !trailingBadge.isEmpty {
+                    Text(trailingBadge)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                }
+
+                Image(systemName: trailingSymbol)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 15)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Brave 1:1 "這項設定目前受「Bitwarden 密碼管理工具」控制" banner with `管理 ↗` and `停用` pill buttons.
+    private var extensionControlledAutofillBanner: some View {
+        let extName = viewModel.controllingAutofillExtensionName ?? "密碼管理工具"
+        return HStack(spacing: 10) {
+            if let ext = viewModel.activeDefaultAutofillExtension {
+                autofillExtensionSmallIcon(ext, size: 18)
+            } else {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(theme.accentPeriwinkle)
+            }
+
+            Text("這項設定目前受「\(extName)」控制")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(theme.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 10)
+
+            autofillCapsuleButton(title: "管理", trailingSymbol: "arrow.up.right.square") {
+                viewModel.openControllingExtensionManagement()
+            }
+
+            autofillCapsuleButton(title: "停用") {
+                viewModel.disableExtensionAutofillControl()
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 14)
+        .padding(.top, 2)
+    }
+
+    private func autofillCapsuleButton(
+        title: String,
+        trailingSymbol: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                if let trailingSymbol {
+                    Image(systemName: trailingSymbol)
+                        .font(.system(size: 11, weight: .medium))
+                }
+            }
+            .foregroundStyle(theme.primaryText)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(
+                Capsule()
+                    .fill(theme.dropdownBackground.opacity(0.65))
+            )
+            .overlay(
+                Capsule()
+                    .stroke(theme.cardBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func autofillExtensionSmallIcon(_ record: ChromeExtensionRecord, size: CGFloat) -> some View {
+        let resolvedImage: NSImage? = {
+            if let iconPath = record.iconPath, !iconPath.isEmpty {
+                if let direct = NSImage(contentsOfFile: iconPath) {
+                    return direct
+                }
+                if let relativeURL = record.resolvedLocalFileURL(relativePath: iconPath),
+                   let relativeImage = NSImage(contentsOfFile: relativeURL.path)
+                {
+                    return relativeImage
+                }
+            }
+            return nil
+        }()
+
+        if let resolvedImage {
+            Image(nsImage: resolvedImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        } else {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.system(size: size * 0.8, weight: .semibold))
+                .foregroundStyle(theme.accentPeriwinkle)
+                .frame(width: size, height: size)
+        }
+    }
+
+    private func savedPaymentMethodRow(_ card: SavedPaymentMethodMetadata) -> some View {
+        let revealed = viewModel.revealedCardNumberByID[card.id]
+        let displayLabel = card.nickname.isEmpty ? "\(card.brand) •••• \(card.last4)" : "\(card.nickname)（\(card.brand) •••• \(card.last4)）"
+
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(displayLabel)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+
+                HStack(spacing: 8) {
+                    Text(card.cardholderName)
+                    Text("·")
+                    Text("到期日 \(card.formattedExpiry)")
+                    if card.hasCvcStored {
+                        Text("· 已加密儲存安全碼")
+                    }
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(theme.secondaryText)
+
+                if let revealed {
+                    Text(revealed)
+                        .font(.system(size: 12.5).monospaced())
+                        .foregroundStyle(theme.accentPeriwinkle)
+                        .textSelection(.enabled)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if revealed != nil {
+                BraveNalaOutlineButton(title: "隱藏", theme: theme) {
+                    viewModel.hideRevealedPaymentCard(id: card.id)
+                }
+            } else {
+                BraveNalaOutlineButton(
+                    title: "檢視卡號",
+                    isDisabled: viewModel.isAuthenticating,
+                    theme: theme
+                ) {
+                    Task {
+                        _ = await viewModel.revealPaymentMethodCardNumber(id: card.id)
+                    }
+                }
+            }
+
+            BraveNalaOutlineButton(title: "移除", tint: .red, theme: theme) {
+                _ = viewModel.deletePaymentMethod(id: card.id)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
+
+    private func localizedExtensionPermissionLabel(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "privacy":
+            return "變更隱私權相關設定 (privacy)"
+        case "tabs":
+            return "讀取瀏覽紀錄與分頁 (tabs)"
+        case "notifications":
+            return "顯示通知 (notifications)"
+        case "clipboardread", "clipboardwrite":
+            return "讀取及修改剪貼簿 (\(raw))"
+        case "nativemessaging":
+            return "與合作原生應用程式建立連線 (nativeMessaging)"
+        case "storage", "unlimitedstorage":
+            return "本機儲存資料 (\(raw))"
+        default:
+            return raw
         }
     }
 

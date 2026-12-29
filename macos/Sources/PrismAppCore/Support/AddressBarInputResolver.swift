@@ -512,6 +512,12 @@ public enum AddressBarInputResolver: Sendable {
                 return "設定 - 擴充功能"
             case "autofill":
                 return "設定 - 自動填入和密碼"
+            case "passwords":
+                return "設定 - 密碼管理工具"
+            case "payments":
+                return "設定 - 付款方式"
+            case "contactinfo", "contact-info", "addresses":
+                return "設定 - 聯絡資訊"
             case "languages":
                 return "設定 - 語言"
             case "downloads":

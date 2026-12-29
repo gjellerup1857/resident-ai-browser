@@ -196,7 +196,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
             return .searchEngine
         case "extensions":
             return .extensions
-        case "autofill", "passwords":
+        case "autofill", "passwords", "payments", "contactinfo", "contact-info", "addresses":
             return .autofill
         case "languages":
             return .languages
@@ -269,8 +269,11 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
             ]
         case .autofill:
             return [
-                "自動填入", "密碼", "密碼管理器", "自動登入", "地址", "付款方式", "信用卡", "keychain", "touch id",
-                "autofill", "password", "passwords", "address", "addresses", "payment", "login",
+                "自動填入", "密碼", "密碼管理工具", "密碼管理器", "bitwarden", "1password", "預設",
+                "自動登入", "聯絡資訊", "地址", "付款方式", "信用卡", "安全碼", "cvc",
+                "無痕", "驗證身分", "keychain", "touch id",
+                "autofill", "password", "passwords", "address", "addresses", "contactinfo",
+                "payment", "payments", "credit card", "cvc", "login", "incognito", "bitwarden",
             ]
         case .languages:
             return [
@@ -713,9 +716,9 @@ public final class SettingsViewModel: ObservableObject {
         SettingsSearchItem(
             id: "autofill.passwords_keychain",
             section: .autofill,
-            title: "密碼管理、自動登入、地址與付款方式",
-            subtitle: "透過 macOS Keychain 與 Touch ID 管理網站密碼與表單自動填入。",
-            keywords: ["自動填入", "密碼", "自動登入", "地址", "付款方式", "keychain", "touch id", "autofill", "password"]
+            title: "自動填入和密碼（密碼管理工具、付款方式、聯絡資訊、Bitwarden 預設接管）",
+            subtitle: "由 Bitwarden 取代瀏覽器原生自動填入，或透過 macOS Keychain 與 Touch ID 管理密碼、付款方式與地址。",
+            keywords: ["自動填入", "密碼", "密碼管理工具", "bitwarden", "預設", "自動登入", "聯絡資訊", "地址", "付款方式", "信用卡", "安全碼", "無痕", "keychain", "touch id", "autofill", "password", "payments", "contactinfo"]
         ),
 
         // 9. 語言 (.languages)
@@ -895,16 +898,59 @@ public final class SettingsViewModel: ObservableObject {
         !pendingRestartExtensionIDs.isEmpty
     }
 
-    // 8. Autofill & Passwords (.autofill) — Keychain-Only Secret Storage
+    // 8. Autofill & Passwords (.autofill) — Brave-style Subpages, Bitwarden Default Takeover & Keychain-Only Secrets
+    @Published public var autofillSubpage: AutofillSubpage = .overview
+    @Published public var defaultAutofillProviderMode: AutofillDefaultProviderMode
     @Published public var offerToSavePasswords: Bool
     @Published public var autoSignInEnabled: Bool
     @Published public var autofillAddressesEnabled: Bool
+    @Published public var allowAutofillInIncognito: Bool
     @Published public private(set) var savedPasswordMetadata: [SavedPasswordMetadata]
     @Published public private(set) var savedAddresses: [SavedAddressRecord]
+    @Published public private(set) var savedPaymentMethodMetadata: [SavedPaymentMethodMetadata]
     @Published public var paymentAutofillEnabled: Bool
+    @Published public var requireAuthBeforePaymentAutofill: Bool
+    @Published public var savePaymentSecurityCodes: Bool
+    @Published public var allowSitesToCheckPaymentMethods: Bool
     @Published public private(set) var revealedPasswordByID: [String: String] = [:]
+    @Published public private(set) var revealedCardNumberByID: [String: String] = [:]
+    @Published public var focusedExtensionID: String?
     @Published public private(set) var autofillStatusMessage: String?
     @Published public private(set) var autofillErrorMessage: String?
+
+    /// Returns the enabled third-party password manager extension currently acting as the
+    /// candidate default autofill provider (prioritizing Bitwarden over other password managers).
+    public var activeDefaultAutofillExtension: ChromeExtensionRecord? {
+        LanguageDownloadAutofillApplier.preferredDefaultPasswordManagerExtension(
+            in: installedChromeExtensions
+        )
+    }
+
+    /// Returns `true` when an enabled password manager extension (e.g. Bitwarden) is currently
+    /// replacing the browser's native password, payment method, and contact info autofill.
+    public var isAutofillControlledByExtension: Bool {
+        defaultAutofillProviderMode == .extensionPreferred && activeDefaultAutofillExtension != nil
+    }
+
+    /// Display name of the extension currently controlling browser autofill (localized for Bitwarden).
+    public var controllingAutofillExtensionName: String? {
+        guard let ext = activeDefaultAutofillExtension else { return nil }
+        if LanguageDownloadAutofillApplier.bitwardenExtensionIDs.contains(ext.id.lowercased())
+            || ext.name.lowercased().contains("bitwarden")
+        {
+            return "Bitwarden 密碼管理工具"
+        }
+        return ext.name
+    }
+
+    /// Returns the installed Bitwarden extension record (enabled or disabled), if present.
+    public var installedBitwardenExtension: ChromeExtensionRecord? {
+        installedChromeExtensions.first { record in
+            let id = record.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return LanguageDownloadAutofillApplier.bitwardenExtensionIDs.contains(id)
+                || record.name.lowercased().contains("bitwarden")
+        }
+    }
 
     // 9. Languages (.languages)
     @Published public var interfaceDisplayLanguage: InterfaceDisplayLanguage
@@ -1430,6 +1476,7 @@ public final class SettingsViewModel: ObservableObject {
         )
 
         // 8. Autofill & Passwords
+        self.defaultAutofillProviderMode = prefs.loadDefaultAutofillProviderMode()
         self.offerToSavePasswords = prefs.loadBool(
             forKey: BrowserPreferencesStore.Keys.offerToSavePasswords,
             default: true
@@ -1442,6 +1489,10 @@ public final class SettingsViewModel: ObservableObject {
             forKey: LanguageDownloadAutofillApplier.autofillAddressesEnabledDefaultsKey,
             default: true
         )
+        self.allowAutofillInIncognito = prefs.loadBool(
+            forKey: BrowserPreferencesStore.Keys.allowAutofillInIncognito,
+            default: false
+        )
         self.savedPasswordMetadata = prefs.loadCodable(
             [SavedPasswordMetadata].self,
             forKey: BrowserPreferencesStore.Keys.savedPasswordMetadata,
@@ -1452,9 +1503,26 @@ public final class SettingsViewModel: ObservableObject {
             forKey: BrowserPreferencesStore.Keys.savedAddresses,
             default: []
         )
+        self.savedPaymentMethodMetadata = prefs.loadCodable(
+            [SavedPaymentMethodMetadata].self,
+            forKey: BrowserPreferencesStore.Keys.savedPaymentMethodMetadata,
+            default: []
+        )
         self.paymentAutofillEnabled = prefs.loadBool(
             forKey: BrowserPreferencesStore.Keys.paymentAutofillEnabled,
             default: false
+        )
+        self.requireAuthBeforePaymentAutofill = prefs.loadBool(
+            forKey: BrowserPreferencesStore.Keys.requireAuthBeforePaymentAutofill,
+            default: false
+        )
+        self.savePaymentSecurityCodes = prefs.loadBool(
+            forKey: BrowserPreferencesStore.Keys.savePaymentSecurityCodes,
+            default: true
+        )
+        self.allowSitesToCheckPaymentMethods = prefs.loadBool(
+            forKey: BrowserPreferencesStore.Keys.allowSitesToCheckPaymentMethods,
+            default: true
         )
 
         // 9. Languages
@@ -2910,7 +2978,69 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Section 8: Autofill & Passwords (.autofill) — Strictly Keychain-Only Secrets
+    // MARK: - Section 8: Autofill & Passwords (.autofill) — Brave-Style Subpages & Keychain-Only Secrets
+
+    /// Resolves an internal settings URL (`prism://settings/payments`, `contactInfo`, `passwords`,
+    /// or `autofill`) into its matching `AutofillSubpage`.
+    public nonisolated static func autofillSubpage(fromSettingsURL urlString: String) -> AutofillSubpage? {
+        guard let slug = AddressBarInputResolver.settingsSectionSlug(for: urlString)?.lowercased() else {
+            return nil
+        }
+        switch slug {
+        case "autofill":
+            return .overview
+        case "passwords":
+            return .passwords
+        case "payments":
+            return .payments
+        case "contactinfo", "contact-info", "addresses":
+            return .contactInfo
+        default:
+            return nil
+        }
+    }
+
+    public func setDefaultAutofillProviderMode(_ mode: AutofillDefaultProviderMode) {
+        defaultAutofillProviderMode = mode
+        browserPrefs.saveDefaultAutofillProviderMode(mode)
+        autofillErrorMessage = nil
+        if mode == .extensionPreferred, let name = controllingAutofillExtensionName {
+            autofillStatusMessage = "已將「\(name)」設為預設自動填入和密碼管理工具。"
+        } else if mode == .browserBuiltIn {
+            autofillStatusMessage = "已切換回 Prism 內建自動填入與密碼管理。"
+        }
+        postAutofillPreferencesBroadcast()
+    }
+
+    /// Invoked by the Brave-style "停用" button inside the "這項設定目前受「Bitwarden 密碼管理工具」控制" banner.
+    /// Releases extension control over browser autofill settings and restores native controls immediately
+    /// without uninstalling the extension.
+    public func disableExtensionAutofillControl() {
+        setDefaultAutofillProviderMode(.browserBuiltIn)
+    }
+
+    /// Re-enables Bitwarden (or installed password manager extension) as the default browser autofill manager.
+    /// If Bitwarden is installed but currently disabled, re-enables it automatically first.
+    public func enableExtensionAutofillControl() {
+        if activeDefaultAutofillExtension == nil, let bw = installedBitwardenExtension, !bw.isEnabled {
+            setChromeExtensionEnabled(true, id: bw.id)
+        }
+        setDefaultAutofillProviderMode(.extensionPreferred)
+    }
+
+    /// Invoked by the Brave-style "管理 ↗" button inside the extension-controlled banner:
+    /// jumps straight to Settings -> Extensions with the controlling extension expanded.
+    public func openControllingExtensionManagement() {
+        let targetID = activeDefaultAutofillExtension?.id ?? installedBitwardenExtension?.id
+        focusedExtensionID = targetID
+        selectedTab = .extensions
+        clearSearch()
+    }
+
+    /// Opens the official Chrome Web Store listing for Bitwarden so users without it can install in one click.
+    public func openBitwardenStoreInstall() {
+        openChromeExtensionURL(LanguageDownloadAutofillApplier.bitwardenWebStoreURL)
+    }
 
     public func setOfferToSavePasswords(_ enabled: Bool) {
         offerToSavePasswords = enabled
@@ -2940,14 +3070,187 @@ public final class SettingsViewModel: ObservableObject {
         postAutofillPreferencesBroadcast()
     }
 
+    public func setRequireAuthBeforePaymentAutofill(_ enabled: Bool) {
+        requireAuthBeforePaymentAutofill = enabled
+        browserPrefs.saveBool(enabled, forKey: BrowserPreferencesStore.Keys.requireAuthBeforePaymentAutofill)
+        autofillErrorMessage = nil
+        postAutofillPreferencesBroadcast()
+    }
+
+    public func setSavePaymentSecurityCodes(_ enabled: Bool) {
+        savePaymentSecurityCodes = enabled
+        browserPrefs.saveBool(enabled, forKey: BrowserPreferencesStore.Keys.savePaymentSecurityCodes)
+        autofillErrorMessage = nil
+        postAutofillPreferencesBroadcast()
+    }
+
+    public func setAllowSitesToCheckPaymentMethods(_ enabled: Bool) {
+        allowSitesToCheckPaymentMethods = enabled
+        browserPrefs.saveBool(enabled, forKey: BrowserPreferencesStore.Keys.allowSitesToCheckPaymentMethods)
+        autofillErrorMessage = nil
+        postAutofillPreferencesBroadcast()
+    }
+
+    public func setAllowAutofillInIncognito(_ enabled: Bool) {
+        allowAutofillInIncognito = enabled
+        browserPrefs.saveBool(enabled, forKey: BrowserPreferencesStore.Keys.allowAutofillInIncognito)
+        autofillErrorMessage = nil
+        postAutofillPreferencesBroadcast()
+    }
+
     private func postAutofillPreferencesBroadcast() {
         BrowserPreferencesBroadcast.postAutofillPreferencesChanged(
             offerToSavePasswords: offerToSavePasswords,
             autoSignInEnabled: autoSignInEnabled,
             autofillAddressesEnabled: autofillAddressesEnabled,
             paymentAutofillEnabled: paymentAutofillEnabled,
+            defaultAutofillProviderMode: defaultAutofillProviderMode,
+            requireAuthBeforePaymentAutofill: requireAuthBeforePaymentAutofill,
+            savePaymentSecurityCodes: savePaymentSecurityCodes,
+            allowSitesToCheckPaymentMethods: allowSitesToCheckPaymentMethods,
+            allowAutofillInIncognito: allowAutofillInIncognito,
             center: notificationCenter
         )
+    }
+
+    /// Saves a payment card strictly inside macOS Keychain (`PrismKeychainStore`), persisting ONLY
+    /// non-secret `SavedPaymentMethodMetadata` (brand, last 4 digits, cardholder name, expiry,
+    /// nickname, Keychain account reference) to `UserDefaults`. Never writes full PAN or CVC in plaintext.
+    @discardableResult
+    public func savePaymentMethod(
+        cardholderName rawHolder: String,
+        cardNumber rawNumber: String,
+        expiryMonth: Int,
+        expiryYear: Int,
+        nickname rawNickname: String = "",
+        securityCode rawCvc: String = ""
+    ) -> SavedPaymentMethodMetadata? {
+        let digits = rawNumber.filter(\.isNumber)
+        guard digits.count >= 12 && digits.count <= 19 else {
+            autofillErrorMessage = "請輸入有效的信用卡／金融卡卡號（12 至 19 位數字）。"
+            autofillStatusMessage = nil
+            return nil
+        }
+        guard (1...12).contains(expiryMonth) else {
+            autofillErrorMessage = "有效月份必須介於 01 至 12 之間。"
+            autofillStatusMessage = nil
+            return nil
+        }
+        let normalizedYear = expiryYear < 100 ? (2000 + expiryYear) : expiryYear
+        guard (2024...2099).contains(normalizedYear) else {
+            autofillErrorMessage = "請輸入有效的到期年份（例如 2029）。"
+            autofillStatusMessage = nil
+            return nil
+        }
+
+        let trimmedHolder = rawHolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNickname = rawNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cvcDigits = rawCvc.filter(\.isNumber)
+        if !cvcDigits.isEmpty && !(3...4).contains(cvcDigits.count) {
+            autofillErrorMessage = "安全碼（CVC）必須為 3 或 4 位數字。"
+            autofillStatusMessage = nil
+            return nil
+        }
+
+        let recordID = UUID().uuidString.lowercased()
+        let cardKey = SavedPaymentMethodMetadata.keychainIdentifier(forID: recordID)
+        let cvcKey = SavedPaymentMethodMetadata.cvcKeychainIdentifier(forID: recordID)
+        let shouldStoreCvc = savePaymentSecurityCodes && !cvcDigits.isEmpty
+
+        do {
+            try keychainStore.setSecret(digits, for: cardKey)
+            if shouldStoreCvc {
+                try keychainStore.setSecret(cvcDigits, for: cvcKey)
+            }
+            let metadata = SavedPaymentMethodMetadata(
+                id: recordID,
+                cardholderName: trimmedHolder.isEmpty ? "持卡人" : trimmedHolder,
+                brand: SavedPaymentMethodMetadata.inferCardBrand(fromDigits: digits),
+                last4: String(digits.suffix(4)),
+                expiryMonth: expiryMonth,
+                expiryYear: normalizedYear,
+                nickname: trimmedNickname,
+                hasCvcStored: shouldStoreCvc,
+                keychainAccountName: cardKey.accountName,
+                updatedAt: Date()
+            )
+            savedPaymentMethodMetadata.insert(metadata, at: 0)
+            browserPrefs.saveCodable(
+                savedPaymentMethodMetadata,
+                forKey: BrowserPreferencesStore.Keys.savedPaymentMethodMetadata
+            )
+            autofillErrorMessage = nil
+            autofillStatusMessage = "已將末四碼 \(metadata.last4) 的付款方式加密儲存至 macOS 鑰匙圈。"
+            return metadata
+        } catch {
+            autofillErrorMessage = "儲存付款方式失敗：\(error.localizedDescription)"
+            autofillStatusMessage = nil
+            return nil
+        }
+    }
+
+    /// Requires macOS Touch ID / system password before revealing a Keychain-stored payment card number.
+    @discardableResult
+    public func revealPaymentMethodCardNumber(id: String) async -> String? {
+        guard let record = savedPaymentMethodMetadata.first(where: { $0.id == id }) else {
+            autofillErrorMessage = "找不到指定的付款方式。"
+            return nil
+        }
+
+        isAuthenticating = true
+        autofillErrorMessage = nil
+        defer { isAuthenticating = false }
+
+        do {
+            try await authGate.requireHumanAuthentication(
+                reason: "請驗證身分以檢視末四碼 \(record.last4) 的完整卡號"
+            )
+            guard let secret = try keychainStore.getSecret(for: record.keychainIdentifier) else {
+                autofillErrorMessage = "鑰匙圈中找不到末四碼 \(record.last4) 的卡號。"
+                return nil
+            }
+            let plaintext = secret.exposeUTF8String()
+            revealedCardNumberByID[id] = plaintext
+            return plaintext
+        } catch {
+            revealedCardNumberByID.removeValue(forKey: id)
+            autofillErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func hideRevealedPaymentCard(id: String) {
+        revealedCardNumberByID.removeValue(forKey: id)
+    }
+
+    public func hideAllRevealedPaymentCards() {
+        revealedCardNumberByID.removeAll()
+    }
+
+    /// Permanently deletes a saved payment method from BOTH macOS Keychain and metadata storage.
+    @discardableResult
+    public func deletePaymentMethod(id: String) -> Bool {
+        guard let index = savedPaymentMethodMetadata.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        let record = savedPaymentMethodMetadata[index]
+        do {
+            try keychainStore.deleteSecret(for: record.keychainIdentifier)
+            if record.hasCvcStored {
+                try? keychainStore.deleteSecret(for: record.cvcKeychainIdentifier)
+            }
+            revealedCardNumberByID.removeValue(forKey: id)
+            savedPaymentMethodMetadata.remove(at: index)
+            browserPrefs.saveCodable(
+                savedPaymentMethodMetadata,
+                forKey: BrowserPreferencesStore.Keys.savedPaymentMethodMetadata
+            )
+            autofillErrorMessage = nil
+            return true
+        } catch {
+            autofillErrorMessage = "刪除付款方式失敗：\(error.localizedDescription)"
+            return false
+        }
     }
 
     /// Saves a website password strictly inside `PrismKeychainStore`, persisting ONLY non-secret
@@ -3491,11 +3794,17 @@ public final class SettingsViewModel: ObservableObject {
         safeBrowsingProtectionEnabled = true
         dnsOverHttpsProvider = .osDefault
 
-        // Restore Autofill toggles (strictly preserving Keychain passwords & saved addresses)
+        // Restore Autofill toggles (strictly preserving Keychain passwords, payment cards & saved addresses)
+        defaultAutofillProviderMode = .extensionPreferred
         offerToSavePasswords = true
         autoSignInEnabled = false
         autofillAddressesEnabled = true
         paymentAutofillEnabled = false
+        requireAuthBeforePaymentAutofill = false
+        savePaymentSecurityCodes = true
+        allowSitesToCheckPaymentMethods = true
+        allowAutofillInIncognito = false
+        postAutofillPreferencesBroadcast()
 
         // Restore Search Engines
         defaultSearchEngine = .google

@@ -279,13 +279,17 @@ public final class TabManager: HibernationTabSource {
     /// Focuses an existing in-tab Settings tab (`prism://settings/*`) and routes it to `section`,
     /// or creates and selects a new Settings tab when none exists yet (Brave desktop behavior).
     @discardableResult
-    public func openOrFocusSettingsTab(section: SettingsTab = .appearance) -> TabItem {
+    public func openOrFocusSettingsTab(
+        section: SettingsTab = .appearance,
+        autofillSubpage: AutofillSubpage? = nil
+    ) -> TabItem {
+        let targetURL = (section == .autofill ? autofillSubpage?.settingsURL : nil) ?? section.settingsURL
         if let existing = tabs.first(where: \.isSettingsPage) {
             _ = selectTab(id: existing.id)
-            existing.updateInternalSettingsRoute(to: section)
+            existing.updateInternalSettingsRoute(to: section, autofillSubpage: autofillSubpage)
             return existing
         }
-        return createTab(url: section.settingsURL, select: true)
+        return createTab(url: targetURL, select: true)
     }
 
     @discardableResult

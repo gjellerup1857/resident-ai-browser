@@ -756,6 +756,140 @@ public struct SavedPasswordMetadata: Identifiable, Sendable, Codable, Equatable 
     }
 }
 
+/// Controls whether an enabled third-party password manager extension (such as Bitwarden)
+/// replaces the browser's built-in password, payment method, and address autofill engine.
+public enum AutofillDefaultProviderMode: String, CaseIterable, Sendable, Codable, Equatable {
+    /// Default mode: when Bitwarden or another password manager extension is enabled, it becomes
+    /// the browser's default manager for passwords, payment methods, and contact info, suppressing
+    /// all competing Chromium native autofill dropdowns.
+    case extensionPreferred = "extension_preferred"
+    /// Forces the browser's built-in Keychain password and autofill engine to remain in control
+    /// even when a third-party password manager extension is installed.
+    case browserBuiltIn = "browser_built_in"
+
+    public var displayName: String {
+        switch self {
+        case .extensionPreferred:
+            return "由第三方密碼管理工具（如 Bitwarden）接管為預設"
+        case .browserBuiltIn:
+            return "使用 Prism 內建自動填入與密碼管理"
+        }
+    }
+}
+
+/// Sub-page navigation state inside Brave-style `設定 -> 自動填入和密碼`.
+public enum AutofillSubpage: String, CaseIterable, Sendable, Equatable {
+    case overview = "autofill"
+    case passwords = "passwords"
+    case payments = "payments"
+    case contactInfo = "contactInfo"
+
+    public var title: String {
+        switch self {
+        case .overview:
+            return "自動填入和密碼"
+        case .passwords:
+            return "密碼管理工具"
+        case .payments:
+            return "付款方式"
+        case .contactInfo:
+            return "聯絡資訊"
+        }
+    }
+
+    public var settingsURL: String {
+        "prism://settings/\(rawValue)"
+    }
+
+    public var pageTitle: String {
+        "設定 - \(title)"
+    }
+}
+
+/// Non-secret metadata for a saved payment method stored in `UserDefaults`.
+/// Full card numbers and optional CVC security codes MUST ONLY be stored in macOS Keychain
+/// under `keychainIdentifier` / `cvcKeychainIdentifier` (never plaintext JSON or UserDefaults).
+public struct SavedPaymentMethodMetadata: Identifiable, Sendable, Codable, Equatable {
+    public let id: String
+    public var cardholderName: String
+    public var brand: String
+    public var last4: String
+    public var expiryMonth: Int
+    public var expiryYear: Int
+    public var nickname: String
+    public var hasCvcStored: Bool
+    public var keychainAccountName: String
+    public var updatedAt: Date
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        cardholderName: String,
+        brand: String,
+        last4: String,
+        expiryMonth: Int,
+        expiryYear: Int,
+        nickname: String = "",
+        hasCvcStored: Bool = false,
+        keychainAccountName: String? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.cardholderName = cardholderName
+        self.brand = brand
+        self.last4 = last4
+        self.expiryMonth = expiryMonth
+        self.expiryYear = expiryYear
+        self.nickname = nickname
+        self.hasCvcStored = hasCvcStored
+        self.keychainAccountName = keychainAccountName ?? Self.keychainIdentifier(forID: id).accountName
+        self.updatedAt = updatedAt
+    }
+
+    public static func keychainIdentifier(forID id: String) -> SecretKeyIdentifier {
+        .customProvider("payment-card.\(id)")
+    }
+
+    public static func cvcKeychainIdentifier(forID id: String) -> SecretKeyIdentifier {
+        .customProvider("payment-card-cvc.\(id)")
+    }
+
+    public var keychainIdentifier: SecretKeyIdentifier {
+        Self.keychainIdentifier(forID: id)
+    }
+
+    public var cvcKeychainIdentifier: SecretKeyIdentifier {
+        Self.cvcKeychainIdentifier(forID: id)
+    }
+
+    /// Infers standard payment network brand from card digits without storing the raw PAN.
+    public static func inferCardBrand(fromDigits digits: String) -> String {
+        if digits.hasPrefix("4") {
+            return "Visa"
+        }
+        if digits.hasPrefix("34") || digits.hasPrefix("37") {
+            return "American Express"
+        }
+        if digits.hasPrefix("35") {
+            return "JCB"
+        }
+        if digits.hasPrefix("51") || digits.hasPrefix("52") || digits.hasPrefix("53")
+            || digits.hasPrefix("54") || digits.hasPrefix("55")
+            || digits.hasPrefix("22") || digits.hasPrefix("23") || digits.hasPrefix("24")
+            || digits.hasPrefix("25") || digits.hasPrefix("26") || digits.hasPrefix("27")
+        {
+            return "Mastercard"
+        }
+        if digits.hasPrefix("62") {
+            return "UnionPay"
+        }
+        return "信用卡"
+    }
+
+    public var formattedExpiry: String {
+        String(format: "%02d/%02d", max(1, min(12, expiryMonth)), expiryYear % 100)
+    }
+}
+
 /// Persisted autofill address entry (non-secret contact details).
 public struct SavedAddressRecord: Identifiable, Sendable, Codable, Equatable {
     public let id: String
@@ -1451,12 +1585,18 @@ public struct BrowserPreferencesStore {
         public static let builtInPdfViewerEnabled = "com.projectprism.browser.extensions.builtInPdfViewerEnabled"
         public static let mediaRouterEnabled = "com.projectprism.browser.extensions.mediaRouterEnabled"
 
-        // Autofill & Passwords (Metadata ONLY — Zero Plaintext Passwords)
+        // Autofill & Passwords (Metadata ONLY — Zero Plaintext Passwords or Card Numbers)
+        public static let defaultAutofillProviderMode = "com.projectprism.browser.autofill.defaultProviderMode"
         public static let offerToSavePasswords = "com.projectprism.browser.autofill.offerToSavePasswords"
         public static let autoSignInEnabled = "com.projectprism.browser.autofill.autoSignInEnabled"
         public static let savedPasswordMetadata = "com.projectprism.browser.autofill.savedPasswordMetadata"
         public static let savedAddresses = "com.projectprism.browser.autofill.savedAddresses"
+        public static let savedPaymentMethodMetadata = "com.projectprism.browser.autofill.savedPaymentMethodMetadata"
         public static let paymentAutofillEnabled = "com.projectprism.browser.autofill.paymentAutofillEnabled"
+        public static let requireAuthBeforePaymentAutofill = "com.projectprism.browser.autofill.requireAuthBeforePaymentAutofill"
+        public static let savePaymentSecurityCodes = "com.projectprism.browser.autofill.savePaymentSecurityCodes"
+        public static let allowSitesToCheckPaymentMethods = "com.projectprism.browser.autofill.allowSitesToCheckPaymentMethods"
+        public static let allowAutofillInIncognito = "com.projectprism.browser.autofill.allowInIncognito"
 
         // Languages
         public static let interfaceDisplayLanguage = "com.projectprism.browser.languages.interfaceDisplayLanguage"
@@ -1898,9 +2038,22 @@ public struct BrowserPreferencesStore {
         return (raw as NSString).expandingTildeInPath
     }
 
+    public func loadDefaultAutofillProviderMode() -> AutofillDefaultProviderMode {
+        guard let raw = userDefaults?.string(forKey: Keys.defaultAutofillProviderMode),
+              let mode = AutofillDefaultProviderMode(rawValue: raw)
+        else {
+            return .extensionPreferred
+        }
+        return mode
+    }
+
+    public func saveDefaultAutofillProviderMode(_ mode: AutofillDefaultProviderMode) {
+        userDefaults?.set(mode.rawValue, forKey: Keys.defaultAutofillProviderMode)
+    }
+
     /// Resets non-secret browsing preferences (Appearance, Content, Shields, Privacy, Search,
     /// Downloads, Languages, Accessibility, System, and Get Started startup behavior) back to safe defaults.
-    /// Does NOT touch macOS Keychain secrets, saved password metadata, or bookmarks.
+    /// Does NOT touch macOS Keychain secrets, saved password/payment metadata, saved addresses, or bookmarks.
     public func resetResettablePreferences() {
         guard let userDefaults else { return }
         let keysToReset: [String] = [
@@ -1945,6 +2098,11 @@ public struct BrowserPreferencesStore {
             Keys.privateExtendedSearchEngine,
             Keys.builtInPdfViewerEnabled,
             Keys.mediaRouterEnabled,
+            Keys.defaultAutofillProviderMode,
+            Keys.requireAuthBeforePaymentAutofill,
+            Keys.savePaymentSecurityCodes,
+            Keys.allowSitesToCheckPaymentMethods,
+            Keys.allowAutofillInIncognito,
             Keys.interfaceDisplayLanguage,
             Keys.preferredLanguages,
             Keys.spellCheckEnabled,

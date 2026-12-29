@@ -1039,6 +1039,10 @@ bool prism_cef_is_allowed_extension_popout_url(const char * _Nullable url);
 /// (and stages it before `prism_cef_runtime_initialize()` if not yet initialized).
 bool prism_cef_runtime_set_pref_bool(const char * _Nullable key, bool value);
 
+/// Applies a whitelisted boolean preference specifically to the Incognito CEF RequestContext
+/// (and stages it for future incognito sessions) without mutating the standard Global profile.
+bool prism_cef_runtime_set_incognito_pref_bool(const char * _Nullable key, bool value);
+
 /// Applies a whitelisted integer preference to both Global and Incognito CEF RequestContexts.
 /// Changes under `webkit.webprefs.*` immediately notify live tabs to re-layout.
 bool prism_cef_runtime_set_pref_int(const char * _Nullable key, int32_t value);

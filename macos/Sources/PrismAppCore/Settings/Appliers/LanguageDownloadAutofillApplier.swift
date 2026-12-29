@@ -14,6 +14,11 @@ public extension BrowserPreferencesBroadcast {
     static let autoSignInEnabledUserInfoKey = "autoSignInEnabled"
     static let autofillAddressesEnabledUserInfoKey = "autofillAddressesEnabled"
     static let paymentAutofillEnabledUserInfoKey = "paymentAutofillEnabled"
+    static let defaultAutofillProviderModeUserInfoKey = "defaultAutofillProviderMode"
+    static let requireAuthBeforePaymentAutofillUserInfoKey = "requireAuthBeforePaymentAutofill"
+    static let savePaymentSecurityCodesUserInfoKey = "savePaymentSecurityCodes"
+    static let allowSitesToCheckPaymentMethodsUserInfoKey = "allowSitesToCheckPaymentMethods"
+    static let allowAutofillInIncognitoUserInfoKey = "allowAutofillInIncognito"
 
     /// Broadcasts updated autofill preferences across windows and live CEF appliers.
     static func postAutofillPreferencesChanged(
@@ -21,17 +26,38 @@ public extension BrowserPreferencesBroadcast {
         autoSignInEnabled: Bool = true,
         autofillAddressesEnabled: Bool = true,
         paymentAutofillEnabled: Bool,
+        defaultAutofillProviderMode: AutofillDefaultProviderMode? = nil,
+        requireAuthBeforePaymentAutofill: Bool? = nil,
+        savePaymentSecurityCodes: Bool? = nil,
+        allowSitesToCheckPaymentMethods: Bool? = nil,
+        allowAutofillInIncognito: Bool? = nil,
         center: NotificationCenter = .default
     ) {
+        var userInfo: [String: Any] = [
+            offerToSavePasswordsUserInfoKey: offerToSavePasswords,
+            autoSignInEnabledUserInfoKey: autoSignInEnabled,
+            autofillAddressesEnabledUserInfoKey: autofillAddressesEnabled,
+            paymentAutofillEnabledUserInfoKey: paymentAutofillEnabled,
+        ]
+        if let defaultAutofillProviderMode {
+            userInfo[defaultAutofillProviderModeUserInfoKey] = defaultAutofillProviderMode.rawValue
+        }
+        if let requireAuthBeforePaymentAutofill {
+            userInfo[requireAuthBeforePaymentAutofillUserInfoKey] = requireAuthBeforePaymentAutofill
+        }
+        if let savePaymentSecurityCodes {
+            userInfo[savePaymentSecurityCodesUserInfoKey] = savePaymentSecurityCodes
+        }
+        if let allowSitesToCheckPaymentMethods {
+            userInfo[allowSitesToCheckPaymentMethodsUserInfoKey] = allowSitesToCheckPaymentMethods
+        }
+        if let allowAutofillInIncognito {
+            userInfo[allowAutofillInIncognitoUserInfoKey] = allowAutofillInIncognito
+        }
         center.post(
             name: didChangeAutofillPreferencesNotification,
             object: nil,
-            userInfo: [
-                offerToSavePasswordsUserInfoKey: offerToSavePasswords,
-                autoSignInEnabledUserInfoKey: autoSignInEnabled,
-                autofillAddressesEnabledUserInfoKey: autofillAddressesEnabled,
-                paymentAutofillEnabledUserInfoKey: paymentAutofillEnabled,
-            ]
+            userInfo: userInfo
         )
     }
 }
@@ -40,10 +66,13 @@ public extension BrowserPreferencesBroadcast {
 
 /// Effective Chromium / CEF autofill and password manager preference batch.
 ///
-/// When a third-party password manager extension (such as Bitwarden or 1Password) is active,
-/// `credentialsEnableService` and `credentialsEnableAutosignin` are automatically set to `false`
-/// so Chromium's empty native credential popup never steals focus or obscures the extension's
-/// inline autofill overlay, while preserving the user's own toggle values in Settings.
+/// When a third-party password manager extension (such as Bitwarden or 1Password) is active and
+/// `defaultProviderMode == .extensionPreferred` (the default), ALL four competing Chromium native
+/// autofill services (`credentials_enable_service`, `credentials_enable_autosignin`,
+/// `autofill.profile_enabled`, and `autofill.credit_card_enabled`) are automatically set to `false`
+/// so the extension cleanly replaces the browser's native autofill & password manager end-to-end
+/// (matching Brave's "Controlled by Bitwarden Password Manager" model), while preserving the
+/// user's own toggle values in Settings so disabling the extension restores native behavior cleanly.
 public struct CefAutofillPreferences: Sendable, Equatable, Codable {
     /// Canonical Chromium / CEF preference keys.
     public enum PreferenceKey {
@@ -51,6 +80,9 @@ public struct CefAutofillPreferences: Sendable, Equatable, Codable {
         public static let credentialsEnableAutosignin = "credentials_enable_autosignin"
         public static let autofillProfileEnabled = "autofill.profile_enabled"
         public static let autofillCreditCardEnabled = "autofill.credit_card_enabled"
+        public static let autofillCreditCardCvcStorageEnabled = "autofill.credit_card_cvc_storage_enabled"
+        public static let autofillPaymentMethodsMandatoryReauth = "autofill.payment_methods_mandatory_reauth"
+        public static let paymentsCanMakePaymentEnabled = "payments.can_make_payment_enabled"
         public static let intlAcceptLanguages = "intl.accept_languages"
     }
 
@@ -62,27 +94,73 @@ public struct CefAutofillPreferences: Sendable, Equatable, Codable {
     public let autofillProfileEnabled: Bool
     /// Maps to Chromium `autofill.credit_card_enabled`.
     public let autofillCreditCardEnabled: Bool
+    /// Maps to Chromium `autofill.credit_card_cvc_storage_enabled`.
+    public let savePaymentSecurityCodes: Bool
+    /// Maps to Chromium `autofill.payment_methods_mandatory_reauth`.
+    public let requireAuthBeforePaymentAutofill: Bool
+    /// Maps to Chromium `payments.can_make_payment_enabled`.
+    public let allowSitesToCheckPaymentMethods: Bool
+    /// Whether incognito windows may use autofill preferences.
+    public let allowAutofillInIncognito: Bool
 
     public init(
         credentialsEnableService: Bool,
         credentialsEnableAutosignin: Bool,
         autofillProfileEnabled: Bool,
-        autofillCreditCardEnabled: Bool
+        autofillCreditCardEnabled: Bool,
+        savePaymentSecurityCodes: Bool = true,
+        requireAuthBeforePaymentAutofill: Bool = false,
+        allowSitesToCheckPaymentMethods: Bool = true,
+        allowAutofillInIncognito: Bool = false
     ) {
         self.credentialsEnableService = credentialsEnableService
         self.credentialsEnableAutosignin = credentialsEnableAutosignin
         self.autofillProfileEnabled = autofillProfileEnabled
         self.autofillCreditCardEnabled = autofillCreditCardEnabled
+        self.savePaymentSecurityCodes = savePaymentSecurityCodes
+        self.requireAuthBeforePaymentAutofill = requireAuthBeforePaymentAutofill
+        self.allowSitesToCheckPaymentMethods = allowSitesToCheckPaymentMethods
+        self.allowAutofillInIncognito = allowAutofillInIncognito
     }
 
-    /// Dictionary keyed by canonical Chromium / CEF preference path for direct bridge dispatch.
-    public var boolPreferences: [String: Bool] {
+    /// Core 4 Chromium autofill boolean prefs (preserving compatibility with existing call sites).
+    public var coreAutofillBoolPreferences: [String: Bool] {
         [
             PreferenceKey.credentialsEnableService: credentialsEnableService,
             PreferenceKey.credentialsEnableAutosignin: credentialsEnableAutosignin,
             PreferenceKey.autofillProfileEnabled: autofillProfileEnabled,
             PreferenceKey.autofillCreditCardEnabled: autofillCreditCardEnabled,
         ]
+    }
+
+    /// Full dictionary keyed by canonical Chromium / CEF preference path for standard profile dispatch.
+    public var boolPreferences: [String: Bool] {
+        [
+            PreferenceKey.credentialsEnableService: credentialsEnableService,
+            PreferenceKey.credentialsEnableAutosignin: credentialsEnableAutosignin,
+            PreferenceKey.autofillProfileEnabled: autofillProfileEnabled,
+            PreferenceKey.autofillCreditCardEnabled: autofillCreditCardEnabled,
+            PreferenceKey.autofillCreditCardCvcStorageEnabled: savePaymentSecurityCodes,
+            PreferenceKey.autofillPaymentMethodsMandatoryReauth: requireAuthBeforePaymentAutofill,
+            PreferenceKey.paymentsCanMakePaymentEnabled: allowSitesToCheckPaymentMethods,
+        ]
+    }
+
+    /// Effective boolean prefs for Incognito `CefRequestContext`: when `allowAutofillInIncognito` is
+    /// `false`, forces all native Chromium autofill & `canMakePayment` probes off in private windows.
+    public var incognitoBoolPreferences: [String: Bool] {
+        guard allowAutofillInIncognito else {
+            return [
+                PreferenceKey.credentialsEnableService: false,
+                PreferenceKey.credentialsEnableAutosignin: false,
+                PreferenceKey.autofillProfileEnabled: false,
+                PreferenceKey.autofillCreditCardEnabled: false,
+                PreferenceKey.autofillCreditCardCvcStorageEnabled: false,
+                PreferenceKey.autofillPaymentMethodsMandatoryReauth: false,
+                PreferenceKey.paymentsCanMakePaymentEnabled: false,
+            ]
+        }
+        return boolPreferences
     }
 }
 
@@ -213,6 +291,16 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
     public static let autofillAddressesEnabledDefaultsKey =
         "com.projectprism.browser.autofill.addressesEnabled"
 
+    /// Official Chrome Web Store IDs for Bitwarden (preferred primary default manager when installed).
+    public nonisolated static let bitwardenExtensionIDs: Set<String> = [
+        "nngceckbapebfimnlniiiahkandclblb", // Bitwarden Password Manager
+        "hccnnhgbibccigepcmlgppchkpfdophk", // Bitwarden Password Manager (Beta)
+    ]
+
+    /// Canonical Chrome Web Store URL for one-click Bitwarden installation when not yet installed.
+    public nonisolated static let bitwardenWebStoreURL =
+        "https://chromewebstore.google.com/detail/bitwarden-password-manage/nngceckbapebfimnlniiiahkandclblb"
+
     /// Official Chrome Web Store 32-character extension IDs for known password managers.
     public nonisolated static let knownPasswordManagerExtensionIDs: Set<String> = [
         "nngceckbapebfimnlniiiahkandclblb", // Bitwarden Password Manager
@@ -267,7 +355,10 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
     @Published public private(set) var currentDownloadSnapshot: DownloadPreferenceSnapshot
     @Published public private(set) var currentAutofillPreferences: CefAutofillPreferences
     @Published public private(set) var isPasswordManagerExtensionActive: Bool
+    @Published public private(set) var isExtensionControllingAutofill: Bool
+    @Published public private(set) var defaultProviderMode: AutofillDefaultProviderMode
     @Published public private(set) var activePasswordManagerExtensionNames: [String]
+    @Published public private(set) var primaryDefaultAutofillExtension: ChromeExtensionRecord?
 
     /// Invoked with the normalized `Accept-Language` CSV to apply to CEF `intl.accept_languages`.
     public var onApplyAcceptLanguages: ((_ acceptLanguageCSV: String) -> Void)?
@@ -294,6 +385,11 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
         let autoSignInEnabled: Bool
         let autofillAddressesEnabled: Bool
         let paymentAutofillEnabled: Bool
+        let defaultProviderMode: AutofillDefaultProviderMode
+        let requireAuthBeforePaymentAutofill: Bool
+        let savePaymentSecurityCodes: Bool
+        let allowSitesToCheckPaymentMethods: Bool
+        let allowAutofillInIncognito: Bool
     }
 
     private var lastObservedUserAutofillToggles: ObservedUserAutofillToggles
@@ -380,14 +476,24 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
             in: self.installedExtensionsProvider()
         )
         let hasActivePasswordManager = !initialActivePasswordManagers.isEmpty
+        let primaryManager = Self.preferredDefaultPasswordManagerExtension(in: initialActivePasswordManagers)
+        let extensionControls = hasActivePasswordManager && initialToggles.defaultProviderMode == .extensionPreferred
         self.isPasswordManagerExtensionActive = hasActivePasswordManager
+        self.isExtensionControllingAutofill = extensionControls
+        self.defaultProviderMode = initialToggles.defaultProviderMode
         self.activePasswordManagerExtensionNames = initialActivePasswordManagers.map(\.name)
+        self.primaryDefaultAutofillExtension = primaryManager
         self.currentAutofillPreferences = Self.resolveEffectiveAutofillPreferences(
             userOfferToSavePasswords: initialToggles.offerToSavePasswords,
             userAutoSignInEnabled: initialToggles.autoSignInEnabled,
             userAutofillAddresses: initialToggles.autofillAddressesEnabled,
             userAutofillPayments: initialToggles.paymentAutofillEnabled,
-            hasActivePasswordManagerExtension: hasActivePasswordManager
+            hasActivePasswordManagerExtension: hasActivePasswordManager,
+            defaultProviderMode: initialToggles.defaultProviderMode,
+            savePaymentSecurityCodes: initialToggles.savePaymentSecurityCodes,
+            requireAuthBeforePaymentAutofill: initialToggles.requireAuthBeforePaymentAutofill,
+            allowSitesToCheckPaymentMethods: initialToggles.allowSitesToCheckPaymentMethods,
+            allowAutofillInIncognito: initialToggles.allowAutofillInIncognito
         )
 
         registerObservers()
@@ -729,12 +835,13 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
     /// Computes effective Chromium / CEF autofill preferences from user Settings toggles and
     /// active third-party password manager extension state.
     ///
-    /// When `hasActivePasswordManagerExtension` is `true` (e.g. Bitwarden or 1Password is enabled),
-    /// Chromium's native password service (`credentials_enable_service`) and auto-signin
-    /// (`credentials_enable_autosignin`) are automatically suppressed so Chromium's empty native
-    /// autofill dropdown cannot steal input focus or cover the extension's inline vault menu.
-    /// User preferences in Settings remain untouched and take effect again immediately if the
-    /// extension is disabled or removed.
+    /// When `hasActivePasswordManagerExtension` is `true` and `defaultProviderMode == .extensionPreferred`
+    /// (the default), the extension (e.g. Bitwarden) completely replaces Chromium's native password,
+    /// address, and payment autofill engine (`credentials_enable_service`, `credentials_enable_autosignin`,
+    /// `autofill.profile_enabled`, and `autofill.credit_card_enabled` are all suppressed to `false`)
+    /// so no competing native dropdown ever conflicts with Bitwarden. User preferences in Settings
+    /// remain preserved and take effect again immediately if the user disables extension takeover
+    /// (`defaultProviderMode == .browserBuiltIn`) or disables/removes the extension.
     public nonisolated static func resolveEffectiveAutofillPreferences(
         userOfferToSavePasswords: Bool,
         userAutofillAddresses: Bool,
@@ -750,27 +857,67 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
         )
     }
 
-    /// Full overload including explicit `userAutoSignInEnabled` control from Settings.
+    /// Full overload including explicit `userAutoSignInEnabled`, provider mode, payment security,
+    /// and incognito controls from Brave-aligned Autofill & Passwords settings.
     public nonisolated static func resolveEffectiveAutofillPreferences(
         userOfferToSavePasswords: Bool,
         userAutoSignInEnabled: Bool,
         userAutofillAddresses: Bool,
         userAutofillPayments: Bool,
-        hasActivePasswordManagerExtension: Bool
+        hasActivePasswordManagerExtension: Bool,
+        defaultProviderMode: AutofillDefaultProviderMode = .extensionPreferred,
+        savePaymentSecurityCodes: Bool = true,
+        requireAuthBeforePaymentAutofill: Bool = false,
+        allowSitesToCheckPaymentMethods: Bool = true,
+        allowAutofillInIncognito: Bool = false
     ) -> CefAutofillPreferences {
-        let effectiveCredentialsService = hasActivePasswordManagerExtension
+        let controlledByExtension = hasActivePasswordManagerExtension
+            && (defaultProviderMode == .extensionPreferred)
+
+        let effectiveCredentialsService = controlledByExtension
             ? false
             : userOfferToSavePasswords
-        let effectiveAutoSignIn = hasActivePasswordManagerExtension
+        let effectiveAutoSignIn = controlledByExtension
             ? false
             : (userOfferToSavePasswords && userAutoSignInEnabled)
+        let effectiveAddresses = controlledByExtension
+            ? false
+            : userAutofillAddresses
+        let effectivePayments = controlledByExtension
+            ? false
+            : userAutofillPayments
 
         return CefAutofillPreferences(
             credentialsEnableService: effectiveCredentialsService,
             credentialsEnableAutosignin: effectiveAutoSignIn,
-            autofillProfileEnabled: userAutofillAddresses,
-            autofillCreditCardEnabled: userAutofillPayments
+            autofillProfileEnabled: effectiveAddresses,
+            autofillCreditCardEnabled: effectivePayments,
+            savePaymentSecurityCodes: savePaymentSecurityCodes,
+            requireAuthBeforePaymentAutofill: requireAuthBeforePaymentAutofill,
+            allowSitesToCheckPaymentMethods: allowSitesToCheckPaymentMethods,
+            allowAutofillInIncognito: allowAutofillInIncognito
         )
+    }
+
+    /// Selects the preferred default password manager extension from an active list, prioritizing
+    /// Bitwarden (stable, then beta, then unpacked Bitwarden) over other password managers.
+    public nonisolated static func preferredDefaultPasswordManagerExtension(
+        in extensions: [ChromeExtensionRecord]
+    ) -> ChromeExtensionRecord? {
+        let active = activePasswordManagerExtensions(in: extensions)
+        guard !active.isEmpty else { return nil }
+        if let bitwardenStable = active.first(where: {
+            $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "nngceckbapebfimnlniiiahkandclblb"
+        }) {
+            return bitwardenStable
+        }
+        if let bitwardenAny = active.first(where: {
+            let id = $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return bitwardenExtensionIDs.contains(id) || $0.name.lowercased().contains("bitwarden")
+        }) {
+            return bitwardenAny
+        }
+        return active.first
     }
 
     /// Returns `true` if `record` is an **enabled** third-party password manager extension
@@ -828,12 +975,31 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
         userAutoSignInEnabled: Bool = true,
         userAutofillAddresses: Bool = true,
         userAutofillPayments: Bool = true,
+        defaultProviderMode: AutofillDefaultProviderMode? = nil,
+        requireAuthBeforePaymentAutofill: Bool? = nil,
+        savePaymentSecurityCodes: Bool? = nil,
+        allowSitesToCheckPaymentMethods: Bool? = nil,
+        allowAutofillInIncognito: Bool? = nil,
         hasActivePasswordManagerExtensionOverride: Bool? = nil
     ) -> CefAutofillPreferences {
+        let stored = Self.readUserAutofillToggles(from: preferencesStore)
+        let resolvedProviderMode = defaultProviderMode ?? stored.defaultProviderMode
+        let resolvedRequireAuth = requireAuthBeforePaymentAutofill ?? stored.requireAuthBeforePaymentAutofill
+        let resolvedSaveCvc = savePaymentSecurityCodes ?? stored.savePaymentSecurityCodes
+        let resolvedAllowCheckPayment = allowSitesToCheckPaymentMethods ?? stored.allowSitesToCheckPaymentMethods
+        let resolvedAllowIncognito = allowAutofillInIncognito ?? stored.allowAutofillInIncognito
+
         let activeManagers = Self.activePasswordManagerExtensions(in: installedExtensionsProvider())
         let hasActiveManager = hasActivePasswordManagerExtensionOverride ?? !activeManagers.isEmpty
+        let primaryManager = hasActivePasswordManagerExtensionOverride == false
+            ? nil
+            : Self.preferredDefaultPasswordManagerExtension(in: activeManagers)
+        let extensionControls = hasActiveManager && (resolvedProviderMode == .extensionPreferred)
 
         isPasswordManagerExtensionActive = hasActiveManager
+        isExtensionControllingAutofill = extensionControls
+        self.defaultProviderMode = resolvedProviderMode
+        primaryDefaultAutofillExtension = primaryManager
         activePasswordManagerExtensionNames = hasActivePasswordManagerExtensionOverride == false
             ? []
             : activeManagers.map(\.name)
@@ -842,7 +1008,12 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
             offerToSavePasswords: userOfferToSavePasswords,
             autoSignInEnabled: userAutoSignInEnabled,
             autofillAddressesEnabled: userAutofillAddresses,
-            paymentAutofillEnabled: userAutofillPayments
+            paymentAutofillEnabled: userAutofillPayments,
+            defaultProviderMode: resolvedProviderMode,
+            requireAuthBeforePaymentAutofill: resolvedRequireAuth,
+            savePaymentSecurityCodes: resolvedSaveCvc,
+            allowSitesToCheckPaymentMethods: resolvedAllowCheckPayment,
+            allowAutofillInIncognito: resolvedAllowIncognito
         )
 
         let resolved = Self.resolveEffectiveAutofillPreferences(
@@ -850,7 +1021,12 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
             userAutoSignInEnabled: userAutoSignInEnabled,
             userAutofillAddresses: userAutofillAddresses,
             userAutofillPayments: userAutofillPayments,
-            hasActivePasswordManagerExtension: hasActiveManager
+            hasActivePasswordManagerExtension: hasActiveManager,
+            defaultProviderMode: resolvedProviderMode,
+            savePaymentSecurityCodes: resolvedSaveCvc,
+            requireAuthBeforePaymentAutofill: resolvedRequireAuth,
+            allowSitesToCheckPaymentMethods: resolvedAllowCheckPayment,
+            allowAutofillInIncognito: resolvedAllowIncognito
         )
         currentAutofillPreferences = resolved
         onApplyCefAutofillPreferences?(resolved)
@@ -866,7 +1042,12 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
             userOfferToSavePasswords: toggles.offerToSavePasswords,
             userAutoSignInEnabled: toggles.autoSignInEnabled,
             userAutofillAddresses: toggles.autofillAddressesEnabled,
-            userAutofillPayments: toggles.paymentAutofillEnabled
+            userAutofillPayments: toggles.paymentAutofillEnabled,
+            defaultProviderMode: toggles.defaultProviderMode,
+            requireAuthBeforePaymentAutofill: toggles.requireAuthBeforePaymentAutofill,
+            savePaymentSecurityCodes: toggles.savePaymentSecurityCodes,
+            allowSitesToCheckPaymentMethods: toggles.allowSitesToCheckPaymentMethods,
+            allowAutofillInIncognito: toggles.allowAutofillInIncognito
         )
     }
 
@@ -923,13 +1104,24 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
             let autoSignIn = notification.userInfo?[BrowserPreferencesBroadcast.autoSignInEnabledUserInfoKey] as? Bool
             let autofillAddresses = notification.userInfo?[BrowserPreferencesBroadcast.autofillAddressesEnabledUserInfoKey] as? Bool
             let paymentAutofill = notification.userInfo?[BrowserPreferencesBroadcast.paymentAutofillEnabledUserInfoKey] as? Bool
+            let providerRaw = notification.userInfo?[BrowserPreferencesBroadcast.defaultAutofillProviderModeUserInfoKey] as? String
+            let providerMode = providerRaw.flatMap(AutofillDefaultProviderMode.init(rawValue:))
+            let requireAuth = notification.userInfo?[BrowserPreferencesBroadcast.requireAuthBeforePaymentAutofillUserInfoKey] as? Bool
+            let saveCvc = notification.userInfo?[BrowserPreferencesBroadcast.savePaymentSecurityCodesUserInfoKey] as? Bool
+            let allowCheckPayment = notification.userInfo?[BrowserPreferencesBroadcast.allowSitesToCheckPaymentMethodsUserInfoKey] as? Bool
+            let allowIncognito = notification.userInfo?[BrowserPreferencesBroadcast.allowAutofillInIncognitoUserInfoKey] as? Bool
 
             Self.runOnMainActor {
                 self?.handleAutofillNotification(
                     offerToSavePasswords: offerSave,
                     autoSignInEnabled: autoSignIn,
                     autofillAddressesEnabled: autofillAddresses,
-                    paymentAutofillEnabled: paymentAutofill
+                    paymentAutofillEnabled: paymentAutofill,
+                    defaultProviderMode: providerMode,
+                    requireAuthBeforePaymentAutofill: requireAuth,
+                    savePaymentSecurityCodes: saveCvc,
+                    allowSitesToCheckPaymentMethods: allowCheckPayment,
+                    allowAutofillInIncognito: allowIncognito
                 )
             }
         }
@@ -1019,14 +1211,24 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
         offerToSavePasswords: Bool?,
         autoSignInEnabled: Bool?,
         autofillAddressesEnabled: Bool?,
-        paymentAutofillEnabled: Bool?
+        paymentAutofillEnabled: Bool?,
+        defaultProviderMode: AutofillDefaultProviderMode?,
+        requireAuthBeforePaymentAutofill: Bool?,
+        savePaymentSecurityCodes: Bool?,
+        allowSitesToCheckPaymentMethods: Bool?,
+        allowAutofillInIncognito: Bool?
     ) {
         let stored = Self.readUserAutofillToggles(from: preferencesStore)
         applyAutofillPreferences(
             userOfferToSavePasswords: offerToSavePasswords ?? stored.offerToSavePasswords,
             userAutoSignInEnabled: autoSignInEnabled ?? stored.autoSignInEnabled,
             userAutofillAddresses: autofillAddressesEnabled ?? stored.autofillAddressesEnabled,
-            userAutofillPayments: paymentAutofillEnabled ?? stored.paymentAutofillEnabled
+            userAutofillPayments: paymentAutofillEnabled ?? stored.paymentAutofillEnabled,
+            defaultProviderMode: defaultProviderMode ?? stored.defaultProviderMode,
+            requireAuthBeforePaymentAutofill: requireAuthBeforePaymentAutofill ?? stored.requireAuthBeforePaymentAutofill,
+            savePaymentSecurityCodes: savePaymentSecurityCodes ?? stored.savePaymentSecurityCodes,
+            allowSitesToCheckPaymentMethods: allowSitesToCheckPaymentMethods ?? stored.allowSitesToCheckPaymentMethods,
+            allowAutofillInIncognito: allowAutofillInIncognito ?? stored.allowAutofillInIncognito
         )
     }
 
@@ -1037,7 +1239,12 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
             userOfferToSavePasswords: latest.offerToSavePasswords,
             userAutoSignInEnabled: latest.autoSignInEnabled,
             userAutofillAddresses: latest.autofillAddressesEnabled,
-            userAutofillPayments: latest.paymentAutofillEnabled
+            userAutofillPayments: latest.paymentAutofillEnabled,
+            defaultProviderMode: latest.defaultProviderMode,
+            requireAuthBeforePaymentAutofill: latest.requireAuthBeforePaymentAutofill,
+            savePaymentSecurityCodes: latest.savePaymentSecurityCodes,
+            allowSitesToCheckPaymentMethods: latest.allowSitesToCheckPaymentMethods,
+            allowAutofillInIncognito: latest.allowAutofillInIncognito
         )
     }
 
@@ -1076,6 +1283,23 @@ public final class LanguageDownloadAutofillApplier: ObservableObject {
             paymentAutofillEnabled: store.loadBool(
                 forKey: BrowserPreferencesStore.Keys.paymentAutofillEnabled,
                 default: true
+            ),
+            defaultProviderMode: store.loadDefaultAutofillProviderMode(),
+            requireAuthBeforePaymentAutofill: store.loadBool(
+                forKey: BrowserPreferencesStore.Keys.requireAuthBeforePaymentAutofill,
+                default: false
+            ),
+            savePaymentSecurityCodes: store.loadBool(
+                forKey: BrowserPreferencesStore.Keys.savePaymentSecurityCodes,
+                default: true
+            ),
+            allowSitesToCheckPaymentMethods: store.loadBool(
+                forKey: BrowserPreferencesStore.Keys.allowSitesToCheckPaymentMethods,
+                default: true
+            ),
+            allowAutofillInIncognito: store.loadBool(
+                forKey: BrowserPreferencesStore.Keys.allowAutofillInIncognito,
+                default: false
             )
         )
     }

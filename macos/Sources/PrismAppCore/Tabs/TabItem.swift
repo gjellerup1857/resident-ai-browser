@@ -601,14 +601,25 @@ public final class TabItem: Identifiable, HibernatableTab {
     // MARK: - Navigation, Zoom, Find & Live CEF Controls
 
     /// Smoothly updates this tab's internal Settings route (`prism://settings/...`) in place
-    /// when the user switches sections in the in-tab Brave Settings sidebar.
-    public func updateInternalSettingsRoute(to tab: SettingsTab) {
-        let nextURL = tab.settingsURL
+    /// when the user switches sections or Autofill subpages in the in-tab Brave Settings sidebar.
+    public func updateInternalSettingsRoute(
+        to tab: SettingsTab,
+        autofillSubpage: AutofillSubpage? = nil
+    ) {
+        let nextURL: String
+        let nextTitle: String
+        if tab == .autofill, let subpage = autofillSubpage {
+            nextURL = subpage.settingsURL
+            nextTitle = subpage.pageTitle
+        } else {
+            nextURL = tab.settingsURL
+            nextTitle = tab.pageTitle
+        }
         if let handle = cefHost {
             _ = prism_cef_host_stop_loading(handle)
         }
         url = nextURL
-        title = tab.pageTitle
+        title = nextTitle
         faviconURL = nil
         hasResolvedFaviconForCurrentNavigation = false
         isLoading = false

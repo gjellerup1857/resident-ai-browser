@@ -1,5 +1,8 @@
+import CefBridge
 import Foundation
 import PrismAppCore
+import PrismCoreService
+import PrismSecurity
 import Testing
 
 @Suite("Settings Applier: Language, Download & Autofill Coordination Tests")
@@ -401,7 +404,7 @@ struct SettingsLangDownloadAutofillTests {
 
     // MARK: - 3. Autofill & Third-Party Password Manager Extension Coordination
 
-    @Test("resolveEffectiveAutofillPreferences suppresses Chromium native password popup when a password manager extension is active")
+    @Test("resolveEffectiveAutofillPreferences transfers full password, address, and payment autofill control to Bitwarden by default and restores native toggles on opt-out")
     func resolveEffectiveAutofillPreferencesTruthTable() {
         // Case A: No password manager extension — all user toggles pass through faithfully.
         let noExtAllOn = LanguageDownloadAutofillApplier.resolveEffectiveAutofillPreferences(
@@ -416,11 +419,20 @@ struct SettingsLangDownloadAutofillTests {
             autofillProfileEnabled: true,
             autofillCreditCardEnabled: true
         ))
+        #expect(noExtAllOn.coreAutofillBoolPreferences == [
+            "credentials_enable_service": true,
+            "credentials_enable_autosignin": true,
+            "autofill.profile_enabled": true,
+            "autofill.credit_card_enabled": true,
+        ])
         #expect(noExtAllOn.boolPreferences == [
             "credentials_enable_service": true,
             "credentials_enable_autosignin": true,
             "autofill.profile_enabled": true,
             "autofill.credit_card_enabled": true,
+            "autofill.credit_card_cvc_storage_enabled": true,
+            "autofill.payment_methods_mandatory_reauth": false,
+            "payments.can_make_payment_enabled": true,
         ])
 
         // Case B: No password manager extension, user disables passwords & payments manually.
@@ -437,18 +449,36 @@ struct SettingsLangDownloadAutofillTests {
             autofillCreditCardEnabled: false
         ))
 
-        // Case C: Bitwarden / 1Password active — Chromium native credentials MUST be disabled
-        // to prevent Chromium's empty autofill menu from stealing focus and covering Bitwarden's dropdown,
-        // while address & payment toggles remain under user control.
+        // Case C: Bitwarden / password manager extension active in default `.extensionPreferred` mode —
+        // ALL four Chromium native autofill services (passwords, auto-sign-in, contact addresses,
+        // and payment methods) MUST be suppressed to `false` so Bitwarden acts as the default browser
+        // autofill & password manager without competing Chromium popups (matching Brave).
         let withPasswordManager = LanguageDownloadAutofillApplier.resolveEffectiveAutofillPreferences(
             userOfferToSavePasswords: true,
             userAutofillAddresses: true,
-            userAutofillPayments: false,
+            userAutofillPayments: true,
             hasActivePasswordManagerExtension: true
         )
         #expect(withPasswordManager == CefAutofillPreferences(
             credentialsEnableService: false,
             credentialsEnableAutosignin: false,
+            autofillProfileEnabled: false,
+            autofillCreditCardEnabled: false
+        ))
+
+        // Case C2: User clicks "停用" on the extension-controlled banner (`.browserBuiltIn` mode) —
+        // native user toggles immediately take effect again even while Bitwarden stays installed/enabled.
+        let userOptedOutOfExtensionControl = LanguageDownloadAutofillApplier.resolveEffectiveAutofillPreferences(
+            userOfferToSavePasswords: true,
+            userAutoSignInEnabled: true,
+            userAutofillAddresses: true,
+            userAutofillPayments: false,
+            hasActivePasswordManagerExtension: true,
+            defaultProviderMode: .browserBuiltIn
+        )
+        #expect(userOptedOutOfExtensionControl == CefAutofillPreferences(
+            credentialsEnableService: true,
+            credentialsEnableAutosignin: true,
             autofillProfileEnabled: true,
             autofillCreditCardEnabled: false
         ))
@@ -467,9 +497,36 @@ struct SettingsLangDownloadAutofillTests {
             autofillProfileEnabled: false,
             autofillCreditCardEnabled: true
         ))
+
+        // Case E: Incognito autofill policy — disabled by default (blocks autofill + canMakePayment in private windows),
+        // mirrors standard prefs only when user explicitly enables "在無痕式視窗中允許自動填入".
+        #expect(noExtAllOn.incognitoBoolPreferences == [
+            "credentials_enable_service": false,
+            "credentials_enable_autosignin": false,
+            "autofill.profile_enabled": false,
+            "autofill.credit_card_enabled": false,
+            "autofill.credit_card_cvc_storage_enabled": false,
+            "autofill.payment_methods_mandatory_reauth": false,
+            "payments.can_make_payment_enabled": false,
+        ])
+        let incognitoAllowed = LanguageDownloadAutofillApplier.resolveEffectiveAutofillPreferences(
+            userOfferToSavePasswords: true,
+            userAutoSignInEnabled: true,
+            userAutofillAddresses: true,
+            userAutofillPayments: true,
+            hasActivePasswordManagerExtension: false,
+            savePaymentSecurityCodes: false,
+            requireAuthBeforePaymentAutofill: true,
+            allowSitesToCheckPaymentMethods: false,
+            allowAutofillInIncognito: true
+        )
+        #expect(incognitoAllowed.incognitoBoolPreferences == incognitoAllowed.boolPreferences)
+        #expect(incognitoAllowed.boolPreferences["autofill.credit_card_cvc_storage_enabled"] == false)
+        #expect(incognitoAllowed.boolPreferences["autofill.payment_methods_mandatory_reauth"] == true)
+        #expect(incognitoAllowed.boolPreferences["payments.can_make_payment_enabled"] == false)
     }
 
-    @Test("Enabling and disabling Bitwarden or 1Password dynamically toggles Chromium native credentials while preserving user Settings toggle")
+    @Test("Enabling and disabling Bitwarden or 1Password dynamically hands over full autofill control while preserving user Settings toggles")
     func passwordManagerExtensionDynamicCoordination() {
         let (defaults, suiteName) = makeIsolatedUserDefaults(tag: "autofill-ext")
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -478,6 +535,7 @@ struct SettingsLangDownloadAutofillTests {
         let store = BrowserPreferencesStore(userDefaults: defaults)
         store.saveBool(true, forKey: BrowserPreferencesStore.Keys.offerToSavePasswords)
         store.saveBool(true, forKey: BrowserPreferencesStore.Keys.autoSignInEnabled)
+        store.saveBool(true, forKey: LanguageDownloadAutofillApplier.autofillAddressesEnabledDefaultsKey)
         store.saveBool(true, forKey: BrowserPreferencesStore.Keys.paymentAutofillEnabled)
 
         let localization = BrowserLocalization(userDefaults: defaults, notificationCenter: center)
@@ -496,13 +554,23 @@ struct SettingsLangDownloadAutofillTests {
             applyImmediately: true
         )
 
-        // Initially no password manager extension -> Chromium native password service enabled.
+        // Initially no password manager extension -> all Chromium native autofill services enabled.
         #expect(applier.isPasswordManagerExtensionActive == false)
+        #expect(applier.isExtensionControllingAutofill == false)
+        #expect(applier.defaultProviderMode == .extensionPreferred)
         #expect(applier.currentAutofillPreferences.credentialsEnableService == true)
         #expect(applier.currentAutofillPreferences.credentialsEnableAutosignin == true)
+        #expect(applier.currentAutofillPreferences.autofillProfileEnabled == true)
+        #expect(applier.currentAutofillPreferences.autofillCreditCardEnabled == true)
 
-        // Install and enable Bitwarden (official Chrome Web Store ID).
+        // Install and enable Bitwarden (official Chrome Web Store ID) alongside 1Password ->
+        // Bitwarden MUST be prioritized as the primary default manager and replace ALL 4 native autofill services.
         installedExtensions = [
+            makeExtensionRecord(
+                id: "aeblfdkhhhdcdjpifhhbdiojplfjncoa",
+                name: "1Password – Password Manager",
+                isEnabled: true
+            ),
             makeExtensionRecord(
                 id: "nngceckbapebfimnlniiiahkandclblb",
                 name: "Bitwarden Password Manager",
@@ -512,24 +580,63 @@ struct SettingsLangDownloadAutofillTests {
         center.post(name: .prismExtensionsDidChange, object: nil)
 
         #expect(applier.isPasswordManagerExtensionActive == true)
-        #expect(applier.activePasswordManagerExtensionNames == ["Bitwarden Password Manager"])
+        #expect(applier.isExtensionControllingAutofill == true)
+        #expect(applier.primaryDefaultAutofillExtension?.id == "nngceckbapebfimnlniiiahkandclblb")
         #expect(applier.currentAutofillPreferences.credentialsEnableService == false)
         #expect(applier.currentAutofillPreferences.credentialsEnableAutosignin == false)
+        #expect(applier.currentAutofillPreferences.autofillProfileEnabled == false)
+        #expect(applier.currentAutofillPreferences.autofillCreditCardEnabled == false)
+        // Crucial invariant: user's native Settings toggles in UserDefaults are NEVER overwritten!
+        #expect(store.loadBool(forKey: BrowserPreferencesStore.Keys.offerToSavePasswords, default: false) == true)
+        #expect(store.loadBool(forKey: LanguageDownloadAutofillApplier.autofillAddressesEnabledDefaultsKey, default: false) == true)
+        #expect(store.loadBool(forKey: BrowserPreferencesStore.Keys.paymentAutofillEnabled, default: false) == true)
+
+        // User switches provider mode to `.browserBuiltIn` (clicking "停用" on the Bitwarden banner) ->
+        // all 4 native toggles immediately take effect again while Bitwarden stays installed.
+        store.saveDefaultAutofillProviderMode(.browserBuiltIn)
+        BrowserPreferencesBroadcast.postAutofillPreferencesChanged(
+            offerToSavePasswords: true,
+            autoSignInEnabled: true,
+            autofillAddressesEnabled: true,
+            paymentAutofillEnabled: true,
+            defaultAutofillProviderMode: .browserBuiltIn,
+            center: center
+        )
+        #expect(applier.isPasswordManagerExtensionActive == true)
+        #expect(applier.isExtensionControllingAutofill == false)
+        #expect(applier.currentAutofillPreferences.credentialsEnableService == true)
         #expect(applier.currentAutofillPreferences.autofillProfileEnabled == true)
         #expect(applier.currentAutofillPreferences.autofillCreditCardEnabled == true)
-        // Crucial invariant: user's native Settings toggle in UserDefaults is NOT overwritten!
-        #expect(store.loadBool(forKey: BrowserPreferencesStore.Keys.offerToSavePasswords, default: false) == true)
 
-        // Disable Bitwarden -> user's preserved native toggle immediately resumes effect!
+        // Switch back to `.extensionPreferred` -> Bitwarden immediately resumes full default control.
+        store.saveDefaultAutofillProviderMode(.extensionPreferred)
+        BrowserPreferencesBroadcast.postAutofillPreferencesChanged(
+            offerToSavePasswords: true,
+            autoSignInEnabled: true,
+            autofillAddressesEnabled: true,
+            paymentAutofillEnabled: true,
+            defaultAutofillProviderMode: .extensionPreferred,
+            center: center
+        )
+        #expect(applier.isExtensionControllingAutofill == true)
+        #expect(applier.currentAutofillPreferences.credentialsEnableService == false)
+        #expect(applier.currentAutofillPreferences.autofillProfileEnabled == false)
+        #expect(applier.currentAutofillPreferences.autofillCreditCardEnabled == false)
+
+        // Disable all password manager extensions -> user's preserved native toggles immediately resume effect!
         installedExtensions[0].isEnabled = false
+        installedExtensions[1].isEnabled = false
         center.post(name: .prismExtensionsDidChange, object: nil)
 
         #expect(applier.isPasswordManagerExtensionActive == false)
+        #expect(applier.isExtensionControllingAutofill == false)
         #expect(applier.activePasswordManagerExtensionNames.isEmpty)
         #expect(applier.currentAutofillPreferences.credentialsEnableService == true)
         #expect(applier.currentAutofillPreferences.credentialsEnableAutosignin == true)
+        #expect(applier.currentAutofillPreferences.autofillProfileEnabled == true)
+        #expect(applier.currentAutofillPreferences.autofillCreditCardEnabled == true)
 
-        // Enable unpacked 1Password build -> detected by name keyword and suppresses native credentials.
+        // Enable unpacked 1Password build -> detected by name keyword and suppresses native autofill.
         installedExtensions = [
             makeExtensionRecord(
                 id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -541,8 +648,11 @@ struct SettingsLangDownloadAutofillTests {
         center.post(name: .prismExtensionsDidChange, object: nil)
 
         #expect(applier.isPasswordManagerExtensionActive == true)
+        #expect(applier.isExtensionControllingAutofill == true)
         #expect(applier.currentAutofillPreferences.credentialsEnableService == false)
-        #expect(dispatchedPrefs.count >= 4)
+        #expect(applier.currentAutofillPreferences.autofillProfileEnabled == false)
+        #expect(applier.currentAutofillPreferences.autofillCreditCardEnabled == false)
+        #expect(dispatchedPrefs.count >= 6)
     }
 
     @Test("Autofill broadcast updates effective CEF preferences and respects manual toggle changes")
@@ -653,5 +763,264 @@ struct SettingsLangDownloadAutofillTests {
         NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
 
         #expect(callbackCount == 1)
+    }
+
+    // MARK: - 5. Brave Autofill Subpages, Bitwarden Takeover, Keychain Payments & CEF Incognito Prefs
+
+    @Test("CEF pref allowlist accepts new payment/CVC/reauth keys and incognito pref bridge enforces allowlist")
+    func cefBridgeAutofillPrefWhitelistAndIncognitoBridge() {
+        let newPaymentKeys = [
+            "autofill.credit_card_cvc_storage_enabled",
+            "autofill.payment_methods_mandatory_reauth",
+            "payments.can_make_payment_enabled",
+        ]
+        for key in newPaymentKeys {
+            let allowed = key.withCString { prism_cef_runtime_is_allowed_pref_key($0) }
+            #expect(allowed == true)
+            let setStd = key.withCString { prism_cef_runtime_set_pref_bool($0, true) }
+            #expect(setStd == true)
+            let setIncognito = key.withCString { prism_cef_runtime_set_incognito_pref_bool($0, false) }
+            #expect(setIncognito == true)
+        }
+
+        // Non-whitelisted and nil keys MUST be rejected on the incognito pref bridge as well.
+        #expect(prism_cef_runtime_set_incognito_pref_bool(nil, false) == false)
+        #expect("extensions.settings".withCString { prism_cef_runtime_set_incognito_pref_bool($0, false) } == false)
+        #expect("download.default_directory".withCString { prism_cef_runtime_set_incognito_pref_bool($0, true) } == false)
+    }
+
+    @Test("SettingsViewModel exposes Bitwarden takeover controls, Manage navigation, Disable opt-out, and re-enable")
+    func settingsViewModelBitwardenTakeoverDisableAndManageFlow() throws {
+        let (defaults, suiteName) = makeIsolatedUserDefaults(tag: "vm-bitwarden")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = try makeTempDirectory(tag: "vm-bitwarden")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let extStorage = tempDir.appendingPathComponent("ext-storage", isDirectory: true)
+        let extSource = tempDir.appendingPathComponent("bitwarden-unpacked", isDirectory: true)
+        try FileManager.default.createDirectory(at: extSource, withIntermediateDirectories: true)
+
+        let manifestJSON = """
+        {
+          "manifest_version": 3,
+          "name": "Bitwarden Password Manager",
+          "version": "2026.2.0",
+          "description": "A secure and free password manager for all of your devices.",
+          "permissions": ["privacy", "storage", "tabs"]
+        }
+        """
+        try Data(manifestJSON.utf8).write(to: extSource.appendingPathComponent("manifest.json"))
+
+        let extManager = ChromeExtensionManager(storageDirectoryURL: extStorage)
+        let bitwardenRecord = try extManager.loadUnpacked(from: extSource)
+        #expect(bitwardenRecord.isEnabled == true)
+
+        let center = NotificationCenter()
+        let coreService = PrismCoreService(dataDir: tempDir.path)
+        let keychain = PrismKeychainStore(backend: InMemoryTestKeychainBackend())
+        let authGate = LocalAuthGate(evaluator: StubHumanAuthEvaluator(outcome: .authenticated))
+
+        let vm = SettingsViewModel(
+            coreService: coreService,
+            keychainStore: keychain,
+            authGate: authGate,
+            preferencesStore: defaults,
+            notificationCenter: center,
+            chromeExtensionManager: extManager
+        )
+        defer { vm.stopLocalMcpServer() }
+
+        // 1. By default, Bitwarden automatically takes over browser autofill & password management.
+        #expect(vm.defaultAutofillProviderMode == .extensionPreferred)
+        #expect(vm.activeDefaultAutofillExtension?.id == bitwardenRecord.id)
+        #expect(vm.isAutofillControlledByExtension == true)
+        #expect(vm.controllingAutofillExtensionName == "Bitwarden 密碼管理工具")
+
+        // 2. Clicking "管理 ↗" navigates to Settings -> Extensions with Bitwarden focused.
+        vm.openControllingExtensionManagement()
+        #expect(vm.selectedTab == .extensions)
+        #expect(vm.focusedExtensionID == bitwardenRecord.id)
+
+        // 3. Clicking "停用" releases browser autofill control back to built-in toggles without uninstalling Bitwarden.
+        vm.disableExtensionAutofillControl()
+        #expect(vm.defaultAutofillProviderMode == .browserBuiltIn)
+        #expect(vm.isAutofillControlledByExtension == false)
+        #expect(vm.installedBitwardenExtension?.isEnabled == true)
+
+        // 4. Even if Bitwarden was disabled in Extensions, calling `enableExtensionAutofillControl()`
+        // re-enables Bitwarden and restores it as the default browser autofill & password manager.
+        vm.setChromeExtensionEnabled(false, id: bitwardenRecord.id)
+        #expect(vm.activeDefaultAutofillExtension == nil)
+        vm.enableExtensionAutofillControl()
+        #expect(vm.defaultAutofillProviderMode == .extensionPreferred)
+        #expect(vm.installedBitwardenExtension?.isEnabled == true)
+        #expect(vm.isAutofillControlledByExtension == true)
+    }
+
+    @Test("Payment methods store PAN and CVC strictly in Keychain, require Touch ID to reveal, and respect CVC storage toggle")
+    func paymentMethodsKeychainOnlyAndTouchIdGate() async throws {
+        let (defaults, suiteName) = makeIsolatedUserDefaults(tag: "vm-payments")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = try makeTempDirectory(tag: "vm-payments")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let center = NotificationCenter()
+        let coreService = PrismCoreService(dataDir: tempDir.path)
+        let keychain = PrismKeychainStore(backend: InMemoryTestKeychainBackend())
+        let approvedGate = LocalAuthGate(evaluator: StubHumanAuthEvaluator(outcome: .authenticated))
+
+        let vm = SettingsViewModel(
+            coreService: coreService,
+            keychainStore: keychain,
+            authGate: approvedGate,
+            preferencesStore: defaults,
+            notificationCenter: center,
+            chromeExtensionManager: ChromeExtensionManager(
+                storageDirectoryURL: tempDir.appendingPathComponent("ext", isDirectory: true)
+            )
+        )
+        defer { vm.stopLocalMcpServer() }
+
+        // 1. Reject invalid card numbers, expiry months, and CVC lengths cleanly.
+        #expect(vm.savePaymentMethod(cardholderName: "Alice", cardNumber: "1234", expiryMonth: 12, expiryYear: 2029) == nil)
+        #expect(vm.savePaymentMethod(cardholderName: "Alice", cardNumber: "4111111111111111", expiryMonth: 13, expiryYear: 2029) == nil)
+        #expect(vm.savePaymentMethod(cardholderName: "Alice", cardNumber: "4111111111111111", expiryMonth: 8, expiryYear: 2029, securityCode: "12") == nil)
+
+        // 2. Save a valid Visa card with CVC -> metadata stores only brand/last4, secrets strictly in Keychain.
+        let secretPan = "4111222233334444"
+        let secretCvc = "847"
+        let saved = try #require(
+            vm.savePaymentMethod(
+                cardholderName: "Alex Chen",
+                cardNumber: "4111 2222 3333 4444",
+                expiryMonth: 9,
+                expiryYear: 2029,
+                nickname: "Corporate Visa",
+                securityCode: secretCvc
+            )
+        )
+        #expect(saved.brand == "Visa")
+        #expect(saved.last4 == "4444")
+        #expect(saved.hasCvcStored == true)
+        #expect(vm.savedPaymentMethodMetadata.count == 1)
+
+        // Zero plaintext PAN or CVC in UserDefaults.
+        let defaultsDump = String(describing: defaults.dictionaryRepresentation())
+        #expect(defaultsDump.contains(secretPan) == false)
+        #expect(defaultsDump.contains(secretCvc) == false)
+
+        // Keychain holds both card number and CVC secrets.
+        #expect(try keychain.getSecret(for: saved.keychainIdentifier)?.exposeUTF8String() == secretPan)
+        #expect(try keychain.getSecret(for: saved.cvcKeychainIdentifier)?.exposeUTF8String() == secretCvc)
+
+        // 3. Denied Touch ID MUST NOT reveal the card number.
+        let deniedVM = SettingsViewModel(
+            coreService: coreService,
+            keychainStore: keychain,
+            authGate: LocalAuthGate(evaluator: StubHumanAuthEvaluator(outcome: .denied(reason: "Touch ID cancelled"))),
+            preferencesStore: defaults,
+            notificationCenter: center,
+            chromeExtensionManager: ChromeExtensionManager(
+                storageDirectoryURL: tempDir.appendingPathComponent("ext2", isDirectory: true)
+            )
+        )
+        defer { deniedVM.stopLocalMcpServer() }
+        #expect(await deniedVM.revealPaymentMethodCardNumber(id: saved.id) == nil)
+        #expect(deniedVM.revealedCardNumberByID[saved.id] == nil)
+
+        // 4. Approved Touch ID reveals exact card number; hideAll clears in-memory state; delete purges Keychain + metadata.
+        let revealed = await vm.revealPaymentMethodCardNumber(id: saved.id)
+        #expect(revealed == secretPan)
+        #expect(vm.revealedCardNumberByID[saved.id] == secretPan)
+        vm.hideAllRevealedPaymentCards()
+        #expect(vm.revealedCardNumberByID.isEmpty == true)
+
+        #expect(vm.deletePaymentMethod(id: saved.id) == true)
+        #expect(vm.savedPaymentMethodMetadata.isEmpty == true)
+        #expect(try keychain.getSecret(for: saved.keychainIdentifier) == nil)
+        #expect(try keychain.getSecret(for: saved.cvcKeychainIdentifier) == nil)
+
+        // 5. When `savePaymentSecurityCodes == false`, CVC is never persisted to Keychain.
+        vm.setSavePaymentSecurityCodes(false)
+        let savedNoCvc = try #require(
+            vm.savePaymentMethod(
+                cardholderName: "Alex Chen",
+                cardNumber: "5500000000000004",
+                expiryMonth: 5,
+                expiryYear: 2030,
+                securityCode: "999"
+            )
+        )
+        #expect(savedNoCvc.brand == "Mastercard")
+        #expect(savedNoCvc.hasCvcStored == false)
+        #expect(try keychain.getSecret(for: savedNoCvc.cvcKeychainIdentifier) == nil)
+    }
+
+    @Test("Brave Autofill subpage URLs route accurately across SettingsTab, SettingsViewModel, AddressBarInputResolver, and BrowserWindowController")
+    func braveAutofillSubpageRoutingAndWindowTitleResolution() throws {
+        // 1. URL slug -> SettingsTab, AutofillSubpage, and tab display title.
+        let routes: [(url: String, subpage: AutofillSubpage, expectedTitle: String)] = [
+            ("prism://settings/autofill", .overview, "設定 - 自動填入和密碼"),
+            ("prism://settings/passwords", .passwords, "設定 - 密碼管理工具"),
+            ("prism://settings/payments", .payments, "設定 - 付款方式"),
+            ("prism://settings/contactInfo", .contactInfo, "設定 - 聯絡資訊"),
+            ("prism://settings/addresses", .contactInfo, "設定 - 聯絡資訊"),
+        ]
+        for route in routes {
+            #expect(SettingsTab.from(settingsURL: route.url) == .autofill)
+            #expect(SettingsViewModel.autofillSubpage(fromSettingsURL: route.url) == route.subpage)
+            #expect(AddressBarInputResolver.displayTitle(for: route.url) == route.expectedTitle)
+        }
+
+        // 2. BrowserWindowController opens and switches directly into Payments / Contact Info / Passwords subpages.
+        let (defaults, suiteName) = makeIsolatedUserDefaults(tag: "vm-routes")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = try makeTempDirectory(tag: "vm-routes")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let center = NotificationCenter()
+        let coreService = PrismCoreService(dataDir: tempDir.path)
+        let keychain = PrismKeychainStore(backend: InMemoryTestKeychainBackend())
+        let authGate = LocalAuthGate(evaluator: StubHumanAuthEvaluator(outcome: .authenticated))
+        let settingsVM = SettingsViewModel(
+            coreService: coreService,
+            keychainStore: keychain,
+            authGate: authGate,
+            preferencesStore: defaults,
+            notificationCenter: center,
+            chromeExtensionManager: ChromeExtensionManager(
+                storageDirectoryURL: tempDir.appendingPathComponent("ext", isDirectory: true)
+            )
+        )
+        defer { settingsVM.stopLocalMcpServer() }
+
+        let controller = BrowserWindowController(
+            coreService: coreService,
+            initialURL: "https://example.com",
+            notificationCenter: center,
+            preferencesStore: defaults,
+            bookmarkHistoryStore: BookmarkHistoryStore(dataDirectory: tempDir),
+            keychainStore: keychain,
+            authGate: authGate,
+            settingsViewModel: settingsVM,
+            downloadManager: DownloadManager(userDefaults: defaults)
+        )
+        defer { controller.performCleanupOnClose() }
+
+        _ = controller.openSettingsInTab(selecting: .autofill, autofillSubpage: .payments)
+        #expect(settingsVM.selectedTab == .autofill)
+        #expect(settingsVM.autofillSubpage == .payments)
+        #expect(controller.tabManager.activeTab?.url == "prism://settings/payments")
+
+        _ = controller.openSettingsInTab(selecting: .autofill, autofillSubpage: .contactInfo)
+        #expect(settingsVM.autofillSubpage == .contactInfo)
+        #expect(controller.tabManager.activeTab?.url == "prism://settings/contactInfo")
+
+        _ = controller.openSettingsInTab(selecting: .autofill, autofillSubpage: .passwords)
+        #expect(settingsVM.autofillSubpage == .passwords)
+        #expect(controller.tabManager.activeTab?.url == "prism://settings/passwords")
     }
 }

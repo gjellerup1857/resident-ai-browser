@@ -233,6 +233,7 @@ struct FontFamiliesConfig {
 
 std::mutex g_staged_prefs_mutex;
 std::unordered_map<std::string, StagedPrefValue> g_staged_prefs;
+std::unordered_map<std::string, StagedPrefValue> g_staged_incognito_prefs;
 
 std::mutex g_font_families_mutex;
 FontFamiliesConfig g_font_families;
@@ -362,6 +363,9 @@ bool is_allowed_browser_pref_key(const char *key) noexcept {
         "credentials_enable_autosignin",
         "autofill.profile_enabled",
         "autofill.credit_card_enabled",
+        "autofill.credit_card_cvc_storage_enabled",
+        "autofill.payment_methods_mandatory_reauth",
+        "payments.can_make_payment_enabled",
         "intl.accept_languages",
         "intl.selected_languages",
     };
@@ -5718,6 +5722,23 @@ void apply_all_staged_prefs_to_context_on_ui(CefRefPtr<CefRequestContext> contex
     }
 }
 
+void apply_all_staged_incognito_prefs_to_context_on_ui(CefRefPtr<CefRequestContext> context) {
+    if (context == nullptr) {
+        return;
+    }
+    std::vector<std::pair<std::string, StagedPrefValue>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_staged_prefs_mutex);
+        snapshot.reserve(g_staged_incognito_prefs.size());
+        for (const auto &entry : g_staged_incognito_prefs) {
+            snapshot.emplace_back(entry.first, entry.second);
+        }
+    }
+    for (const auto &entry : snapshot) {
+        apply_single_pref_to_context_on_ui(context, entry.first, entry.second);
+    }
+}
+
 void notify_live_hosts_webprefs_changed_on_ui() {
     // Chromium's `CefPreferenceManager` automatically broadcasts `webkit.webprefs.*` changes
     // to all live `WebContents` sharing the RequestContext. Prune expired weak host handles here
@@ -7763,6 +7784,7 @@ void create_live_browser_if_ready(const std::shared_ptr<PrismCefHostState> &stat
     if (state->is_incognito) {
         request_context = get_or_create_incognito_request_context();
         apply_all_staged_prefs_to_context_on_ui(request_context);
+        apply_all_staged_incognito_prefs_to_context_on_ui(request_context);
     }
 
     if (use_chrome_views) {
@@ -11263,7 +11285,15 @@ static bool set_staged_pref_and_dispatch(const char *key, StagedPrefValue val) {
                 incognito_ctx = prism_cef_live::g_incognito_request_context;
             }
             if (incognito_ctx != nullptr) {
-                prism_cef_live::apply_single_pref_to_context_on_ui(incognito_ctx, key_str, val);
+                StagedPrefValue incognito_val = val;
+                {
+                    std::lock_guard<std::mutex> lock(g_staged_prefs_mutex);
+                    const auto it = g_staged_incognito_prefs.find(key_str);
+                    if (it != g_staged_incognito_prefs.end()) {
+                        incognito_val = it->second;
+                    }
+                }
+                prism_cef_live::apply_single_pref_to_context_on_ui(incognito_ctx, key_str, incognito_val);
             }
             if (is_webpref) {
                 prism_cef_live::notify_live_hosts_webprefs_changed_on_ui();
@@ -11287,6 +11317,40 @@ bool prism_cef_runtime_set_pref_bool(const char *key, bool value) {
     staged.kind = StagedPrefValue::Kind::Bool;
     staged.bool_val = value;
     return set_staged_pref_and_dispatch(key, std::move(staged));
+}
+
+bool prism_cef_runtime_set_incognito_pref_bool(const char *key, bool value) {
+    if (!is_allowed_browser_pref_key(key)) {
+        return false;
+    }
+    const std::string key_str(key);
+    StagedPrefValue staged;
+    staged.kind = StagedPrefValue::Kind::Bool;
+    staged.bool_val = value;
+    {
+        std::lock_guard<std::mutex> lock(g_staged_prefs_mutex);
+        g_staged_incognito_prefs[key_str] = staged;
+    }
+#if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
+    if (g_runtime_initialized.load(std::memory_order_acquire)
+        && !g_shutting_down.load(std::memory_order_acquire)) {
+        prism_cef_live::run_on_cef_ui_thread([key_str, staged]() {
+            if (!g_runtime_initialized.load(std::memory_order_acquire)
+                || g_shutting_down.load(std::memory_order_acquire)) {
+                return;
+            }
+            CefRefPtr<CefRequestContext> incognito_ctx;
+            {
+                std::lock_guard<std::mutex> lock(prism_cef_live::g_incognito_context_mutex);
+                incognito_ctx = prism_cef_live::g_incognito_request_context;
+            }
+            if (incognito_ctx != nullptr) {
+                prism_cef_live::apply_single_pref_to_context_on_ui(incognito_ctx, key_str, staged);
+            }
+        });
+    }
+#endif
+    return true;
 }
 
 bool prism_cef_runtime_set_pref_int(const char *key, int32_t value) {

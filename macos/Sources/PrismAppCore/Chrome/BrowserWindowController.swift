@@ -2850,15 +2850,28 @@ public final class BrowserWindowController: NSWindowController,
 
     /// Opens or focuses Brave-style in-tab Settings (`prism://settings/...`) inside this browser window.
     @discardableResult
-    public func openSettingsInTab(selecting tab: SettingsTab? = nil) -> TabItem {
+    public func openSettingsInTab(
+        selecting tab: SettingsTab? = nil,
+        autofillSubpage: AutofillSubpage? = nil
+    ) -> TabItem {
         let targetSection = tab ?? .appearance
         let vm = settingsViewModel
         vm.refreshKeychainStatuses()
         vm.refreshSecurityPolicy()
+        vm.refreshInstalledChromeExtensions()
         vm.selectedTab = targetSection
+        let resolvedSubpage: AutofillSubpage? = (targetSection == .autofill)
+            ? (autofillSubpage ?? .overview)
+            : nil
+        if let resolvedSubpage {
+            vm.autofillSubpage = resolvedSubpage
+        }
         vm.clearSearch()
 
-        let settingsTab = tabManager.openOrFocusSettingsTab(section: targetSection)
+        let settingsTab = tabManager.openOrFocusSettingsTab(
+            section: targetSection,
+            autofillSubpage: resolvedSubpage
+        )
         syncActiveTabInternalPage()
         applyEffectiveBookmarksBarVisibility(animated: false)
         syncToolbarWithActiveTab()
@@ -2923,6 +2936,12 @@ public final class BrowserWindowController: NSWindowController,
             if vm.selectedTab != section {
                 vm.selectedTab = section
             }
+            if section == .autofill,
+               let parsedSubpage = SettingsViewModel.autofillSubpage(fromSettingsURL: activeTab.url),
+               vm.autofillSubpage != parsedSubpage
+            {
+                vm.autofillSubpage = parsedSubpage
+            }
 
             let hostingView: NSHostingView<SettingsView>
             if let existing = settingsHostingView {
@@ -2956,8 +2975,26 @@ public final class BrowserWindowController: NSWindowController,
                         else {
                             return
                         }
-                        if currentTab.url != newTab.settingsURL {
-                            currentTab.updateInternalSettingsRoute(to: newTab)
+                        let desiredSubpage: AutofillSubpage? = (newTab == .autofill)
+                            ? self.settingsViewModel.autofillSubpage
+                            : nil
+                        let desiredURL = desiredSubpage?.settingsURL ?? newTab.settingsURL
+                        if currentTab.url != desiredURL {
+                            currentTab.updateInternalSettingsRoute(to: newTab, autofillSubpage: desiredSubpage)
+                            self.syncToolbarWithActiveTab()
+                        }
+                    },
+                    onAutofillSubpageSelected: { [weak self] newSubpage in
+                        guard let self,
+                              let currentTab = self.tabManager.activeTab,
+                              currentTab.isSettingsPage,
+                              self.settingsViewModel.selectedTab == .autofill
+                        else {
+                            return
+                        }
+                        if currentTab.url != newSubpage.settingsURL {
+                            currentTab.updateInternalSettingsRoute(to: .autofill, autofillSubpage: newSubpage)
+                            self.syncToolbarWithActiveTab()
                         }
                     },
                     oraAISettingsContent: slots.oraAI,
@@ -3401,13 +3438,13 @@ public final class BrowserWindowController: NSWindowController,
                 self?.applySidePanelMenuMode(mode)
             },
             onOpenPasswords: { [weak self] in
-                _ = self?.openSettingsInTab(selecting: .autofill)
+                _ = self?.openSettingsInTab(selecting: .autofill, autofillSubpage: .passwords)
             },
             onOpenPaymentMethods: { [weak self] in
-                _ = self?.openSettingsInTab(selecting: .autofill)
+                _ = self?.openSettingsInTab(selecting: .autofill, autofillSubpage: .payments)
             },
             onOpenAddresses: { [weak self] in
-                _ = self?.openSettingsInTab(selecting: .autofill)
+                _ = self?.openSettingsInTab(selecting: .autofill, autofillSubpage: .contactInfo)
             },
             onOpenHistoryPage: { [weak self] in
                 self?.prismOpenHistoryPage(nil)
@@ -5393,6 +5430,9 @@ public final class BrowserWindowController: NSWindowController,
             for (key, boolVal) in prefs.boolPreferences {
                 Self.setCefPrefBool(key: key, value: boolVal)
             }
+            for (key, boolVal) in prefs.incognitoBoolPreferences {
+                Self.setCefIncognitoPrefBool(key: key, value: boolVal)
+            }
         }
 
         // 8. Accessibility & System Applier
@@ -5491,6 +5531,12 @@ public final class BrowserWindowController: NSWindowController,
     private static func setCefPrefBool(key: String, value: Bool) {
         key.withCString { keyPtr in
             _ = prism_cef_runtime_set_pref_bool(keyPtr, value)
+        }
+    }
+
+    private static func setCefIncognitoPrefBool(key: String, value: Bool) {
+        key.withCString { keyPtr in
+            _ = prism_cef_runtime_set_incognito_pref_bool(keyPtr, value)
         }
     }
 
