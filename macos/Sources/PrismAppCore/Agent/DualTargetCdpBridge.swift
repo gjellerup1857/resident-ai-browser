@@ -854,12 +854,65 @@ private let prismDualTargetCdpResponseCallback: PrismCdpResponseCallback = {
     observer.receive(response: response)
 }
 
-// MARK: - Local Main-Tab Revision & Delta Diffing State (Mirrors Rust `PrismEngine` Semantics)
+// MARK: - Local Main-Tab Revision, Element Index & Delta Diffing State (Mirrors Rust `PrismEngine` Semantics)
+
+/// Structured reference captured when `readPage` / `readPageAsync` assigns sequential `[nodeId]`
+/// indices to live Chromium AXTree or DOM outline elements, enabling subsequent `click`, `type`,
+/// `select`, and `pressKey` actions to target exact live DOM nodes.
+public struct IndexedAxElementRef: Sendable, Equatable {
+    public let nodeID: UInt32
+    public let backendDOMNodeId: Int?
+    public let domMapIndex: Int?
+    public let role: String
+    public let name: String
+    public let value: String?
+
+    public init(
+        nodeID: UInt32,
+        backendDOMNodeId: Int? = nil,
+        domMapIndex: Int? = nil,
+        role: String,
+        name: String,
+        value: String? = nil
+    ) {
+        self.nodeID = nodeID
+        self.backendDOMNodeId = backendDOMNodeId
+        self.domMapIndex = domMapIndex
+        self.role = role
+        self.name = name
+        self.value = value
+    }
+}
+
+/// Normalized keyboard event specification for CDP `Input.dispatchKeyEvent`.
+public struct CdpKeyEventDescriptor: Sendable, Equatable {
+    public let key: String
+    public let code: String
+    public let text: String?
+    public let windowsVirtualKeyCode: Int
+    /// CDP modifier bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8.
+    public let modifiers: Int
+
+    public init(
+        key: String,
+        code: String,
+        text: String?,
+        windowsVirtualKeyCode: Int,
+        modifiers: Int = 0
+    ) {
+        self.key = key
+        self.code = code
+        self.text = text
+        self.windowsVirtualKeyCode = windowsVirtualKeyCode
+        self.modifiers = modifiers
+    }
+}
 
 private struct MainTabRevisionState {
     var currentRev: UInt64 = 1
     var url: String = ""
     var snapshotsByRev: [UInt64: [String]] = [:]
+    var indexedElements: [UInt32: IndexedAxElementRef] = [:]
     var lastRenderedContent: String = ""
 }
 
@@ -885,6 +938,7 @@ public final class DualTargetCdpBridge {
     private var mainTabRevisions: [String: MainTabRevisionState] = [:]
     private var sidePanelLastURL: String = ""
     private var sidePanelCdpSnapshotsByRev: [UInt64: [String]] = [:]
+    private var sidePanelIndexedElements: [UInt32: IndexedAxElementRef] = [:]
 
     /// Ordered telemetry log of every CDP command dispatched via Hook 3.
     public private(set) var dispatchHistory: [CdpDispatchRecord] = []
@@ -1067,6 +1121,16 @@ public final class DualTargetCdpBridge {
         return mainTabRevisions[canonical]?.currentRev
     }
 
+    /// Returns the latest indexed DOM/AX element map recorded during `readPage` / `readPageAsync`.
+    public func indexedElements(for targetID: String) -> [UInt32: IndexedAxElementRef] {
+        let snapshot = resolveTargetSnapshot(for: targetID)
+        if targetID == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel {
+            return sidePanelIndexedElements
+        }
+        let canonical = canonicalMainTabKey(for: snapshot?.targetID ?? targetID)
+        return mainTabRevisions[canonical]?.indexedElements ?? [:]
+    }
+
     // MARK: - Hook 3: Dual-Target CDP Commands
 
     /// Synchronously dispatches a CDP method through `CefBridge` Hook 3 (`prism_cef_host_dispatch_cdp`),
@@ -1242,6 +1306,165 @@ public final class DualTargetCdpBridge {
             method: "Input.insertText",
             paramsJSON: Self.encodeJSON(["text": text])
         )
+    }
+
+    /// Dispatches a real keyboard sequence (`rawKeyDown` -> optional `char` -> `keyUp`) via CDP
+    /// `Input.dispatchKeyEvent`, supporting special keys (`Enter`, `Tab`, `Escape`, arrows, etc.)
+    /// and modifier combinations (`Cmd+a`, `Control+Enter`, `Shift+Tab`).
+    @discardableResult
+    public func dispatchKeyEvent(targetID: String, keySpec: String) throws -> [CdpDispatchRecord] {
+        let descriptor = Self.parseKeyEventDescriptor(keySpec)
+        var records: [CdpDispatchRecord] = []
+
+        var downParams: [String: Any] = [
+            "type": "rawKeyDown",
+            "key": descriptor.key,
+            "code": descriptor.code,
+            "windowsVirtualKeyCode": descriptor.windowsVirtualKeyCode,
+            "nativeVirtualKeyCode": descriptor.windowsVirtualKeyCode,
+            "modifiers": descriptor.modifiers,
+        ]
+        if let text = descriptor.text, !text.isEmpty, (descriptor.modifiers & (1 | 2 | 4)) == 0 {
+            downParams["text"] = text
+            downParams["unmodifiedText"] = text
+        }
+        records.append(
+            try dispatchCdpSync(
+                targetID: targetID,
+                method: "Input.dispatchKeyEvent",
+                paramsJSON: Self.encodeJSON(downParams)
+            )
+        )
+
+        if let text = descriptor.text, !text.isEmpty, (descriptor.modifiers & (1 | 2 | 4)) == 0 {
+            let charParams: [String: Any] = [
+                "type": "char",
+                "key": descriptor.key,
+                "code": descriptor.code,
+                "text": text,
+                "unmodifiedText": text,
+                "windowsVirtualKeyCode": descriptor.windowsVirtualKeyCode,
+                "nativeVirtualKeyCode": descriptor.windowsVirtualKeyCode,
+                "modifiers": descriptor.modifiers,
+            ]
+            records.append(
+                try dispatchCdpSync(
+                    targetID: targetID,
+                    method: "Input.dispatchKeyEvent",
+                    paramsJSON: Self.encodeJSON(charParams)
+                )
+            )
+        }
+
+        let upParams: [String: Any] = [
+            "type": "keyUp",
+            "key": descriptor.key,
+            "code": descriptor.code,
+            "windowsVirtualKeyCode": descriptor.windowsVirtualKeyCode,
+            "nativeVirtualKeyCode": descriptor.windowsVirtualKeyCode,
+            "modifiers": descriptor.modifiers,
+        ]
+        records.append(
+            try dispatchCdpSync(
+                targetID: targetID,
+                method: "Input.dispatchKeyEvent",
+                paramsJSON: Self.encodeJSON(upParams)
+            )
+        )
+        return records
+    }
+
+    /// Parses human-friendly key strings (e.g. `"Enter"`, `"Shift+Tab"`, `"Control+a"`, `"ArrowDown"`)
+    /// into a deterministic CDP `Input.dispatchKeyEvent` descriptor.
+    public static func parseKeyEventDescriptor(_ rawSpec: String) -> CdpKeyEventDescriptor {
+        let trimmed = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return CdpKeyEventDescriptor(key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13, modifiers: 0)
+        }
+
+        var modifiers = 0
+        let parts: [String]
+        if trimmed == "+" {
+            parts = ["+"]
+        } else {
+            parts = trimmed.split(separator: "+", omittingEmptySubsequences: false).map { String($0) }
+        }
+
+        var keyToken = parts.last ?? trimmed
+        if parts.count > 1 {
+            for mod in parts.dropLast() {
+                switch mod.trimmingCharacters(in: .whitespaces).lowercased() {
+                case "alt", "option", "opt":
+                    modifiers |= 1
+                case "ctrl", "control":
+                    modifiers |= 2
+                case "meta", "cmd", "command", "super":
+                    modifiers |= 4
+                case "shift":
+                    modifiers |= 8
+                default:
+                    break
+                }
+            }
+            if keyToken.isEmpty {
+                keyToken = "+"
+            }
+        }
+
+        let lowered = keyToken.lowercased()
+        switch lowered {
+        case "enter", "return":
+            return CdpKeyEventDescriptor(key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13, modifiers: modifiers)
+        case "tab":
+            return CdpKeyEventDescriptor(key: "Tab", code: "Tab", text: nil, windowsVirtualKeyCode: 9, modifiers: modifiers)
+        case "escape", "esc":
+            return CdpKeyEventDescriptor(key: "Escape", code: "Escape", text: nil, windowsVirtualKeyCode: 27, modifiers: modifiers)
+        case "backspace":
+            return CdpKeyEventDescriptor(key: "Backspace", code: "Backspace", text: nil, windowsVirtualKeyCode: 8, modifiers: modifiers)
+        case "delete", "del":
+            return CdpKeyEventDescriptor(key: "Delete", code: "Delete", text: nil, windowsVirtualKeyCode: 46, modifiers: modifiers)
+        case "space", "spacebar", " ":
+            return CdpKeyEventDescriptor(key: " ", code: "Space", text: " ", windowsVirtualKeyCode: 32, modifiers: modifiers)
+        case "arrowup", "up":
+            return CdpKeyEventDescriptor(key: "ArrowUp", code: "ArrowUp", text: nil, windowsVirtualKeyCode: 38, modifiers: modifiers)
+        case "arrowdown", "down":
+            return CdpKeyEventDescriptor(key: "ArrowDown", code: "ArrowDown", text: nil, windowsVirtualKeyCode: 40, modifiers: modifiers)
+        case "arrowleft", "left":
+            return CdpKeyEventDescriptor(key: "ArrowLeft", code: "ArrowLeft", text: nil, windowsVirtualKeyCode: 37, modifiers: modifiers)
+        case "arrowright", "right":
+            return CdpKeyEventDescriptor(key: "ArrowRight", code: "ArrowRight", text: nil, windowsVirtualKeyCode: 39, modifiers: modifiers)
+        case "home":
+            return CdpKeyEventDescriptor(key: "Home", code: "Home", text: nil, windowsVirtualKeyCode: 36, modifiers: modifiers)
+        case "end":
+            return CdpKeyEventDescriptor(key: "End", code: "End", text: nil, windowsVirtualKeyCode: 35, modifiers: modifiers)
+        case "pageup":
+            return CdpKeyEventDescriptor(key: "PageUp", code: "PageUp", text: nil, windowsVirtualKeyCode: 33, modifiers: modifiers)
+        case "pagedown":
+            return CdpKeyEventDescriptor(key: "PageDown", code: "PageDown", text: nil, windowsVirtualKeyCode: 34, modifiers: modifiers)
+        default:
+            if lowered.hasPrefix("f"), let fn = Int(lowered.dropFirst()), (1...12).contains(fn) {
+                let label = "F\(fn)"
+                return CdpKeyEventDescriptor(key: label, code: label, text: nil, windowsVirtualKeyCode: 111 + fn, modifiers: modifiers)
+            }
+            if keyToken.count == 1, let scalar = keyToken.unicodeScalars.first {
+                let ch = keyToken
+                let upper = ch.uppercased()
+                let code: String
+                let vk: Int
+                if let ascii = upper.unicodeScalars.first?.value, ascii >= 65 && ascii <= 90 {
+                    code = "Key\(upper)"
+                    vk = Int(ascii)
+                } else if let ascii = scalar.value as UInt32?, ascii >= 48 && ascii <= 57 {
+                    code = "Digit\(ch)"
+                    vk = Int(ascii)
+                } else {
+                    code = ch
+                    vk = Int(scalar.value)
+                }
+                return CdpKeyEventDescriptor(key: ch, code: code, text: ch, windowsVirtualKeyCode: vk, modifiers: modifiers)
+            }
+            return CdpKeyEventDescriptor(key: keyToken, code: keyToken, text: nil, windowsVirtualKeyCode: 0, modifiers: modifiers)
+        }
     }
 
     /// Dispatches a source highlight & scroll-into-view directive for a clicked `[來源 N]` citation.
@@ -1645,6 +1868,41 @@ public final class DualTargetCdpBridge {
         visualPoint: CGPoint? = nil,
         surfaceMetadata: ActionSurfaceMetadata? = nil
     ) throws -> ActionResult {
+        let result = try authorizeAndCommitAction(
+            request,
+            surfaceMetadata: surfaceMetadata
+        )
+        dispatchOptionalCdpInput(for: request, visualPoint: visualPoint)
+        return result
+    }
+
+    /// Async live-DOM action executor preserving every security gate of `executeAction(...)`
+    /// (Zero-AI, SidePanel `Allow AI Read`, `axtree_rev` lock, `RedActionSurfaceGuard`, and Rust core)
+    /// while resolving `nodeId` to the real Chromium DOM element (`DOM.resolveNode` + `Runtime.callFunctionOn`
+    /// or non-invasive `window.__prismNodeMap`) for accurate `click` coordinates, `type` input focus,
+    /// `<select>` option selection with `input`/`change` events, and CDP `Input.dispatchKeyEvent`.
+    public func executeActionAsync(
+        _ request: ActionRequest,
+        visualPoint: CGPoint? = nil,
+        surfaceMetadata: ActionSurfaceMetadata? = nil,
+        timeoutSeconds: TimeInterval = 2.0
+    ) async throws -> ActionResult {
+        let result = try authorizeAndCommitAction(
+            request,
+            surfaceMetadata: surfaceMetadata
+        )
+        await dispatchLiveCdpActionAsync(
+            for: request,
+            visualPoint: visualPoint,
+            timeoutSeconds: timeoutSeconds
+        )
+        return result
+    }
+
+    private func authorizeAndCommitAction(
+        _ request: ActionRequest,
+        surfaceMetadata: ActionSurfaceMetadata?
+    ) throws -> ActionResult {
         let snapshot = resolveTargetSnapshot(for: request.targetId)
 
         if request.targetId == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel {
@@ -1677,9 +1935,7 @@ public final class DualTargetCdpBridge {
                     )
                 )
             }
-            let result = try coreService.executeAction(request)
-            dispatchOptionalCdpInput(for: request, visualPoint: visualPoint)
-            return result
+            return try coreService.executeAction(request)
         }
 
         if let snapshot, isZeroAiBlocked(url: snapshot.url) {
@@ -1708,7 +1964,6 @@ public final class DualTargetCdpBridge {
                 rev: result.newAxtreeRev,
                 url: validatedNavURL ?? snapshot?.url ?? ""
             )
-            dispatchOptionalCdpInput(for: request, visualPoint: visualPoint)
             return result
         } catch let error as PrismError {
             guard case .TargetNotFound = error else {
@@ -1763,12 +2018,11 @@ public final class DualTargetCdpBridge {
             )
         )
 
-        dispatchOptionalCdpInput(for: request, visualPoint: visualPoint)
-
         revState.currentRev = max(revState.currentRev &+ 1, 1)
         if let dest = validatedNavURL {
             revState.url = dest
             revState.snapshotsByRev.removeAll()
+            revState.indexedElements.removeAll()
         }
         mainTabRevisions[key] = revState
 
@@ -1797,6 +2051,31 @@ public final class DualTargetCdpBridge {
             }
         }
         return try executeStaticallyVerifiedLiveDsl(source: source, maxSteps: maxSteps)
+    }
+
+    /// Async Browser Action DSL executor that uses `readPageAsync` and `executeActionAsync`
+    /// when running verified DSL steps against live Chromium CEF targets.
+    public func runDslAsync(
+        source: String,
+        maxSteps: UInt8,
+        timeoutSeconds: TimeInterval = 2.0
+    ) async throws -> [ActionResult] {
+        do {
+            let results = try coreService.runDsl(source: source, maxSteps: maxSteps)
+            if results.contains(where: \.executed) {
+                forwardExecutedDslNavigationsToLiveHost(from: source)
+            }
+            return results
+        } catch let error as PrismError {
+            guard case .TargetNotFound = error else {
+                throw error
+            }
+        }
+        return try await executeStaticallyVerifiedLiveDslAsync(
+            source: source,
+            maxSteps: maxSteps,
+            timeoutSeconds: timeoutSeconds
+        )
     }
 
     // MARK: - Internal Helpers
@@ -1898,6 +2177,12 @@ public final class DualTargetCdpBridge {
         guard let response = record?.response, response.ok, let payload = response.payloadJSON else {
             return nil
         }
+        if mode == .axTree, let parsed = Self.extractReadableContentWithIndex(fromCdpPayload: payload, mode: .axTree) {
+            if !parsed.elements.isEmpty {
+                storeIndexedElements(parsed.elements, for: targetID)
+            }
+            return parsed.content
+        }
         return Self.extractReadableContent(fromCdpPayload: payload, mode: mode)
     }
 
@@ -1943,10 +2228,14 @@ public final class DualTargetCdpBridge {
                let response = axRecord.response,
                response.ok,
                let payload = response.payloadJSON,
-               let extracted = Self.extractReadableContent(fromCdpPayload: payload, mode: .axTree)
+               let parsed = Self.extractReadableContentWithIndex(fromCdpPayload: payload, mode: .axTree)
             {
+                let extracted = parsed.content
                 let lineCount = Self.normalizedSnapshotLines(from: extracted).count
                 if lineCount >= 3 {
+                    if !parsed.elements.isEmpty {
+                        storeIndexedElements(parsed.elements, for: targetID)
+                    }
                     return extracted
                 }
                 // Sparse AXTree (e.g. root node only on JS-heavy SPA): enrich via live DOM outline.
@@ -1957,16 +2246,30 @@ public final class DualTargetCdpBridge {
                 ),
                    Self.normalizedSnapshotLines(from: domOutline).count > lineCount
                 {
+                    let outlineIndex = Self.extractDomOutlineElementIndex(from: domOutline)
+                    if !outlineIndex.isEmpty {
+                        storeIndexedElements(outlineIndex, for: targetID)
+                    }
                     return domOutline
+                }
+                if !parsed.elements.isEmpty {
+                    storeIndexedElements(parsed.elements, for: targetID)
                 }
                 return extracted
             }
 
-            return await captureLiveDomOutlineViaRuntimeEvaluate(
+            if let domOutline = await captureLiveDomOutlineViaRuntimeEvaluate(
                 targetID: targetID,
                 mode: .axTree,
                 timeoutSeconds: perCallTimeout
-            )
+            ) {
+                let outlineIndex = Self.extractDomOutlineElementIndex(from: domOutline)
+                if !outlineIndex.isEmpty {
+                    storeIndexedElements(outlineIndex, for: targetID)
+                }
+                return domOutline
+            }
+            return nil
 
         case .reader:
             if let evaluated = await captureLiveDomOutlineViaRuntimeEvaluate(
@@ -2117,6 +2420,8 @@ public final class DualTargetCdpBridge {
         var title=String(document.title||'').trim();
         var url=String(location.href||'');
         var lines=['[1] document "'+title.replace(/"/g,'\\\\"')+'" ('+url+')'];
+        var nodeMap=Object.create(null);
+        nodeMap[1]=document.documentElement||document.body;
         var idx=2;
         var seen={};
         var isVisible=function(el){
@@ -2126,36 +2431,565 @@ public final class DualTargetCdpBridge {
           if(st&&(st.display==='none'||st.visibility==='hidden')){return false;}
           return true;
         };
-        var els=document.querySelectorAll('h1,h2,h3,h4,p,li,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="heading"],[role="tab"],[role="menuitem"]');
+        var labelForInput=function(el){
+          var id=el.getAttribute('id');
+          if(id&&typeof CSS!=='undefined'&&CSS.escape){
+            var lbl=document.querySelector('label[for="'+CSS.escape(id)+'"]');
+            if(lbl){return String(lbl.innerText||lbl.textContent||'').trim();}
+          }
+          var closest=el.closest?el.closest('label'):null;
+          if(closest){return String(closest.innerText||closest.textContent||'').trim();}
+          return '';
+        };
+        var els=document.querySelectorAll('h1,h2,h3,h4,p,li,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="heading"],[role="tab"],[role="menuitem"],[role="combobox"],[role="textbox"],[contenteditable="true"]');
         for(var i=0;i<els.length&&idx<=240;i++){
           var el=els[i];
           if(!isVisible(el)){continue;}
           var tag=el.tagName.toLowerCase();
+          if(tag==='input'&&String(el.type||'').toLowerCase()==='hidden'){continue;}
           var role=el.getAttribute('role')||'';
           if(!role){
             if(/^h[1-4]$/.test(tag)){role='heading';}
             else if(tag==='a'){role='link';}
             else if(tag==='button'){role='button';}
-            else if(tag==='input'||tag==='textarea'){role=(el.type==='submit'||el.type==='button')?'button':'textbox';}
+            else if(tag==='input'||tag==='textarea'){
+              var itype=String(el.type||'').toLowerCase();
+              if(itype==='submit'||itype==='button'||itype==='reset'){role='button';}
+              else if(itype==='checkbox'){role='checkbox';}
+              else if(itype==='radio'){role='radio';}
+              else if(itype==='search'){role='searchbox';}
+              else{role='textbox';}
+            }
             else if(tag==='select'){role='combobox';}
             else if(tag==='li'){role='listitem';}
+            else if(el.isContentEditable){role='textbox';}
             else{role='text';}
           }
-          var name=String(el.getAttribute('aria-label')||el.innerText||el.textContent||el.getAttribute('placeholder')||el.getAttribute('title')||'').replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
+          var isFormEl=(tag==='input'||tag==='textarea'||tag==='select'||el.isContentEditable);
+          var rawName=el.getAttribute('aria-label')
+            ||(isFormEl?(el.getAttribute('placeholder')||labelForInput(el)||el.getAttribute('title')||el.getAttribute('name')||el.getAttribute('id')||''):'')
+            ||el.innerText||el.textContent||el.getAttribute('placeholder')||el.getAttribute('title')||'';
+          var name=String(rawName).replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
+          if(!name&&isFormEl){name=tag+(el.type?(':'+el.type):'');}
           if(!name){continue;}
           if(name.length>220){name=name.slice(0,220)+'…';}
-          var key=role+'|'+name;
+          var key=isFormEl?(role+'|'+name+'|'+idx):(role+'|'+name);
           if(seen[key]){continue;}
           seen[key]=true;
+          nodeMap[idx]=el;
           var extra='';
           if(tag==='a'&&el.href&&/^https?:\\/\\//i.test(el.href)){extra=' ('+el.href+')';}
           lines.push('['+idx+'] '+role+' "'+name.replace(/"/g,'\\\\"')+'"'+extra);
           idx++;
         }
+        window.__prismNodeMap=nodeMap;
         return lines.join('\\n');
       }catch(e){return '';}
     })()
     """
+
+    private struct ResolvedDomTarget {
+        let found: Bool
+        let centerX: Double
+        let centerY: Double
+        let width: Double
+        let height: Double
+        let objectID: String?
+        let handledDirectDom: Bool
+    }
+
+    private func storeIndexedElements(_ elements: [UInt32: IndexedAxElementRef], for targetID: String) {
+        let snapshot = resolveTargetSnapshot(for: targetID)
+        if targetID == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel {
+            sidePanelIndexedElements = elements
+            return
+        }
+        let canonical = canonicalMainTabKey(for: snapshot?.targetID ?? targetID)
+        var revState = mainTabRevisions[canonical] ?? MainTabRevisionState(currentRev: 1, url: snapshot?.url ?? "")
+        revState.indexedElements = elements
+        mainTabRevisions[canonical] = revState
+    }
+
+    private func lookupIndexedElement(nodeID: UInt32, targetID: String) -> IndexedAxElementRef? {
+        let snapshot = resolveTargetSnapshot(for: targetID)
+        if targetID == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel {
+            return sidePanelIndexedElements[nodeID]
+        }
+        let canonical = canonicalMainTabKey(for: snapshot?.targetID ?? targetID)
+        return mainTabRevisions[canonical]?.indexedElements[nodeID]
+    }
+
+    private func dispatchLiveCdpActionAsync(
+        for request: ActionRequest,
+        visualPoint: CGPoint?,
+        timeoutSeconds: TimeInterval
+    ) async {
+        let perCallTimeout = max(0.4, min(timeoutSeconds, 3.0))
+        let indexedRef = request.nodeId.flatMap { lookupIndexedElement(nodeID: $0, targetID: request.targetId) }
+        let shouldResolveLiveDom = (request.nodeId != nil)
+            && (indexedRef != nil || prism_cef_runtime_backend_kind() == .liveCef)
+
+        switch request.action {
+        case .click:
+            var resolvedPoint = visualPoint
+            if resolvedPoint == nil, shouldResolveLiveDom, let nodeID = request.nodeId {
+                let target = await performDomElementOperationAsync(
+                    targetID: request.targetId,
+                    nodeID: nodeID,
+                    indexedRef: indexedRef,
+                    operation: "prepareClick",
+                    value: nil,
+                    timeoutSeconds: perCallTimeout
+                )
+                if target.found {
+                    if target.width > 0 && target.height > 0 {
+                        resolvedPoint = CGPoint(x: target.centerX, y: target.centerY)
+                    } else if target.handledDirectDom {
+                        return
+                    }
+                }
+            }
+            let point = resolvedPoint ?? CGPoint(x: 160, y: 120)
+            _ = try? dispatchMouseEvent(
+                targetID: request.targetId,
+                type: .mouseMoved,
+                x: Double(point.x),
+                y: Double(point.y),
+                button: .none,
+                clickCount: 0
+            )
+            _ = try? dispatchMouseEvent(
+                targetID: request.targetId,
+                type: .mousePressed,
+                x: Double(point.x),
+                y: Double(point.y),
+                button: .left,
+                clickCount: 1
+            )
+            _ = try? dispatchMouseEvent(
+                targetID: request.targetId,
+                type: .mouseReleased,
+                x: Double(point.x),
+                y: Double(point.y),
+                button: .left,
+                clickCount: 1
+            )
+
+        case .type:
+            if shouldResolveLiveDom, let nodeID = request.nodeId {
+                let target = await performDomElementOperationAsync(
+                    targetID: request.targetId,
+                    nodeID: nodeID,
+                    indexedRef: indexedRef,
+                    operation: "focusForType",
+                    value: nil,
+                    timeoutSeconds: perCallTimeout
+                )
+                if target.found && target.width > 0 && target.height > 0 {
+                    _ = try? dispatchMouseEvent(
+                        targetID: request.targetId,
+                        type: .mousePressed,
+                        x: target.centerX,
+                        y: target.centerY,
+                        button: .left,
+                        clickCount: 1
+                    )
+                    _ = try? dispatchMouseEvent(
+                        targetID: request.targetId,
+                        type: .mouseReleased,
+                        x: target.centerX,
+                        y: target.centerY,
+                        button: .left,
+                        clickCount: 1
+                    )
+                }
+            }
+            if let text = request.value {
+                let insertRecord = try? await dispatchCdp(
+                    targetID: request.targetId,
+                    method: "Input.insertText",
+                    paramsJSON: Self.encodeJSON(["text": text]),
+                    timeoutSeconds: perCallTimeout
+                )
+                if insertRecord?.response?.ok == false,
+                   shouldResolveLiveDom,
+                   let nodeID = request.nodeId
+                {
+                    _ = await performDomElementOperationAsync(
+                        targetID: request.targetId,
+                        nodeID: nodeID,
+                        indexedRef: indexedRef,
+                        operation: "fallbackSetValue",
+                        value: text,
+                        timeoutSeconds: perCallTimeout
+                    )
+                }
+            }
+
+        case .select:
+            guard let desired = request.value else { return }
+            if let nodeID = request.nodeId {
+                let target = await performDomElementOperationAsync(
+                    targetID: request.targetId,
+                    nodeID: nodeID,
+                    indexedRef: indexedRef,
+                    operation: "selectOption",
+                    value: desired,
+                    timeoutSeconds: perCallTimeout
+                )
+                if !target.handledDirectDom, target.found, target.width > 0, target.height > 0 {
+                    _ = try? dispatchMouseEvent(
+                        targetID: request.targetId,
+                        type: .mousePressed,
+                        x: target.centerX,
+                        y: target.centerY,
+                        button: .left,
+                        clickCount: 1
+                    )
+                    _ = try? dispatchMouseEvent(
+                        targetID: request.targetId,
+                        type: .mouseReleased,
+                        x: target.centerX,
+                        y: target.centerY,
+                        button: .left,
+                        clickCount: 1
+                    )
+                }
+            }
+
+        case .pressKey:
+            if shouldResolveLiveDom, let nodeID = request.nodeId {
+                _ = await performDomElementOperationAsync(
+                    targetID: request.targetId,
+                    nodeID: nodeID,
+                    indexedRef: indexedRef,
+                    operation: "focusOnly",
+                    value: nil,
+                    timeoutSeconds: perCallTimeout
+                )
+            }
+            let keySpec = request.value ?? "Enter"
+            _ = try? dispatchKeyEvent(targetID: request.targetId, keySpec: keySpec)
+
+        case .scroll:
+            let (deltaX, deltaY, scrollEdge) = Self.parseScrollDirective(request.value)
+            if let scrollEdge, prism_cef_runtime_backend_kind() == .liveCef {
+                let js = scrollEdge == "top"
+                    ? "window.scrollTo({top:0,behavior:'instant'})"
+                    : "window.scrollTo({top:document.documentElement.scrollHeight||document.body.scrollHeight||99999,behavior:'instant'})"
+                _ = try? await dispatchCdp(
+                    targetID: request.targetId,
+                    method: "Runtime.evaluate",
+                    paramsJSON: Self.encodeJSON(["expression": js, "returnByValue": true]),
+                    timeoutSeconds: perCallTimeout
+                )
+                return
+            }
+            var point = visualPoint ?? CGPoint(x: 160, y: 120)
+            if visualPoint == nil, shouldResolveLiveDom, let nodeID = request.nodeId {
+                let target = await performDomElementOperationAsync(
+                    targetID: request.targetId,
+                    nodeID: nodeID,
+                    indexedRef: indexedRef,
+                    operation: "prepareClick",
+                    value: nil,
+                    timeoutSeconds: perCallTimeout
+                )
+                if target.found && target.width > 0 && target.height > 0 {
+                    point = CGPoint(x: target.centerX, y: target.centerY)
+                }
+            }
+            _ = try? dispatchMouseEvent(
+                targetID: request.targetId,
+                type: .mouseWheel,
+                x: Double(point.x),
+                y: Double(point.y),
+                button: .none,
+                clickCount: 0,
+                deltaX: deltaX,
+                deltaY: deltaY
+            )
+
+        case .navigate:
+            if let rawURL = request.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawURL.isEmpty
+            {
+                _ = hostProvider?.navigateTarget(targetID: request.targetId, url: rawURL)
+            }
+        }
+    }
+
+    private func performDomElementOperationAsync(
+        targetID: String,
+        nodeID: UInt32,
+        indexedRef: IndexedAxElementRef?,
+        operation: String,
+        value: String?,
+        timeoutSeconds: TimeInterval
+    ) async -> ResolvedDomTarget {
+        // Path A: Resolve via exact Chromium `backendDOMNodeId` -> `DOM.resolveNode` + `Runtime.callFunctionOn`.
+        if let backendNodeID = indexedRef?.backendDOMNodeId {
+            if let resolveRecord = try? await dispatchCdp(
+                targetID: targetID,
+                method: "DOM.resolveNode",
+                paramsJSON: Self.encodeJSON(["backendNodeId": backendNodeID]),
+                timeoutSeconds: timeoutSeconds
+            ),
+               let resolveResp = resolveRecord.response,
+               resolveResp.ok,
+               let payload = resolveResp.payloadJSON,
+               let objectID = Self.extractResolvedObjectID(fromCdpPayload: payload)
+            {
+                let argPayload: [String: Any] = [
+                    "op": operation,
+                    "value": value ?? "",
+                ]
+                let callParams: [String: Any] = [
+                    "objectId": objectID,
+                    "functionDeclaration": Self.domElementOperationFunctionJS,
+                    "arguments": [["value": Self.encodeJSON(argPayload)]],
+                    "returnByValue": true,
+                ]
+                if let callRecord = try? await dispatchCdp(
+                    targetID: targetID,
+                    method: "Runtime.callFunctionOn",
+                    paramsJSON: Self.encodeJSON(callParams),
+                    timeoutSeconds: timeoutSeconds
+                ),
+                   let callResp = callRecord.response,
+                   callResp.ok,
+                   let callPayload = callResp.payloadJSON,
+                   let parsed = Self.parseDomOperationResult(fromCdpPayload: callPayload, objectID: objectID),
+                   parsed.found
+                {
+                    return parsed
+                }
+            }
+        }
+
+        // Path B: Resolve via non-invasive `window.__prismNodeMap` with controlled role+name fallback.
+        var evalPayload: [String: Any] = [
+            "nodeId": Int(indexedRef?.domMapIndex ?? Int(nodeID)),
+            "op": operation,
+            "value": value ?? "",
+        ]
+        if let ref = indexedRef {
+            evalPayload["role"] = ref.role
+            evalPayload["name"] = ref.name
+        }
+        let safeArgJSON = Self.encodeJSON(evalPayload)
+        let expression = "(\(Self.domLookupAndOperateJS))(\(safeArgJSON))"
+        if let evalRecord = try? await dispatchCdp(
+            targetID: targetID,
+            method: "Runtime.evaluate",
+            paramsJSON: Self.encodeJSON([
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": false,
+            ]),
+            timeoutSeconds: timeoutSeconds
+        ),
+           let evalResp = evalRecord.response,
+           evalResp.ok,
+           let evalJSON = evalResp.payloadJSON,
+           let parsed = Self.parseDomOperationResult(fromCdpPayload: evalJSON, objectID: nil)
+        {
+            return parsed
+        }
+
+        return ResolvedDomTarget(found: false, centerX: 0, centerY: 0, width: 0, height: 0, objectID: nil, handledDirectDom: false)
+    }
+
+    private static let domElementOperationFunctionJS: String = """
+    function(argJson){
+      try{
+        var cfg=(typeof argJson==='string')?JSON.parse(argJson):(argJson||{});
+        var el=this;
+        if(!el||el.nodeType!==1){return JSON.stringify({found:false});}
+        var op=String(cfg.op||'prepareClick');
+        var val=String(cfg.value||'');
+        if(typeof el.scrollIntoView==='function'){
+          el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+        }
+        var rect=el.getBoundingClientRect?el.getBoundingClientRect():{left:0,top:0,width:0,height:0};
+        var cx=rect.left+(rect.width/2);
+        var cy=rect.top+(rect.height/2);
+        var handled=false;
+        var tag=String(el.tagName||'').toLowerCase();
+        if(op==='prepareClick'){
+          if(rect.width<=0||rect.height<=0){
+            if(typeof el.focus==='function'){el.focus();}
+            if(typeof el.click==='function'){el.click();handled=true;}
+          }
+        }else if(op==='focusForType'||op==='focusOnly'){
+          if(typeof el.focus==='function'){el.focus({preventScroll:true});}
+          if(op==='focusForType'&&(tag==='input'||tag==='textarea')&&typeof el.setSelectionRange==='function'){
+            try{var len=String(el.value||'').length;el.setSelectionRange(len,len);}catch(_){}
+          }
+        }else if(op==='fallbackSetValue'){
+          if(typeof el.focus==='function'){el.focus({preventScroll:true});}
+          if(tag==='input'||tag==='textarea'){
+            var proto=(tag==='textarea')?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+            var desc=Object.getOwnPropertyDescriptor(proto,'value');
+            var nextVal=String(el.value||'')+val;
+            if(desc&&desc.set){desc.set.call(el,nextVal);}else{el.value=nextVal;}
+            el.dispatchEvent(new Event('input',{bubbles:true}));
+            el.dispatchEvent(new Event('change',{bubbles:true}));
+            handled=true;
+          }else if(el.isContentEditable){
+            el.textContent=String(el.textContent||'')+val;
+            el.dispatchEvent(new Event('input',{bubbles:true}));
+            handled=true;
+          }
+        }else if(op==='selectOption'){
+          if(tag==='select'&&el.options){
+            var targetLower=val.trim().toLowerCase();
+            var matchedIndex=-1;
+            for(var i=0;i<el.options.length;i++){
+              var opt=el.options[i];
+              var ov=String(opt.value||'').trim();
+              var ot=String(opt.textContent||opt.label||'').trim();
+              if(ov===val||ot===val){matchedIndex=i;break;}
+              if(matchedIndex<0&&(ov.toLowerCase()===targetLower||ot.toLowerCase()===targetLower)){matchedIndex=i;}
+            }
+            if(matchedIndex<0){
+              for(var j=0;j<el.options.length;j++){
+                var ot2=String(el.options[j].textContent||'').trim().toLowerCase();
+                if(targetLower&&ot2.indexOf(targetLower)>=0){matchedIndex=j;break;}
+              }
+            }
+            if(matchedIndex>=0){
+              el.selectedIndex=matchedIndex;
+              el.value=el.options[matchedIndex].value;
+              el.dispatchEvent(new Event('input',{bubbles:true}));
+              el.dispatchEvent(new Event('change',{bubbles:true}));
+              handled=true;
+            }
+          }else{
+            if(typeof el.click==='function'){el.click();}
+            var opts=document.querySelectorAll('[role="option"],[role="menuitem"]');
+            var lowerWant=val.trim().toLowerCase();
+            for(var k=0;k<opts.length;k++){
+              var candidate=opts[k];
+              var txt=String(candidate.innerText||candidate.textContent||'').trim().toLowerCase();
+              if(txt===lowerWant||(lowerWant&&txt.indexOf(lowerWant)>=0)){
+                if(typeof candidate.click==='function'){candidate.click();handled=true;break;}
+              }
+            }
+          }
+        }
+        return JSON.stringify({found:true,x:cx,y:cy,width:rect.width,height:rect.height,handled:handled});
+      }catch(e){
+        return JSON.stringify({found:false,error:String(e)});
+      }
+    }
+    """
+
+    private static var domLookupAndOperateJS: String {
+        """
+        function(cfg){
+          try{
+            var map=window.__prismNodeMap;
+            var el=(map&&cfg.nodeId!=null)?map[cfg.nodeId]:null;
+            if(el&&!el.isConnected){el=null;}
+            if(!el&&cfg.name){
+              var wantName=String(cfg.name).trim().toLowerCase();
+              var wantRole=String(cfg.role||'').trim().toLowerCase();
+              var pool=document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="combobox"],[role="textbox"],[role="tab"],[role="menuitem"],[contenteditable="true"]');
+              for(var i=0;i<pool.length;i++){
+                var cand=pool[i];
+                if(cand.hidden||cand.getAttribute('aria-hidden')==='true'){continue;}
+                var st=window.getComputedStyle?window.getComputedStyle(cand):null;
+                if(st&&(st.display==='none'||st.visibility==='hidden')){continue;}
+                var label=String(cand.getAttribute('aria-label')||cand.getAttribute('placeholder')||cand.innerText||cand.textContent||cand.getAttribute('title')||cand.getAttribute('name')||'').replace(/\\s+/g,' ').trim().toLowerCase();
+                if(label!==wantName){continue;}
+                if(wantRole){
+                  var cTag=cand.tagName.toLowerCase();
+                  var cRole=String(cand.getAttribute('role')||'').toLowerCase();
+                  if(wantRole==='link'&&cTag!=='a'&&cRole!=='link'){continue;}
+                  if(wantRole==='combobox'&&cTag!=='select'&&cRole!=='combobox'){continue;}
+                  if((wantRole==='textbox'||wantRole==='searchbox')&&cTag!=='input'&&cTag!=='textarea'&&!cand.isContentEditable&&cRole!=='textbox'){continue;}
+                }
+                el=cand;
+                break;
+              }
+            }
+            if(!el){return JSON.stringify({found:false});}
+            var operate=\(domElementOperationFunctionJS);
+            return operate.call(el,cfg);
+          }catch(e){
+            return JSON.stringify({found:false,error:String(e)});
+          }
+        }
+        """
+    }
+
+    private static func extractResolvedObjectID(fromCdpPayload payload: String) -> String? {
+        guard let data = payload.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        if let object = root["object"] as? [String: Any],
+           let objectID = object["objectId"] as? String,
+           !objectID.isEmpty
+        {
+            return objectID
+        }
+        if let result = root["result"] as? [String: Any],
+           let object = result["object"] as? [String: Any],
+           let objectID = object["objectId"] as? String,
+           !objectID.isEmpty
+        {
+            return objectID
+        }
+        return nil
+    }
+
+    private static func parseDomOperationResult(fromCdpPayload payload: String, objectID: String?) -> ResolvedDomTarget? {
+        guard let raw = extractRuntimeEvaluateStringValue(fromCdpPayload: payload),
+              let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        let found = (dict["found"] as? Bool) ?? false
+        let x = (dict["x"] as? NSNumber)?.doubleValue ?? 0
+        let y = (dict["y"] as? NSNumber)?.doubleValue ?? 0
+        let width = (dict["width"] as? NSNumber)?.doubleValue ?? 0
+        let height = (dict["height"] as? NSNumber)?.doubleValue ?? 0
+        let handled = (dict["handled"] as? Bool) ?? false
+        return ResolvedDomTarget(
+            found: found,
+            centerX: x,
+            centerY: y,
+            width: width,
+            height: height,
+            objectID: objectID,
+            handledDirectDom: handled
+        )
+    }
+
+    private static func parseScrollDirective(_ rawValue: String?) -> (deltaX: Double, deltaY: Double, edge: String?) {
+        let trimmed = (rawValue ?? "down").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed == "top" || trimmed == "bottom" {
+            return (0, 0, trimmed)
+        }
+        let parts = trimmed.split(separator: ":", maxSplits: 1).map(String.init)
+        let dir = parts.first ?? "down"
+        let customMagnitude = parts.count > 1 ? Double(parts[1]) : nil
+        let magnitude = max(40.0, min(customMagnitude ?? 240.0, 5000.0))
+        switch dir {
+        case "up":
+            return (0, -magnitude, nil)
+        case "left":
+            return (-magnitude, 0, nil)
+        case "right":
+            return (magnitude, 0, nil)
+        default:
+            return (0, magnitude, nil)
+        }
+    }
 
     private func dispatchOptionalCdpInput(for request: ActionRequest, visualPoint: CGPoint?) {
         let point = visualPoint ?? CGPoint(x: 160, y: 120)
@@ -2182,7 +3016,7 @@ public final class DualTargetCdpBridge {
                 _ = try? insertText(targetID: request.targetId, text: text)
             }
         case .scroll:
-            let deltaY: Double = (request.value?.lowercased().contains("up") == true) ? -240.0 : 240.0
+            let (deltaX, deltaY, _) = Self.parseScrollDirective(request.value)
             _ = try? dispatchMouseEvent(
                 targetID: request.targetId,
                 type: .mouseWheel,
@@ -2190,7 +3024,7 @@ public final class DualTargetCdpBridge {
                 y: Double(point.y),
                 button: .none,
                 clickCount: 0,
-                deltaX: 0,
+                deltaX: deltaX,
                 deltaY: deltaY
             )
         case .navigate:
@@ -2199,7 +3033,9 @@ public final class DualTargetCdpBridge {
             {
                 _ = hostProvider?.navigateTarget(targetID: request.targetId, url: rawURL)
             }
-        case .select, .pressKey:
+        case .pressKey:
+            _ = try? dispatchKeyEvent(targetID: request.targetId, keySpec: request.value ?? "Enter")
+        case .select:
             break
         }
     }
@@ -2267,8 +3103,10 @@ public final class DualTargetCdpBridge {
         let key = canonicalMainTabKey(for: targetID)
         var revState = mainTabRevisions[key] ?? MainTabRevisionState(currentRev: rev, url: url)
         revState.currentRev = max(revState.currentRev, rev)
-        if !url.isEmpty {
+        if !url.isEmpty && revState.url != url {
             revState.url = url
+            revState.snapshotsByRev.removeAll()
+            revState.indexedElements.removeAll()
         }
         mainTabRevisions[key] = revState
     }
@@ -2298,23 +3136,30 @@ public final class DualTargetCdpBridge {
     }
 
     private static func extractReadableContent(fromCdpPayload payload: String, mode: ReadMode) -> String? {
+        extractReadableContentWithIndex(fromCdpPayload: payload, mode: mode)?.content
+    }
+
+    private static func extractReadableContentWithIndex(
+        fromCdpPayload payload: String,
+        mode: ReadMode
+    ) -> (content: String, elements: [UInt32: IndexedAxElementRef])? {
         guard let data = payload.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
-            return payload
+            return (payload, [:])
         }
 
         if mode == .reader {
             if let markdown = object["markdown"] as? String, !markdown.isEmpty {
-                return markdown
+                return (markdown, [:])
             }
             if let text = object["text"] as? String, !text.isEmpty {
-                return text
+                return (text, [:])
             }
             if let strings = object["strings"] as? [String], !strings.isEmpty {
                 let nonEmpty = strings.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 if !nonEmpty.isEmpty {
-                    return nonEmpty.joined(separator: "\n")
+                    return (nonEmpty.joined(separator: "\n"), [:])
                 }
             }
             return nil
@@ -2323,6 +3168,7 @@ public final class DualTargetCdpBridge {
         if let nodes = object["nodes"] as? [[String: Any]], !nodes.isEmpty {
             var formatted: [String] = []
             formatted.reserveCapacity(min(nodes.count, 256))
+            var indexed: [UInt32: IndexedAxElementRef] = [:]
             var seenLines = Set<String>()
             var seq = 1
             for node in nodes {
@@ -2355,6 +3201,16 @@ public final class DualTargetCdpBridge {
                 guard !name.isEmpty || !value.isEmpty else { continue }
                 let dedupeKey = "\(lowerRole)|\(name)|\(value)"
                 guard seenLines.insert(dedupeKey).inserted else { continue }
+                let backendDOMNodeId = (node["backendDOMNodeId"] as? NSNumber)?.intValue
+                let nodeID = UInt32(seq)
+                indexed[nodeID] = IndexedAxElementRef(
+                    nodeID: nodeID,
+                    backendDOMNodeId: backendDOMNodeId,
+                    domMapIndex: nil,
+                    role: role,
+                    name: name,
+                    value: value.isEmpty ? nil : value
+                )
                 if !value.isEmpty && value != name {
                     formatted.append("[\(seq)] \(role) \"\(name)\" value=\"\(value)\"")
                 } else {
@@ -2366,10 +3222,41 @@ public final class DualTargetCdpBridge {
                 }
             }
             if !formatted.isEmpty {
-                return formatted.joined(separator: "\n")
+                return (formatted.joined(separator: "\n"), indexed)
             }
         }
-        return payload
+        return (payload, [:])
+    }
+
+    private static func extractDomOutlineElementIndex(from outline: String) -> [UInt32: IndexedAxElementRef] {
+        var result: [UInt32: IndexedAxElementRef] = [:]
+        guard let regex = try? NSRegularExpression(pattern: #"^\[(\d+)\]\s+([A-Za-z0-9_\-]+)\s+"((?:\\.|[^"])*)""#) else {
+            return result
+        }
+        for rawLine in outline.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            guard let match = regex.firstMatch(in: line, options: [], range: range),
+                  let idRange = Range(match.range(at: 1), in: line),
+                  let roleRange = Range(match.range(at: 2), in: line),
+                  let nameRange = Range(match.range(at: 3), in: line),
+                  let nodeID = UInt32(line[idRange])
+            else {
+                continue
+            }
+            let role = String(line[roleRange])
+            let name = String(line[nameRange]).replacingOccurrences(of: "\\\"", with: "\"")
+            result[nodeID] = IndexedAxElementRef(
+                nodeID: nodeID,
+                backendDOMNodeId: nil,
+                domMapIndex: Int(nodeID),
+                role: role,
+                name: name,
+                value: nil
+            )
+        }
+        return result
     }
 
     private static func normalizedSnapshotLines(from text: String) -> [String] {
@@ -2578,6 +3465,86 @@ public final class DualTargetCdpBridge {
                 let boundedMs = min(durationMs, 50)
                 if boundedMs > 0 {
                     Thread.sleep(forTimeInterval: Double(boundedMs) / 1000.0)
+                }
+            }
+        }
+
+        return results
+    }
+
+    private func executeStaticallyVerifiedLiveDslAsync(
+        source: String,
+        maxSteps: UInt8,
+        timeoutSeconds: TimeInterval
+    ) async throws -> [ActionResult] {
+        let steps = try Self.parseVerifiedDslSteps(from: source)
+        let policyCeiling = Int(coreService.getSecurityPolicy().maxAgentSteps)
+        let effectiveMaxSteps = max(1, min(Int(maxSteps), policyCeiling))
+
+        var currentTarget = DualTargetConstants.activeTabTargetID
+        var currentRev: UInt64?
+        var results: [ActionResult] = []
+        var executedStepCount = 0
+
+        for step in steps {
+            switch step {
+            case .useTarget(let targetRef):
+                guard let snapshot = resolveTargetSnapshot(for: targetRef) else {
+                    throw PrismError.TargetNotFound(message: "Live target \(targetRef) not found")
+                }
+                currentTarget = (targetRef == DualTargetConstants.sidePanelTargetID)
+                    ? DualTargetConstants.sidePanelTargetID
+                    : snapshot.targetID
+                currentRev = latestAxTreeRev(for: currentTarget) ?? 1
+
+            case .read(let mode):
+                executedStepCount += 1
+                if executedStepCount > effectiveMaxSteps {
+                    throw PrismError.StepBudgetExceeded(message: "DSL step budget exceeded (\(effectiveMaxSteps))")
+                }
+                let response = try await readPageAsync(
+                    targetID: currentTarget,
+                    mode: mode,
+                    deltaSinceRev: nil,
+                    maxTokens: 2048,
+                    timeoutSeconds: timeoutSeconds
+                )
+                currentRev = response.axtreeRev
+
+            case .act(let kind, let nodeID, let value):
+                executedStepCount += 1
+                if executedStepCount > effectiveMaxSteps {
+                    throw PrismError.StepBudgetExceeded(message: "DSL step budget exceeded (\(effectiveMaxSteps))")
+                }
+                guard let snapshot = resolveTargetSnapshot(for: currentTarget) else {
+                    throw PrismError.TargetNotFound(message: "Live target \(currentTarget) not found")
+                }
+                let resolvedTargetID = (currentTarget == DualTargetConstants.sidePanelTargetID)
+                    ? DualTargetConstants.sidePanelTargetID
+                    : snapshot.targetID
+                let rev = currentRev ?? latestAxTreeRev(for: resolvedTargetID) ?? 1
+                let result = try await executeActionAsync(
+                    ActionRequest(
+                        targetId: resolvedTargetID,
+                        axtreeRev: rev,
+                        action: kind,
+                        nodeId: nodeID,
+                        value: value,
+                        sourceOrigin: nil
+                    ),
+                    timeoutSeconds: timeoutSeconds
+                )
+                currentRev = result.newAxtreeRev
+                results.append(result)
+
+            case .waitMs(let durationMs):
+                executedStepCount += 1
+                if executedStepCount > effectiveMaxSteps {
+                    throw PrismError.StepBudgetExceeded(message: "DSL step budget exceeded (\(effectiveMaxSteps))")
+                }
+                let boundedMs = min(durationMs, 100)
+                if boundedMs > 0 {
+                    try? await Task.sleep(nanoseconds: boundedMs * 1_000_000)
                 }
             }
         }

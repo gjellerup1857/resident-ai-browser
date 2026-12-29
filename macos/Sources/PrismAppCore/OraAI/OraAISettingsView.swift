@@ -18,6 +18,10 @@ public struct OraAISettingsView: View {
     public var onOpenAIEnginesSettings: (() -> Void)?
     public var onOpenPrivacySecuritySettings: (() -> Void)?
     public var onConversationsCleared: (() -> Void)?
+    public var isGlobalZeroAIEnabled: Bool
+    public var isSecurityTestBypassActive: Bool
+    public var onToggleZeroAIProtection: ((Bool) async -> Bool)?
+    public var onRestoreAllSecurityDefenses: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -57,16 +61,24 @@ public struct OraAISettingsView: View {
         configStore: OraAIConfigStore = .shared,
         mcpManager: OraMcpClientManager = .shared,
         client: OraAIClient = OraAIClient(),
+        isGlobalZeroAIEnabled: Bool = true,
+        isSecurityTestBypassActive: Bool = false,
         onOpenAIEnginesSettings: (() -> Void)? = nil,
         onOpenPrivacySecuritySettings: (() -> Void)? = nil,
-        onConversationsCleared: (() -> Void)? = nil
+        onConversationsCleared: (() -> Void)? = nil,
+        onToggleZeroAIProtection: ((Bool) async -> Bool)? = nil,
+        onRestoreAllSecurityDefenses: (() -> Void)? = nil
     ) {
         self.configStore = configStore
         self.mcpManager = mcpManager
         self.client = client
+        self.isGlobalZeroAIEnabled = isGlobalZeroAIEnabled
+        self.isSecurityTestBypassActive = isSecurityTestBypassActive
         self.onOpenAIEnginesSettings = onOpenAIEnginesSettings
         self.onOpenPrivacySecuritySettings = onOpenPrivacySecuritySettings
         self.onConversationsCleared = onConversationsCleared
+        self.onToggleZeroAIProtection = onToggleZeroAIProtection
+        self.onRestoreAllSecurityDefenses = onRestoreAllSecurityDefenses
     }
 
     private var theme: OraAITheme {
@@ -75,6 +87,42 @@ public struct OraAISettingsView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if isSecurityTestBypassActive {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.orange)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("GUARD RELAXED — 安全測試模式生效中（雙 Zero-AI 已關閉）")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(theme.primaryText)
+                        Text("已暫時解除高風險確認、跨源污點與遠端 MCP 攔截（保留 Esc 急停與本機稽核日誌）；重新開啟此開關或任一 Zero-AI 開關即可自動加回所有安全防線。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if let onRestoreAllSecurityDefenses {
+                        OraAISettingsOutlineButton(
+                            title: "立即恢復全部防線",
+                            theme: theme,
+                            action: onRestoreAllSecurityDefenses
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(Color.orange.opacity(0.11))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.orange.opacity(0.32), lineWidth: 1)
+                )
+            }
+
             if let error = errorBannerMessage {
                 OraAISettingsErrorBanner(message: error, theme: theme) {
                     errorBannerMessage = nil
@@ -306,7 +354,7 @@ public struct OraAISettingsView: View {
 
                 OraAISettingsRow(
                     title: "Ora AI 側邊欄敏感網域保護（Zero-AI）",
-                    subtitle: "僅套用於右側 Ora AI 對話；若要調整 ChatGPT／遠端 MCP 全域 Zero-AI 防護，請前往「隱私權和安全性」以 Touch ID 套用",
+                    subtitle: "與「隱私權和安全性」的 Zero-AI 開關同時關閉時，經 Touch ID 驗證將自動解除所有可放寬安全防線供安全測試；重新開啟任一 Zero-AI 開關即可自動加回全部防線",
                     theme: theme
                 ) {
                     HStack(spacing: 10) {
@@ -322,7 +370,20 @@ public struct OraAISettingsView: View {
                             "",
                             isOn: Binding(
                                 get: { configStore.settings.respectZeroAIDomains },
-                                set: { configStore.setRespectZeroAIDomains($0) }
+                                set: { newValue in
+                                    if let handler = onToggleZeroAIProtection {
+                                        Task { @MainActor in
+                                            let ok = await handler(newValue)
+                                            if !ok && !newValue {
+                                                errorBannerMessage = "未通過 Touch ID / 系統密碼驗證，已維持安全防線開啟。"
+                                            } else {
+                                                errorBannerMessage = nil
+                                            }
+                                        }
+                                    } else {
+                                        configStore.setRespectZeroAIDomains(newValue)
+                                    }
+                                }
                             )
                         )
                         .labelsHidden()

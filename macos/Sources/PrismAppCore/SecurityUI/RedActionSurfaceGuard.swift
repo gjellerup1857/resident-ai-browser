@@ -248,12 +248,20 @@ public final class RedActionSurfaceGuard: Sendable {
 
     // MARK: - Append-Only Local Security Audit Log (AGENTS.md §3.2 #3)
 
-    private func appendExpertAutoApproveAuditEntry(
+    /// Appends a sanitized JSONL security audit record to `<dataDirectoryPath>/security_audit.jsonl`
+    /// with `O_APPEND` and `0600` permissions (never records raw passwords, card numbers, or tokens).
+    public static func appendAuditEntry(
+        dataDirectoryPath: String,
+        eventType: String = "expert_auto_approved",
+        source: String = "surface_guard",
         targetDomain: String,
         actionSummary: String,
+        tier: String = "Red",
+        decision: String = "expert_auto_approved",
+        policyMode: String = "ExpertAutoApprove",
         isCrossOriginTaint: Bool
     ) throws {
-        let trimmedDir = coreService.dataDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDir = dataDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedDir.isEmpty && trimmedDir != ":memory:" else {
             return
         }
@@ -267,13 +275,13 @@ public final class RedActionSurfaceGuard: Sendable {
         let payload: [String: Any] = [
             "timestamp": timestamp,
             "timestamp_unix_ms": unixMs,
-            "event_type": "expert_auto_approved",
-            "source": "surface_guard",
+            "event_type": eventType,
+            "source": source,
             "target_domain": targetDomain,
             "action_summary": actionSummary,
-            "tier": "Red",
-            "decision": "expert_auto_approved",
-            "policy_mode": "ExpertAutoApprove",
+            "tier": tier,
+            "decision": decision,
+            "policy_mode": policyMode,
             "is_cross_origin_taint": isCrossOriginTaint,
         ]
 
@@ -340,6 +348,24 @@ public final class RedActionSurfaceGuard: Sendable {
                 }
             }
         }
+    }
+
+    private func appendExpertAutoApproveAuditEntry(
+        targetDomain: String,
+        actionSummary: String,
+        isCrossOriginTaint: Bool
+    ) throws {
+        try Self.appendAuditEntry(
+            dataDirectoryPath: coreService.dataDirectoryPath,
+            eventType: "expert_auto_approved",
+            source: "surface_guard",
+            targetDomain: targetDomain,
+            actionSummary: actionSummary,
+            tier: "Red",
+            decision: "expert_auto_approved",
+            policyMode: "ExpertAutoApprove",
+            isCrossOriginTaint: isCrossOriginTaint
+        )
     }
 
     // MARK: - Anti-Obfuscation Helpers (aligned 1:1 with `crates/prism-guard/src/guard.rs`)

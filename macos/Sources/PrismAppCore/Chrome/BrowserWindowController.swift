@@ -243,6 +243,7 @@ public final class BrowserWindowController: NSWindowController,
     private let preferencesStore: UserDefaults?
     private let keychainStore: PrismKeychainStore
     private let authGate: LocalAuthGate
+    public let oraAIConfigStore: OraAIConfigStore
     private var _settingsViewModel: SettingsViewModel?
     private var settingsHostingView: NSHostingView<SettingsView>?
     private var newTabHostingView: NSHostingView<BraveNewTabView>?
@@ -306,7 +307,8 @@ public final class BrowserWindowController: NSWindowController,
             keychainStore: keychainStore,
             authGate: authGate,
             preferencesStore: preferencesStore,
-            notificationCenter: notificationCenter
+            notificationCenter: notificationCenter,
+            oraAIConfigStore: oraAIConfigStore
         )
         bindSettingsViewModelCallbacks(created)
         _settingsViewModel = created
@@ -396,6 +398,19 @@ public final class BrowserWindowController: NSWindowController,
             effectivePrefs = nil
         }
         self.preferencesStore = effectivePrefs
+        if let injectedVM = settingsViewModel {
+            self.oraAIConfigStore = injectedVM.oraAIConfigStore
+        } else if effectivePrefs === UserDefaults.standard
+                    && coreService.dataDirectoryPath != ":memory:"
+                    && !coreService.dataDirectoryPath.isEmpty
+        {
+            self.oraAIConfigStore = OraAIConfigStore.shared
+        } else {
+            self.oraAIConfigStore = OraAIConfigStore(
+                keychainStore: keychainStore,
+                userDefaults: effectivePrefs
+            )
+        }
         let browserPrefs = BrowserPreferencesStore(userDefaults: effectivePrefs)
 
         let windowTypographyScale: BrowserInterfaceTypographyScale = (effectivePrefs === UserDefaults.standard)
@@ -2109,12 +2124,7 @@ public final class BrowserWindowController: NSWindowController,
             return existing
         }
 
-        let configStore: OraAIConfigStore
-        if preferencesStore == nil && (coreService.dataDirectoryPath == ":memory:" || coreService.dataDirectoryPath.isEmpty) {
-            configStore = OraAIConfigStore(keychainStore: keychainStore, userDefaults: nil)
-        } else {
-            configStore = OraAIConfigStore.shared
-        }
+        let configStore = self.oraAIConfigStore
 
         let created = OraAISidebarHostingView.makeSidebarView(
             configStore: configStore,
@@ -2138,14 +2148,17 @@ public final class BrowserWindowController: NSWindowController,
                     return nil
                 }
                 let enforceZeroAI = configStore.settings.respectZeroAIDomains
-                if enforceZeroAI && OraAIZeroAIDomainGuard().isBlocked(
-                    url: trimmedURL,
-                    policy: self.coreService.getSecurityPolicy()
-                ) {
+                let activePolicy = self.coreService.getSecurityPolicy()
+                if (enforceZeroAI || activePolicy.zeroAiDomainsEnabled)
+                    && OraAIZeroAIDomainGuard().isBlocked(
+                        url: trimmedURL,
+                        policy: activePolicy
+                    )
+                {
                     return nil
                 }
                 do {
-                    let response = try self.dualTargetCdpBridge.readPage(
+                    let response = try await self.dualTargetCdpBridge.readPageAsync(
                         targetID: DualTargetConstants.activeTabTargetID,
                         mode: .reader,
                         maxTokens: 4096
@@ -2156,7 +2169,7 @@ public final class BrowserWindowController: NSWindowController,
                         markdownExcerpt: response.content
                     )
                 } catch let prismError as PrismError {
-                    if case .ZeroAiDomain = prismError, enforceZeroAI {
+                    if case .ZeroAiDomain = prismError {
                         return nil
                     }
                     return OraAIPageContext(url: trimmedURL, title: tab.title, markdownExcerpt: tab.title)
@@ -2587,6 +2600,7 @@ public final class BrowserWindowController: NSWindowController,
                     preferencesStore: preferencesStore,
                     profileManager: profileManager,
                     extensionManager: extensionManager,
+                    settingsViewModel: vm,
                     onOpenURL: { [weak self] url in
                         self?.tabManager.createTab(url: url, select: true)
                     },
@@ -2878,7 +2892,12 @@ public final class BrowserWindowController: NSWindowController,
 
     /// Synchronizes the orange-red `GUARD RELAXED` toolbar badge directly against Rust `PrismCoreService`.
     public func refreshGuardRelaxedBadge(animated: Bool = true) {
-        let relaxed = coreService.isGuardRelaxed()
+        let wasBadgeVisible = toolbarView.isGuardRelaxedBadgeVisible
+        let policy = coreService.getSecurityPolicy()
+        let relaxed = policy.isGuardRelaxed
+        if wasBadgeVisible && !relaxed && policy.zeroAiDomainsEnabled && !oraAIConfigStore.settings.respectZeroAIDomains {
+            oraAIConfigStore.setRespectZeroAIDomains(true)
+        }
         toolbarView.setGuardRelaxedVisible(relaxed, animated: animated)
     }
 
@@ -3451,7 +3470,7 @@ public final class BrowserWindowController: NSWindowController,
         return false
     }
 
-    private func syncToolbarWithActiveTab() {
+    private func syncToolbarWithActiveTab(forceSyncAddressField: Bool = false) {
         guard let active = tabManager.activeTab else {
             toolbarView.updateNavigationState(
                 url: "",
@@ -3459,7 +3478,8 @@ public final class BrowserWindowController: NSWindowController,
                 canGoForward: false,
                 isLoading: false,
                 blockedCount: 0,
-                shieldMode: .standard
+                shieldMode: .standard,
+                forceSyncAddressField: forceSyncAddressField
             )
             toolbarView.setCurrentPageBookmarked(false)
             return
@@ -3471,7 +3491,8 @@ public final class BrowserWindowController: NSWindowController,
             canGoForward: active.canGoForward,
             isLoading: active.isLoading,
             blockedCount: active.blockedCount,
-            shieldMode: active.shieldMode
+            shieldMode: active.shieldMode,
+            forceSyncAddressField: forceSyncAddressField
         )
         toolbarView.setCurrentPageBookmarked(isURLBookmarked(active.url))
 
@@ -4007,7 +4028,7 @@ public final class BrowserWindowController: NSWindowController,
         syncActiveTabInternalPage()
         applyEffectiveBookmarksBarVisibility(animated: false)
         tabStripView.syncTabs(manager.stripSnapshots(), animated: true)
-        syncToolbarWithActiveTab()
+        syncToolbarWithActiveTab(forceSyncAddressField: true)
         refreshOverflowMenuStateIfShown()
     }
 
@@ -4249,14 +4270,17 @@ public final class BrowserWindowController: NSWindowController,
     // MARK: - UnifiedToolbarViewDelegate
 
     public func toolbarDidRequestBack(_ toolbar: UnifiedToolbarView) {
+        toolbar.commitOrEndAddressEditing()
         tabManager.goBackActiveTab()
     }
 
     public func toolbarDidRequestForward(_ toolbar: UnifiedToolbarView) {
+        toolbar.commitOrEndAddressEditing()
         tabManager.goForwardActiveTab()
     }
 
     public func toolbarDidRequestReload(_ toolbar: UnifiedToolbarView) {
+        toolbar.commitOrEndAddressEditing()
         tabManager.reloadActiveTab()
     }
 
@@ -4275,6 +4299,7 @@ public final class BrowserWindowController: NSWindowController,
                 ? AddressBarInputResolver.defaultHomeURL
                 : AddressBarInputResolver.resolve(trimmed, extendedSearchEngine: tabManager.defaultExtendedSearchEngine)
         }
+        toolbar.commitOrEndAddressEditing(syncURL: targetURL)
         tabManager.navigateActiveTab(to: targetURL)
     }
 
@@ -4283,12 +4308,12 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     public func toolbar(_ toolbar: UnifiedToolbarView, didSubmitAddressInput input: String) {
-        toolbar.dismissOmniboxSuggestions()
         var resolved = searchAndOmniboxApplier.resolveNavigationInput(input, isIncognito: isIncognito)
         let httpsDecision = shieldsPolicyApplier.evaluateHttpsUpgrade(for: resolved)
         if httpsDecision.action == .upgrade, let upgraded = httpsDecision.upgradedURL {
             resolved = upgraded
         }
+        toolbar.commitOrEndAddressEditing(syncURL: resolved)
         tabManager.navigateActiveTab(to: resolved)
         if !webContentContainer.isShowingInternalPage {
             webContentContainer.focusActiveTabView()
@@ -4312,11 +4337,12 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     public func toolbar(_ toolbar: UnifiedToolbarView, didSelectOmniboxSuggestion item: OmniboxSuggestionItem) {
-        toolbar.dismissOmniboxSuggestions()
         if item.kind == .openTab, let tabID = item.tabID {
+            toolbar.commitOrEndAddressEditing()
             _ = tabManager.selectTab(id: tabID)
             return
         }
+        toolbar.commitOrEndAddressEditing(syncURL: item.url)
         tabManager.navigateActiveTab(to: item.url)
         if !webContentContainer.isShowingInternalPage {
             webContentContainer.focusActiveTabView()
@@ -5170,7 +5196,11 @@ public final class BrowserWindowController: NSWindowController,
     // MARK: - BookmarksBarViewDelegate
 
     public func bookmarksBarView(_ view: BookmarksBarView, didSelectBookmark bookmark: ImportedBookmark) {
+        toolbarView.commitOrEndAddressEditing(syncURL: bookmark.url)
         tabManager.navigateActiveTab(to: bookmark.url)
+        if !webContentContainer.isShowingInternalPage {
+            webContentContainer.focusActiveTabView()
+        }
     }
 
     public func bookmarksBarViewDidRequestImport(_ view: BookmarksBarView) {
@@ -5357,12 +5387,26 @@ public enum PrismSettingsIntegrationSlots {
         preferencesStore: UserDefaults?,
         profileManager: BrowserProfileManager,
         extensionManager: ChromeExtensionManager,
+        settingsViewModel: SettingsViewModel? = nil,
         onOpenURL: @escaping @MainActor (String) -> Void,
         onOpenSettingsTab: @escaping @MainActor (SettingsTab) -> Void,
         onSwitchProfile: @escaping @MainActor (BrowserProfile) -> Void,
         onOpenGuestWindow: @escaping @MainActor () -> Void
     ) -> Slots {
         let oraAI: () -> AnyView = {
+            if let vm = settingsViewModel {
+                return AnyView(
+                    LiveBoundOraAISettingsView(
+                        viewModel: vm,
+                        onOpenAIEnginesSettings: {
+                            onOpenSettingsTab(.aiEngines)
+                        },
+                        onOpenPrivacySecuritySettings: {
+                            onOpenSettingsTab(.security)
+                        }
+                    )
+                )
+            }
             if preferencesStore == nil {
                 return AnyView(
                     OraAIEmbeddedSettingsView(
@@ -5379,6 +5423,9 @@ public enum PrismSettingsIntegrationSlots {
                     configStore: .shared,
                     onOpenAIEnginesSettings: {
                         onOpenSettingsTab(.aiEngines)
+                    },
+                    onOpenPrivacySecuritySettings: {
+                        onOpenSettingsTab(.security)
                     }
                 )
             )
@@ -5404,6 +5451,32 @@ public enum PrismSettingsIntegrationSlots {
         }
 
         return Slots(oraAI: oraAI, extensions: extensions, profiles: profiles)
+    }
+}
+
+/// Live reactive wrapper keeping embedded `OraAISettingsView` synchronized with `SettingsViewModel`
+/// policy transitions (Dual Zero-AI Security Test Mode banner, Touch ID toggle & auto-restore).
+@MainActor
+private struct LiveBoundOraAISettingsView: View {
+    @ObservedObject var viewModel: SettingsViewModel
+    let onOpenAIEnginesSettings: @MainActor () -> Void
+    let onOpenPrivacySecuritySettings: @MainActor () -> Void
+
+    var body: some View {
+        OraAISettingsView(
+            configStore: viewModel.oraAIConfigStore,
+            mcpManager: .shared,
+            isGlobalZeroAIEnabled: viewModel.activePolicy.zeroAiDomainsEnabled,
+            isSecurityTestBypassActive: viewModel.isDualZeroAiSecurityTestBypassActive,
+            onOpenAIEnginesSettings: onOpenAIEnginesSettings,
+            onOpenPrivacySecuritySettings: onOpenPrivacySecuritySettings,
+            onToggleZeroAIProtection: { enabled in
+                await viewModel.setOraAIZeroAIProtectionEnabled(enabled)
+            },
+            onRestoreAllSecurityDefenses: {
+                viewModel.restoreSafeDefaults()
+            }
+        )
     }
 }
 

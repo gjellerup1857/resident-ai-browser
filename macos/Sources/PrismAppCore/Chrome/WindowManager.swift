@@ -116,6 +116,7 @@ public final class WindowManager: BrowserWindowControllerDelegate {
                 preferencesStore: preferencesStore,
                 profileManager: .shared,
                 extensionManager: .shared,
+                settingsViewModel: vm,
                 onOpenURL: { [weak self] url in
                     guard let self else { return }
                     if let active = self.windowControllers.first(where: { $0.window?.isKeyWindow == true })
@@ -253,6 +254,7 @@ public final class WindowManager: BrowserWindowControllerDelegate {
         let reverted = coreService.handleWindowClosed()
         if reverted {
             sharedSettingsViewModel?.refreshSecurityPolicy()
+            sharedSettingsViewModel?.oraAIConfigStore.setRespectZeroAIDomains(true)
             settingsWindowController?.viewModel.refreshSecurityPolicy()
             SecurityPolicyBroadcast.postDidChange(center: notificationCenter)
             refreshAllGuardBadges(animated: true)

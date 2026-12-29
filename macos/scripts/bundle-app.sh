@@ -11,6 +11,8 @@ set -euo pipefail
 CONFIG="release"
 CUSTOM_OUTPUT=""
 SKIP_MCP_BUILD=0
+QUIT_RUNNING=0
+ALLOW_OVERWRITE_RUNNING=0
 APP_VERSION="1.0.0-alpha.1"
 BUILD_NUMBER="100"
 SCRATCH_PATH="${PRISM_SWIFT_SCRATCH_PATH:-}"
@@ -36,6 +38,10 @@ Options:
   --build-number <num>      CFBundleVersion (default: 100).
   --output <path>           Destination .app path (default: macos/build/Prism.app).
   --scratch-path <path>     Optional SwiftPM scratch path (or set PRISM_SWIFT_SCRATCH_PATH).
+  --quit-running            Gracefully quit any running Prism.app instance launched from the
+                            destination bundle path before assembling to prevent CEF version skew.
+  --allow-overwrite-running Proceed even if the destination Prism.app is currently running
+                            (not recommended: may cause CEF Mojo IPC version mismatch until restart).
   -h, --help                Show this help message.
 EOF
 }
@@ -95,6 +101,14 @@ while [[ $# -gt 0 ]]; do
       fi
       SCRATCH_PATH="$2"
       shift 2
+      ;;
+    --quit-running)
+      QUIT_RUNNING=1
+      shift
+      ;;
+    --allow-overwrite-running)
+      ALLOW_OVERWRITE_RUNNING=1
+      shift
       ;;
     -h|--help)
       usage
@@ -266,6 +280,43 @@ if [[ -n "${MCP_STDIO_SRC}" && ! -x "${MCP_STDIO_SRC}" ]]; then
 fi
 
 echo "==> [3/5] Assembling bundle structure at ${APP_BUNDLE}..."
+
+# Guard against overwriting an actively running Prism.app in-place, which can leave an
+# older CEF browser process spawning newer CEF Helper processes (Mojo IPC version mismatch
+# -> renderer crashes / blank tabs).
+APP_BUNDLE_NORM="${APP_BUNDLE%/}"
+TARGET_EXEC_PATTERN="${APP_BUNDLE_NORM}/Contents/MacOS/PrismApp"
+RUNNING_PIDS="$(pgrep -f "${TARGET_EXEC_PATTERN}" 2>/dev/null || true)"
+if [[ -n "${RUNNING_PIDS}" ]]; then
+  if [[ "${QUIT_RUNNING}" -eq 1 ]]; then
+    echo "    Detected running Prism.app at ${APP_BUNDLE_NORM} (PIDs: ${RUNNING_PIDS//$'\n'/, }); quitting gracefully..."
+    if command -v osascript >/dev/null 2>&1; then
+      osascript -e 'tell application id "com.projectprism.browser.macos" to quit' >/dev/null 2>&1 || true
+    fi
+    WAIT_ATTEMPTS=0
+    while [[ ${WAIT_ATTEMPTS} -lt 25 ]]; do
+      if ! pgrep -f "${TARGET_EXEC_PATTERN}" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.2
+      WAIT_ATTEMPTS=$((WAIT_ATTEMPTS + 1))
+    done
+    STILL_RUNNING="$(pgrep -f "${TARGET_EXEC_PATTERN}" 2>/dev/null || true)"
+    if [[ -n "${STILL_RUNNING}" ]]; then
+      echo "    Sending SIGTERM to remaining PrismApp processes (${STILL_RUNNING//$'\n'/, })..."
+      kill -TERM ${STILL_RUNNING} 2>/dev/null || true
+      sleep 1
+    fi
+  elif [[ "${ALLOW_OVERWRITE_RUNNING}" -eq 1 ]]; then
+    echo "    WARNING: Overwriting running Prism.app at ${APP_BUNDLE_NORM}. Quit and relaunch Prism.app immediately to avoid CEF Helper Mojo IPC mismatches." >&2
+  else
+    echo "Error: Prism.app is currently running from ${APP_BUNDLE_NORM} (PIDs: ${RUNNING_PIDS//$'\n'/, })." >&2
+    echo "       Overwriting a running bundle in-place can cause CEF browser/helper version skew (blank pages / renderer crashes)." >&2
+    echo "       Quit Prism.app (Cmd+Q) first, pass --quit-running, or choose a different --output path." >&2
+    exit 1
+  fi
+fi
+
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_BIN_DIR}" "${FRAMEWORKS_DIR}" "${RESOURCES_DIR}"
 

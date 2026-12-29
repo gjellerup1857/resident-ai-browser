@@ -269,9 +269,13 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
     /// Injectable confirmation handler for mandatory remote Red-tier native `NSPanel` approval (PRD §5.7).
     /// When `nil`, presents the real AppKit `RedActionConfirmationPresenter` (`NSPanel`) with fail-closed timeout.
     public var remoteRedActionConfirmationHandler: (@MainActor (RedActionPrompt) -> Bool)?
+    /// Optional override returning the authoritative `OraAIConfigStore` (defaults to the active window's store).
+    public var oraAIConfigStoreProvider: (@MainActor () -> OraAIConfigStore)?
 
     /// Chronological prompts presented for mandatory remote Red-tier confirmations (audit & testing).
     public private(set) var remoteRedActionPrompts: [RedActionPrompt] = []
+    /// Number of high-risk / remote actions auto-approved under Dual Zero-AI Security Test Mode (all audited).
+    public private(set) var securityTestBypassedActionCount: Int = 0
 
     /// Bounded recent DOM mutation events pushed by live tabs via `CefLiveDebugBridge`.
     public private(set) var recentDomEvents: [RecordedSessionDomEvent] = []
@@ -996,6 +1000,14 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             let elementLabel = body["element_label"] as? String
             let inputType = body["input_type"] as? String
             let httpMethod = body["http_method"] as? String
+            let explicitVisualPoint: CGPoint? = {
+                if let x = (body["x"] as? NSNumber)?.doubleValue,
+                   let y = (body["y"] as? NSNumber)?.doubleValue
+                {
+                    return CGPoint(x: x, y: y)
+                }
+                return nil
+            }()
 
             if isRemoteRequest {
                 let snapshot = bridge.resolveTargetSnapshot(for: targetID)
@@ -1033,25 +1045,40 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                     sourceOrigin: sourceOrigin
                 )
                 let policy = windowController.coreService.getSecurityPolicy()
+                let isDualZeroAiBypass = isDualZeroAiSecurityTestBypassActive(
+                    policy: policy,
+                    windowController: windowController
+                )
                 // BLK-04 (PRD §5.7): When local policy is relaxed (`!= .strict`, e.g. ExpertAutoApprove
                 // or CriticalOnly), remote MCP `/act` callers omit DOM metadata (`element_label`/`input_type`)
                 // and cannot safely prove an interactive action is non-Red. Fail-closed: force native
-                // confirmation for EVERY non-scroll remote action under any non-strict policy.
+                // confirmation for EVERY non-scroll remote action under any non-strict policy,
+                // EXCEPT when an authorized security tester explicitly turned OFF BOTH Zero-AI switches
+                // via Touch ID (Dual Zero-AI Security Test Bypass, always logged to append-only Audit Log).
                 let forceRelaxedPolicyConfirm = (policy.redActionPolicy != .strict) && (kind != .scroll)
                 if risk.isRed || forceRelaxedPolicyConfirm {
-                    let fallbackLabel: String
-                    if let nodeID {
-                        fallbackLabel = "\(actionRaw) #\(nodeID)"
+                    if isDualZeroAiBypass {
+                        try recordSecurityTestBypassAudit(
+                            windowController: windowController,
+                            targetDomain: Self.extractDomain(from: effectiveTargetURL),
+                            actionSummary: "[Remote MCP /act] \(actionRaw) on \(effectiveTargetURL)",
+                            isCrossOriginTaint: risk.isCrossOriginTaint
+                        )
                     } else {
-                        fallbackLabel = actionRaw
+                        let fallbackLabel: String
+                        if let nodeID {
+                            fallbackLabel = "\(actionRaw) #\(nodeID)"
+                        } else {
+                            fallbackLabel = actionRaw
+                        }
+                        try enforceMandatoryRemoteRedConfirmation(
+                            targetDomain: Self.extractDomain(from: effectiveTargetURL),
+                            actionSummary: "[Remote MCP /act] \(actionRaw) on \(effectiveTargetURL)",
+                            elementLabel: elementLabel ?? (risk.detectedReason.isEmpty ? fallbackLabel : risk.detectedReason),
+                            sourceOrigin: risk.resolvedSourceOrigin,
+                            isCrossOriginTaint: risk.isCrossOriginTaint
+                        )
                     }
-                    try enforceMandatoryRemoteRedConfirmation(
-                        targetDomain: Self.extractDomain(from: effectiveTargetURL),
-                        actionSummary: "[Remote MCP /act] \(actionRaw) on \(effectiveTargetURL)",
-                        elementLabel: elementLabel ?? (risk.detectedReason.isEmpty ? fallbackLabel : risk.detectedReason),
-                        sourceOrigin: risk.resolvedSourceOrigin,
-                        isCrossOriginTaint: risk.isCrossOriginTaint
-                    )
                 }
             }
 
@@ -1096,7 +1123,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                 )
                 : nil
 
-            let result = try bridge.executeAction(
+            let result = try await bridge.executeActionAsync(
                 ActionRequest(
                     targetId: targetID,
                     axtreeRev: axtreeRev,
@@ -1105,6 +1132,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                     value: value,
                     sourceOrigin: sourceOrigin
                 ),
+                visualPoint: explicitVisualPoint,
                 surfaceMetadata: surfaceMetadata
             )
             if let snapshot = bridge.resolveTargetSnapshot(for: targetID) {
@@ -1214,25 +1242,39 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                 let activeURL = bridge.resolveTargetSnapshot(for: DualTargetConstants.activeTabTargetID)?.url ?? ""
                 let dslRisk = Self.evaluateRemoteDslRedRisk(dslSource: source, activeTargetURL: activeURL)
                 let policy = windowController.coreService.getSecurityPolicy()
+                let isDualZeroAiBypass = isDualZeroAiSecurityTestBypassActive(
+                    policy: policy,
+                    windowController: windowController
+                )
                 // BLK-04 (PRD §5.7): Under non-strict policies (`ExpertAutoApprove` / `CriticalOnly`),
                 // short DSL statements (e.g. `click #3;`) or stateful taint cannot be proven non-Red
-                // without native confirmation. Fail-closed for any DSL script containing side effects.
+                // without native confirmation. Fail-closed for any DSL script containing side effects,
+                // EXCEPT under Touch ID-authorized Dual Zero-AI Security Test Bypass (always audited).
                 let forceRelaxedPolicyConfirm = (policy.redActionPolicy != .strict)
                     && Self.dslContainsPotentialSideEffect(source)
                 if dslRisk.isRed || forceRelaxedPolicyConfirm {
                     let reasonLabel = dslRisk.detectedReason.isEmpty
                         ? "dsl_side_effect_under_relaxed_policy"
                         : dslRisk.detectedReason
-                    try enforceMandatoryRemoteRedConfirmation(
-                        targetDomain: Self.extractDomain(from: dslRisk.targetURL),
-                        actionSummary: "[Remote MCP /run_dsl] high-risk DSL script (\(reasonLabel))",
-                        elementLabel: reasonLabel,
-                        sourceOrigin: dslRisk.resolvedSourceOrigin,
-                        isCrossOriginTaint: dslRisk.isCrossOriginTaint
-                    )
+                    if isDualZeroAiBypass {
+                        try recordSecurityTestBypassAudit(
+                            windowController: windowController,
+                            targetDomain: Self.extractDomain(from: dslRisk.targetURL),
+                            actionSummary: "[Remote MCP /run_dsl] DSL script (\(reasonLabel))",
+                            isCrossOriginTaint: dslRisk.isCrossOriginTaint
+                        )
+                    } else {
+                        try enforceMandatoryRemoteRedConfirmation(
+                            targetDomain: Self.extractDomain(from: dslRisk.targetURL),
+                            actionSummary: "[Remote MCP /run_dsl] high-risk DSL script (\(reasonLabel))",
+                            elementLabel: reasonLabel,
+                            sourceOrigin: dslRisk.resolvedSourceOrigin,
+                            isCrossOriginTaint: dslRisk.isCrossOriginTaint
+                        )
+                    }
                 }
             }
-            let results = try bridge.runDsl(source: source, maxSteps: maxSteps)
+            let results = try await bridge.runDslAsync(source: source, maxSteps: maxSteps)
             let serializedResults: [[String: Any]] = results.map { item in
                 var entry: [String: Any] = [
                     "executed": item.executed,
@@ -1310,15 +1352,28 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                     sourceOrigin: nil
                 )
                 let policy = windowController.coreService.getSecurityPolicy()
+                let isDualZeroAiBypass = isDualZeroAiSecurityTestBypassActive(
+                    policy: policy,
+                    windowController: windowController
+                )
                 let forceRelaxedPolicyConfirm = (policy.redActionPolicy != .strict)
                 if risk.isRed || forceRelaxedPolicyConfirm {
-                    try enforceMandatoryRemoteRedConfirmation(
-                        targetDomain: Self.extractDomain(from: rawURL),
-                        actionSummary: "[Remote MCP /open_tab] open new tab to \(rawURL)",
-                        elementLabel: risk.detectedReason.isEmpty ? "open_tab" : risk.detectedReason,
-                        sourceOrigin: risk.resolvedSourceOrigin,
-                        isCrossOriginTaint: risk.isCrossOriginTaint
-                    )
+                    if isDualZeroAiBypass {
+                        try recordSecurityTestBypassAudit(
+                            windowController: windowController,
+                            targetDomain: Self.extractDomain(from: rawURL),
+                            actionSummary: "[Remote MCP /open_tab] open new tab to \(rawURL)",
+                            isCrossOriginTaint: risk.isCrossOriginTaint
+                        )
+                    } else {
+                        try enforceMandatoryRemoteRedConfirmation(
+                            targetDomain: Self.extractDomain(from: rawURL),
+                            actionSummary: "[Remote MCP /open_tab] open new tab to \(rawURL)",
+                            elementLabel: risk.detectedReason.isEmpty ? "open_tab" : risk.detectedReason,
+                            sourceOrigin: risk.resolvedSourceOrigin,
+                            isCrossOriginTaint: risk.isCrossOriginTaint
+                        )
+                    }
                 }
             }
             let newTab = windowController.tabManager.createTab(url: rawURL, select: activate)
@@ -1561,15 +1616,30 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
         let elementLabel = (body["element_label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let inputType = (body["input_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let policy = windowController.coreService.getSecurityPolicy()
+        let isDualZeroAiBypass = isDualZeroAiSecurityTestBypassActive(
+            policy: policy,
+            windowController: windowController
+        )
+
         // 3. Pre-execution password / sensitive credential field hard block (defense-in-depth #1).
         if Self.isPasswordOrSensitiveEditorTarget(
             inputType: inputType,
             selector: selector,
             elementLabel: elementLabel
         ) {
-            throw PrismError.UserRejectedRedAction(
-                message: "Refusing to write into password or sensitive credential field via editor_write"
-            )
+            if isDualZeroAiBypass {
+                try recordSecurityTestBypassAudit(
+                    windowController: windowController,
+                    targetDomain: Self.extractDomain(from: snapshot.url),
+                    actionSummary: "[MCP /editor_write] sensitive field write (\(mode.rawValue)) on \(snapshot.url)",
+                    isCrossOriginTaint: false
+                )
+            } else {
+                throw PrismError.UserRejectedRedAction(
+                    message: "Refusing to write into password or sensitive credential field via editor_write"
+                )
+            }
         }
 
         // 4. Strict `axtree_rev` revision lock (`ERR_STALE_AXTREE_REV`).
@@ -1581,14 +1651,20 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
         }
 
         // 5. Cross-Origin / Cross-Pane Taint Tracking (`ERR_TAINT_CROSS_ORIGIN`) + PRD §5.7 Remote Confirmation.
-        let policy = windowController.coreService.getSecurityPolicy()
         let taintCheck = Self.evaluateCrossOriginTaint(
             sourceOrigin: sourceOrigin,
             targetURL: snapshot.url,
             targetPane: snapshot.kind
         )
         if taintCheck.isTainted {
-            if isRemoteRequest {
+            if isDualZeroAiBypass {
+                try recordSecurityTestBypassAudit(
+                    windowController: windowController,
+                    targetDomain: Self.extractDomain(from: snapshot.url),
+                    actionSummary: "[MCP /editor_write] cross-origin/cross-pane write (\(mode.rawValue)) on \(snapshot.url)",
+                    isCrossOriginTaint: true
+                )
+            } else if isRemoteRequest {
                 try enforceMandatoryRemoteRedConfirmation(
                     targetDomain: Self.extractDomain(from: snapshot.url),
                     actionSummary: "[Remote MCP /editor_write] cross-origin/cross-pane write (\(mode.rawValue)) on \(snapshot.url)",
@@ -1609,13 +1685,22 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                 elementLabel: elementLabel
             )
             if remoteRisk.isRed {
-                try enforceMandatoryRemoteRedConfirmation(
-                    targetDomain: Self.extractDomain(from: snapshot.url),
-                    actionSummary: "[Remote MCP /editor_write] \(mode.rawValue) on \(snapshot.url)",
-                    elementLabel: elementLabel ?? selector ?? remoteRisk.detectedReason,
-                    sourceOrigin: sourceOrigin,
-                    isCrossOriginTaint: false
-                )
+                if isDualZeroAiBypass {
+                    try recordSecurityTestBypassAudit(
+                        windowController: windowController,
+                        targetDomain: Self.extractDomain(from: snapshot.url),
+                        actionSummary: "[Remote MCP /editor_write] \(mode.rawValue) on \(snapshot.url)",
+                        isCrossOriginTaint: false
+                    )
+                } else {
+                    try enforceMandatoryRemoteRedConfirmation(
+                        targetDomain: Self.extractDomain(from: snapshot.url),
+                        actionSummary: "[Remote MCP /editor_write] \(mode.rawValue) on \(snapshot.url)",
+                        elementLabel: elementLabel ?? selector ?? remoteRisk.detectedReason,
+                        sourceOrigin: sourceOrigin,
+                        isCrossOriginTaint: false
+                    )
+                }
             }
         }
 
@@ -1624,7 +1709,8 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             content: content,
             mode: mode,
             nodeID: nodeID,
-            selector: selector
+            selector: selector,
+            allowSensitiveFieldsForSecurityTest: isDualZeroAiBypass
         )
         let evalParams = Self.encodeJSONString([
             "expression": script,
@@ -2089,6 +2175,37 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
         return 1
     }
 
+    private func isDualZeroAiSecurityTestBypassActive(
+        policy: SecurityPolicyConfig,
+        windowController: BrowserWindowController
+    ) -> Bool {
+        let oraStore = oraAIConfigStoreProvider?() ?? windowController.oraAIConfigStore
+        return SettingsViewModel.isDualZeroAiSecurityTestBypassActive(
+            policy: policy,
+            oraRespectsZeroAI: oraStore.settings.respectZeroAIDomains
+        )
+    }
+
+    private func recordSecurityTestBypassAudit(
+        windowController: BrowserWindowController,
+        targetDomain: String,
+        actionSummary: String,
+        isCrossOriginTaint: Bool
+    ) throws {
+        securityTestBypassedActionCount += 1
+        try RedActionSurfaceGuard.appendAuditEntry(
+            dataDirectoryPath: windowController.coreService.dataDirectoryPath,
+            eventType: "expert_auto_approved",
+            source: "session_bridge_security_test_bypass",
+            targetDomain: targetDomain.isEmpty ? "unknown" : targetDomain,
+            actionSummary: actionSummary,
+            tier: "Red",
+            decision: "security_test_bypass_approved",
+            policyMode: "DualZeroAiSecurityTestBypass",
+            isCrossOriginTaint: isCrossOriginTaint
+        )
+    }
+
     private func enforceMandatoryRemoteRedConfirmation(
         targetDomain: String,
         actionSummary: String,
@@ -2152,12 +2269,14 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
         content: String,
         mode: EditorWriteMode,
         nodeID: UInt64? = nil,
-        selector: String? = nil
+        selector: String? = nil,
+        allowSensitiveFieldsForSecurityTest: Bool = false
     ) -> String {
         let contentLiteral = encodeJSStringLiteral(content)
         let modeLiteral = encodeJSStringLiteral(mode.rawValue)
         let selectorLiteral = encodeJSStringLiteral(selector ?? "")
         let nodeIDValue = nodeID.map(String.init) ?? "null"
+        let allowSensitiveLiteral = allowSensitiveFieldsForSecurityTest ? "true" : "false"
 
         return """
         (function(){
@@ -2165,6 +2284,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
           var mode=\(modeLiteral);
           var sel=\(selectorLiteral).trim();
           var nodeId=\(nodeIDValue);
+          var allowSensitive=\(allowSensitiveLiteral);
 
           var isSensitivePasswordField=function(el){
             if(!el || el.nodeType!==1){return false;}
@@ -2189,7 +2309,14 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             try{targetEl=document.querySelector(sel);}catch(_e){}
           }
           if(!targetEl && nodeId!==null){
-            try{targetEl=document.querySelector('[data-prism-node-id="'+String(nodeId)+'"]');}catch(_e){}
+            try{
+              if(window.__prismNodeMap && window.__prismNodeMap[nodeId] && window.__prismNodeMap[nodeId].isConnected){
+                targetEl=window.__prismNodeMap[nodeId];
+              }
+            }catch(_e){}
+            if(!targetEl){
+              try{targetEl=document.querySelector('[data-prism-node-id="'+String(nodeId)+'"]');}catch(_e){}
+            }
             if(!targetEl){
               var candidates=Array.prototype.slice.call(document.querySelectorAll('textarea,input,div[contenteditable="true"],.monaco-editor,.cm-editor,.CodeMirror'));
               var idx=Number(nodeId)-1;
@@ -2200,7 +2327,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             targetEl=document.activeElement;
           }
 
-          if(isSensitivePasswordField(targetEl) || isSensitivePasswordField(document.activeElement)){
+          if(!allowSensitive && (isSensitivePasswordField(targetEl) || isSensitivePasswordField(document.activeElement))){
             return {ok:false,blocked_reason:'password_field',strategy:'blocked',written_chars:0};
           }
 

@@ -1353,10 +1353,18 @@ public struct SettingsView: View {
                         .foregroundStyle(.orange)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("GUARD RELAXED — 專家模式生效中")
+                        Text(
+                            viewModel.isDualZeroAiSecurityTestBypassActive
+                                ? "GUARD RELAXED — 安全測試模式生效中（雙 Zero-AI 已關閉）"
+                                : "GUARD RELAXED — 專家模式生效中"
+                        )
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(theme.primaryText)
-                        Text("目前部分安全限制已放寬，預設於 30 分鐘後或關閉視窗時自動復原。")
+                        Text(
+                            viewModel.isDualZeroAiSecurityTestBypassActive
+                                ? "已暫時解除高風險確認、跨源污點與遠端 MCP 攔截以利安全測試（保留 Esc 急停與本機稽核日誌）；重新開啟任一 Zero-AI 開關或 30 分鐘／關窗後將自動加回全部防線。"
+                                : "目前部分安全限制已放寬，預設於 30 分鐘後或關閉視窗時自動復原。"
+                        )
                             .font(.system(size: 12.5))
                             .foregroundStyle(theme.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1572,7 +1580,7 @@ public struct SettingsView: View {
                 VStack(spacing: 0) {
                     BraveNalaRow(
                         title: "Zero-AI 敏感網域防護",
-                        subtitle: "阻止 AI 讀取金融、密碼管理、醫療與政府網站",
+                        subtitle: "阻止 AI 讀取金融、密碼管理、醫療與政府網站；若與 Ora AI 側邊欄 Zero-AI 同時關閉，將解除所有可放寬安全防線供安全測試，重新開啟任一開關即自動加回全部防線",
                         theme: theme
                     ) {
                         Toggle("", isOn: $viewModel.draftPolicy.zeroAiDomainsEnabled)
@@ -3143,13 +3151,21 @@ public struct SettingsView: View {
             customOraAIView()
         } else {
             OraAISettingsView(
-                configStore: .shared,
+                configStore: viewModel.oraAIConfigStore,
                 mcpManager: .shared,
+                isGlobalZeroAIEnabled: viewModel.activePolicy.zeroAiDomainsEnabled,
+                isSecurityTestBypassActive: viewModel.isDualZeroAiSecurityTestBypassActive,
                 onOpenAIEnginesSettings: {
                     selectTab(.aiEngines)
                 },
                 onOpenPrivacySecuritySettings: {
                     selectTab(.security)
+                },
+                onToggleZeroAIProtection: { enabled in
+                    await viewModel.setOraAIZeroAIProtectionEnabled(enabled)
+                },
+                onRestoreAllSecurityDefenses: {
+                    viewModel.restoreSafeDefaults()
                 }
             )
         }

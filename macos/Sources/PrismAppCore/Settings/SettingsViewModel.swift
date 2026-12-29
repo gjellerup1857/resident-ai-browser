@@ -1013,6 +1013,7 @@ public final class SettingsViewModel: ObservableObject {
     public let migrationCoordinator: BrowserMigrationCoordinator
     public let customMcpToolRegistry: WebToMcpToolRegistry
     public let chromeExtensionManager: ChromeExtensionManager
+    public let oraAIConfigStore: OraAIConfigStore
     private let preferencesStore: UserDefaults?
     private let browserPrefs: BrowserPreferencesStore
     private let notificationCenter: NotificationCenter
@@ -1033,6 +1034,26 @@ public final class SettingsViewModel: ObservableObject {
 
     public var isGuardRelaxed: Bool {
         activePolicy.isGuardRelaxed
+    }
+
+    /// Returns `true` when BOTH Zero-AI switches (Global + Ora AI) are turned off and
+    /// all relaxable security defenses are suspended for authorized security testing.
+    public var isDualZeroAiSecurityTestBypassActive: Bool {
+        Self.isDualZeroAiSecurityTestBypassActive(
+            policy: activePolicy,
+            oraRespectsZeroAI: oraAIConfigStore.settings.respectZeroAIDomains
+        )
+    }
+
+    /// Canonical Single Source of Truth determining whether Dual Zero-AI Security Test Bypass is active.
+    public static func isDualZeroAiSecurityTestBypassActive(
+        policy: SecurityPolicyConfig,
+        oraRespectsZeroAI: Bool
+    ) -> Bool {
+        !policy.zeroAiDomainsEnabled
+            && !oraRespectsZeroAI
+            && policy.redActionPolicy == .expertAutoApprove
+            && !policy.crossPaneTaintTrackingEnabled
     }
 
     /// Standard CSV string representing the user's ordered `Accept-Language` preference list.
@@ -1147,7 +1168,8 @@ public final class SettingsViewModel: ObservableObject {
         mcpServerController: LocalMcpServerController? = nil,
         migrationCoordinator: BrowserMigrationCoordinator? = nil,
         customMcpToolRegistry: WebToMcpToolRegistry = .shared,
-        chromeExtensionManager: ChromeExtensionManager = .shared
+        chromeExtensionManager: ChromeExtensionManager = .shared,
+        oraAIConfigStore: OraAIConfigStore? = nil
     ) {
         self.coreService = coreService
         self.keychainStore = keychainStore
@@ -1164,6 +1186,16 @@ public final class SettingsViewModel: ObservableObject {
             ?? BrowserMigrationCoordinator(dataDirectoryPath: coreService.dataDirectoryPath)
         self.customMcpToolRegistry = customMcpToolRegistry
         self.chromeExtensionManager = chromeExtensionManager
+        if let injectedOraStore = oraAIConfigStore {
+            self.oraAIConfigStore = injectedOraStore
+        } else if preferencesStore === UserDefaults.standard && !Self.isRunningUnderUnitTests {
+            self.oraAIConfigStore = OraAIConfigStore.shared
+        } else {
+            self.oraAIConfigStore = OraAIConfigStore(
+                keychainStore: keychainStore,
+                userDefaults: preferencesStore
+            )
+        }
         self.preferencesStore = preferencesStore
         let prefs = BrowserPreferencesStore(userDefaults: preferencesStore)
         self.browserPrefs = prefs
@@ -2434,9 +2466,15 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     public func refreshSecurityPolicy() {
+        let wasGlobalZeroAiDisabled = !activePolicy.zeroAiDomainsEnabled
         let latest = coreService.getSecurityPolicy()
         activePolicy = latest
         draftPolicy = latest
+        // When auto-revert (timer expiry or window close) restores global Zero-AI back to ON,
+        // automatically re-enable Ora AI's Zero-AI switch as well so all defenses stay synchronized.
+        if wasGlobalZeroAiDisabled && latest.zeroAiDomainsEnabled && !oraAIConfigStore.settings.respectZeroAIDomains {
+            oraAIConfigStore.setRespectZeroAIDomains(true)
+        }
     }
 
     public func addDraftAllowlistDomain() {
@@ -2455,27 +2493,95 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     /// Applies `draftPolicy` (or an explicit config) through macOS Touch ID / system password verification.
+    ///
+    /// Dual Zero-AI Security Test Mode coordination:
+    /// - When turning global Zero-AI OFF while Ora AI Zero-AI is already OFF, Touch ID approval
+    ///   automatically suspends relaxable guards (`ExpertAutoApprove`, Taint Tracking OFF, maxSteps 100)
+    ///   so authorized security engineers can run full end-to-end tests (while preserving `Esc` takeover,
+    ///   `GUARD RELAXED` badge, auto-revert, and append-only Audit Log).
+    /// - When turning global Zero-AI back ON after Dual Zero-AI bypass, ALL security defenses
+    ///   (global + Ora AI Zero-AI, `Strict` Red-Tier NSPanel, Taint Tracking, default step budget,
+    ///   and remote MCP fail-closed confirmation) are automatically restored immediately.
     @discardableResult
     public func applySecurityPolicy(
         _ proposed: SecurityPolicyConfig? = nil,
         reason: String = "請驗證身分以修改安全設定"
     ) async -> Bool {
-        let targetConfig = proposed ?? draftPolicy
+        let previousPolicy = coreService.getSecurityPolicy()
+        let oraRespectsZeroAI = oraAIConfigStore.settings.respectZeroAIDomains
+        let requestedConfig = proposed ?? draftPolicy
+
+        let wasBothZeroAiOff = !previousPolicy.zeroAiDomainsEnabled && !oraRespectsZeroAI
+        let enteringDualZeroAiBypass = !requestedConfig.zeroAiDomainsEnabled
+            && !oraRespectsZeroAI
+            && previousPolicy.zeroAiDomainsEnabled
+        let exitingDualZeroAiBypass = wasBothZeroAiOff && requestedConfig.zeroAiDomainsEnabled
+
+        let effectiveConfig: SecurityPolicyConfig
+        let effectiveReason: String
+        if enteringDualZeroAiBypass {
+            effectiveConfig = SecurityPolicyConfig(
+                zeroAiDomainsEnabled: false,
+                userAllowlistDomains: requestedConfig.userAllowlistDomains,
+                redActionPolicy: .expertAutoApprove,
+                crossPaneTaintTrackingEnabled: false,
+                maxAgentSteps: SecurityPolicyConfig.maxExpertAgentSteps,
+                autoRevertMinutes: requestedConfig.autoRevertMinutes,
+                autoRevertOnWindowClose: requestedConfig.autoRevertOnWindowClose
+            )
+            effectiveReason = reason == "請驗證身分以修改安全設定"
+                ? "驗證身分以關閉雙 Zero-AI 並進入安全測試模式（將暫時放寬高風險確認與跨源防線）"
+                : reason
+        } else if exitingDualZeroAiBypass {
+            effectiveConfig = SecurityPolicyConfig(
+                zeroAiDomainsEnabled: true,
+                userAllowlistDomains: requestedConfig.userAllowlistDomains,
+                redActionPolicy: .strict,
+                crossPaneTaintTrackingEnabled: true,
+                maxAgentSteps: SecurityPolicyConfig.defaultMaxAgentSteps,
+                autoRevertMinutes: SecurityPolicyConfig.defaultAutoRevertMinutes,
+                autoRevertOnWindowClose: true
+            )
+            effectiveReason = reason
+        } else {
+            effectiveConfig = requestedConfig
+            effectiveReason = reason
+        }
+
         isAuthenticating = true
         securityErrorMessage = nil
         securityStatusMessage = nil
         defer { isAuthenticating = false }
 
         do {
-            try await coreService.updateSecurityPolicyWithHumanAuth(
-                config: targetConfig,
-                authGate: authGate,
-                reason: reason
-            )
+            if exitingDualZeroAiBypass && effectiveConfig == .safeDefault {
+                // Tightening back to canonical Safe-by-Default restores all guards immediately without friction.
+                coreService.revertToSafeDefaultSecurityPolicy()
+            } else {
+                try await coreService.updateSecurityPolicyWithHumanAuth(
+                    config: effectiveConfig,
+                    authGate: authGate,
+                    reason: effectiveReason
+                )
+            }
+
+            if exitingDualZeroAiBypass && !oraAIConfigStore.settings.respectZeroAIDomains {
+                oraAIConfigStore.setRespectZeroAIDomains(true)
+            }
+
             let applied = coreService.getSecurityPolicy()
             activePolicy = applied
             draftPolicy = applied
-            securityStatusMessage = applied.isGuardRelaxed ? "已套用專家安全策略。" : "安全策略已更新。"
+            if exitingDualZeroAiBypass {
+                securityStatusMessage = "已重新開啟 Zero-AI，所有安全防線已自動恢復。"
+            } else if Self.isDualZeroAiSecurityTestBypassActive(
+                policy: applied,
+                oraRespectsZeroAI: oraAIConfigStore.settings.respectZeroAIDomains
+            ) {
+                securityStatusMessage = "安全測試模式已啟用（雙 Zero-AI 已關閉，已暫時解除防線並啟用本機稽核日誌）。"
+            } else {
+                securityStatusMessage = applied.isGuardRelaxed ? "已套用專家安全策略。" : "安全策略已更新。"
+            }
             SecurityPolicyBroadcast.postDidChange(center: notificationCenter)
             return true
         } catch {
@@ -2489,15 +2595,98 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
-    /// Restores Safe-by-Default protections immediately without lowering security.
+    /// Coordinates the Ora AI sidebar Zero-AI switch with global security defenses:
+    /// - Turning it OFF while global Zero-AI is already OFF requires macOS Touch ID / password
+    ///   and suspends relaxable security guards for authorized security testing (with mandatory Audit Log).
+    /// - Turning it back ON from Dual Zero-AI bypass immediately restores ALL security defenses
+    ///   (global Zero-AI, `Strict` Red-Tier NSPanel, Taint Tracking, default step budget, remote MCP confirmation).
+    @discardableResult
+    public func setOraAIZeroAIProtectionEnabled(
+        _ enabled: Bool,
+        reason: String = "驗證身分以關閉雙 Zero-AI 並進入安全測試模式（將暫時放寬高風險確認與跨源防線）"
+    ) async -> Bool {
+        let currentPolicy = coreService.getSecurityPolicy()
+        let wasOraRespectingZeroAI = oraAIConfigStore.settings.respectZeroAIDomains
+
+        if !enabled {
+            if !currentPolicy.zeroAiDomainsEnabled {
+                // Both Zero-AI switches will now be OFF -> require Touch ID and suspend relaxable guards.
+                let bypassPolicy = SecurityPolicyConfig(
+                    zeroAiDomainsEnabled: false,
+                    userAllowlistDomains: currentPolicy.userAllowlistDomains,
+                    redActionPolicy: .expertAutoApprove,
+                    crossPaneTaintTrackingEnabled: false,
+                    maxAgentSteps: SecurityPolicyConfig.maxExpertAgentSteps,
+                    autoRevertMinutes: currentPolicy.autoRevertMinutes,
+                    autoRevertOnWindowClose: currentPolicy.autoRevertOnWindowClose
+                )
+                isAuthenticating = true
+                securityErrorMessage = nil
+                securityStatusMessage = nil
+                defer { isAuthenticating = false }
+
+                do {
+                    try await coreService.updateSecurityPolicyWithHumanAuth(
+                        config: bypassPolicy,
+                        authGate: authGate,
+                        reason: reason
+                    )
+                    oraAIConfigStore.setRespectZeroAIDomains(false)
+                    let applied = coreService.getSecurityPolicy()
+                    activePolicy = applied
+                    draftPolicy = applied
+                    securityStatusMessage = "安全測試模式已啟用（雙 Zero-AI 已關閉，已暫時解除防線並啟用本機稽核日誌）。"
+                    SecurityPolicyBroadcast.postDidChange(center: notificationCenter)
+                    objectWillChange.send()
+                    return true
+                } catch {
+                    let authoritative = coreService.getSecurityPolicy()
+                    activePolicy = authoritative
+                    draftPolicy = authoritative
+                    securityErrorMessage = error.localizedDescription
+                    SecurityPolicyBroadcast.postDidChange(center: notificationCenter)
+                    objectWillChange.send()
+                    return false
+                }
+            } else {
+                // Global Zero-AI is still ON: only toggle Ora AI preference without relaxing core guards.
+                oraAIConfigStore.setRespectZeroAIDomains(false)
+                objectWillChange.send()
+                return true
+            }
+        } else {
+            // Re-enabling Ora AI Zero-AI switch: if we were in Dual Zero-AI bypass (both OFF),
+            // automatically restore ALL security defenses back to Safe-by-Default immediately!
+            let wasBothZeroAiOff = !currentPolicy.zeroAiDomainsEnabled && !wasOraRespectingZeroAI
+            oraAIConfigStore.setRespectZeroAIDomains(true)
+            if wasBothZeroAiOff {
+                coreService.revertToSafeDefaultSecurityPolicy()
+                let restored = coreService.getSecurityPolicy()
+                activePolicy = restored
+                draftPolicy = restored
+                securityErrorMessage = nil
+                securityStatusMessage = "已重新開啟 Zero-AI，所有安全防線已自動恢復。"
+                SecurityPolicyBroadcast.postDidChange(center: notificationCenter)
+            }
+            objectWillChange.send()
+            return true
+        }
+    }
+
+    /// Restores Safe-by-Default protections immediately without lowering security,
+    /// re-enabling both global and Ora AI Zero-AI switches together.
     public func restoreSafeDefaults() {
         coreService.revertToSafeDefaultSecurityPolicy()
+        if !oraAIConfigStore.settings.respectZeroAIDomains {
+            oraAIConfigStore.setRespectZeroAIDomains(true)
+        }
         let restored = coreService.getSecurityPolicy()
         activePolicy = restored
         draftPolicy = restored
         securityErrorMessage = nil
-        securityStatusMessage = "已還原預設安全設定。"
+        securityStatusMessage = "已還原預設安全設定，所有安全防線已重新啟用。"
         SecurityPolicyBroadcast.postDidChange(center: notificationCenter)
+        objectWillChange.send()
     }
 
     // MARK: - Section 7: Extensions (.extensions)

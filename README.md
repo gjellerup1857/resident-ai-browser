@@ -2,20 +2,21 @@
 
 **Zero-subscription-lock-in, native AI browser for macOS 14+ (Apple Silicon `arm64`).**
 
-Project Prism pairs a **pure-Rust core (`prism-core`)** with a **native Swift 6 / AppKit browser shell** and a **thin Objective-C++ CEF 156 (Chromium Embedded Framework) bridge** connected via **Mozilla UniFFI (`PrismCore.xcframework`)**. It delivers native 120Hz ProMotion responsiveness, Brave-grade ad & tracker blocking, full Chrome Web Store MV3 extensions, an integrated **Ora AI** sidebar, multi-tab AI orchestration, embedded Chromium DevTools, and both **Local & Remote MCP (Model Context Protocol)** control—with **zero Electron or WebView UI wrappers**.
+Project Prism pairs a **pure-Rust core (`prism-core`)** with a **native Swift 6 / AppKit browser shell** and a **thin Objective-C++ CEF 156/158+ (Chromium Embedded Framework) bridge** connected via **Mozilla UniFFI (`PrismCore.xcframework`)**. It delivers native 120Hz ProMotion responsiveness, H.264/AAC/HEVC MP4 playback (with `--proprietary-codecs`), Brave-grade ad & tracker blocking, full Chrome Web Store MV3 extensions, an integrated **Ora AI** sidebar, live DOM automation over CDP/MCP, multi-tab AI orchestration, embedded Chromium DevTools, and both **Local & Remote MCP (Model Context Protocol)** control—with **zero Electron or WebView UI wrappers**.
 
 ---
 
 ## Key Capabilities
 
-### Native macOS Browser Shell (Swift 6 + AppKit + CEF 156)
-- **Zero Electron / WebView Chrome**: Pure native AppKit windowing, Brave-style tab strip, unified toolbar, overflow menu, bookmarks bar (with folder popovers, drag-and-drop reordering, cross-origin favicon pollution guards, and native hover tooltips), find bar, and page context menus.
+### Native macOS Browser Shell (Swift 6 + AppKit + CEF 156/158+)
+- **Zero Electron / WebView Chrome**: Pure native AppKit windowing, Brave-style tab strip, unified toolbar (with automatic omnibox focus release and live URL sync across tab switches, bookmarks, and navigations), overflow menu, bookmarks bar (with folder popovers, drag-and-drop reordering, cross-origin favicon pollution guards, and native hover tooltips), find bar, and page context menus.
+- **MP4 / H.264 / AAC / HEVC Media Playback**: Optional pinned CEF 158 (`--proprietary-codecs`) build with SHA-256 verification for full HTML5 MP4 video and audio playback alongside standard open-codec CEF 156.
 - **Full Chrome Extensions (MV2 & MV3)**:
   - Direct installation from the **Chrome Web Store** (streaming CRX2/CRX3 download with Zip-Slip & symlink validation, deterministic CRX public-key extraction, and live store button/banner status sync without reloading).
   - Unpacked developer extension loading, toolbar pinning, and native `.floating`-level extension popups supporting both `action.default_popup` (e.g., Bitwarden Password Manager with inline autofill) and MV3 `side_panel.default_path`.
 - **Embedded Chromium DevTools & Device Emulation**: Native docked/undocked DevTools (`Inspect Element`, `Console`, `Network`, `View Source`) plus responsive device toolbar presets.
 - **Multi-Profile & Browser Migration**: Native user profiles (with isolated preferences and Guest window support) and 30-second bookmark/history import from **Brave, Chrome, Safari, and Arc** (strictly excluding cookies and passwords).
-- **Brave-Grade Prism Shields**: Sub-`0.1ms` synchronous `OnBeforeResourceLoad` filtering powered by Rust `adblock-rust`, tracking parameter stripping, cosmetic CSS injection, YouTube 4x livestream protection, and per-origin shield modes.
+- **Brave-Grade Prism Shields**: Sub-`0.1ms` synchronous `OnBeforeResourceLoad` filtering powered by Rust `adblock-rust`, tracking parameter stripping, cosmetic CSS injection, YouTube 4x livestream protection, per-origin shield modes, and Standard-mode compatibility for legitimate site analytics/error-monitoring scripts (e.g., Matomo, Sentry, Bugsnag, New Relic moved to Aggressive mode).
 - **Memory-Pressure Tab Hibernation**: Automatic idle/memory-pressure tab unloading with scrubbed snapshot restoration (recursive secret redaction) and instant wake.
 
 ### Resident AI, Side Panel & Multi-AI Orchestration
@@ -24,7 +25,7 @@ Project Prism pairs a **pure-Rust core (`prism-core`)** with a **native Swift 6 
 - **Watch-Me-Once Workflow Recorder & Multi-AI Tab Relay**: Record real browser interactions into bounded `prism-dsl` workflows, expose them as Web-to-MCP tools, or orchestrate Ping-Pong / Round-Robin / Moderator conversations directly across open web AI tabs (ChatGPT, Gemini, Claude, DeepSeek, or custom recorded sites) with prompt-injection boundaries and an instant Kill Switch.
 
 ### Local & Remote MCP Server (16 Tools + Cloudflare Workers Fixed-URL Relay)
-- **6 Contract-Defined Core Tools** (`contracts/mcp/prism-mcp.schema.json`): `prism_list_targets`, `prism_read_page`, `prism_act`, `prism_sidepanel_control`, `prism_shields_control`, and `prism_run_dsl`.
+- **6 Contract-Defined Core Tools** (`contracts/mcp/prism-mcp.schema.json`): `prism_list_targets`, `prism_read_page` (async live CDP `Accessibility.getFullAXTree` + sparse-SPA DOM outline + structured Reader Markdown), `prism_act` (live DOM element resolution via `backendDOMNodeId` / non-invasive `window.__prismNodeMap` for accurate `click` coordinates, `type` input focus, `<select>` option selection with `input`/`change` events, and real CDP `Input.dispatchKeyEvent`), `prism_sidepanel_control`, `prism_shields_control`, and `prism_run_dsl`.
 - **10 Extended Automation & Coding Tools**: Live tab creation (`prism_open_tab`), console & network debugging (`prism_debug_console`, `prism_debug_network`, `prism_read_console_and_errors`), viewport screenshots (`prism_capture_screenshot`, `prism_screenshot_viewport`), DOM waiting & live SSE subscriptions (`prism_wait_for`, `prism_subscribe_dom`), and Multi-AI Relay monitoring/stopping (`prism_relay_status`, `prism_relay_stop`).
 - **Local Transports**: `stdio` (`prism-mcp-stdio` / `prism-mcp-server --transport stdio`) and loopback-only `127.0.0.1` Streamable HTTP with `0600` ephemeral bearer tokens and DNS rebinding protection—ready out-of-the-box for Cursor, Claude Desktop, and Gemini CLI.
 - **Remote HTTPS MCP Gateway (OAuth 2.1 + PKCE)**: Connect cloud AI clients (e.g., ChatGPT Developer Mode, Claude Web Connectors, Gemini Connectors) securely back to your local Prism session via **OAuth 2.1 (`S256` PKCE)**, native AppKit consent `NSPanel`, per-scope enforcement (`prism:read`, `prism:act`, `prism:debug`), toolbar one-click Kill Switch, and a zero-cost **Cloudflare Workers + SQLite Durable Objects** persistent relay (`relay/cloudflare-worker/`) giving every Prism installation a stable HTTPS endpoint without manual tunneling.
@@ -50,13 +51,13 @@ resident-ai-browser/
 │   ├── prism-dsl/                     # EBNF parser, AST static safety verifier, bounded interpreter
 │   ├── prism-mcp/                     # Local stdio + 127.0.0.1 Streamable HTTP + OAuth 2.1 + SSE MCP server
 │   └── prism-core/                    # State machine, SQLite, local browsing memory, UniFFI exports & bins
-├── macos/                             # Native Swift 6 / AppKit shell + thin ObjC++ CEF 156 bridge
+├── macos/                             # Native Swift 6 / AppKit shell + thin ObjC++ CEF 156/158+ bridge
 │   ├── Package.swift                  # SwiftPM manifest (macOS 14+, Swift 6)
-│   ├── CefBridge/                     # Minimal CEF 156 bridge, Shields hook, Extensions, DevTools, Dual-Target CDP
+│   ├── CefBridge/                     # Minimal CEF bridge, Shields hook, Extensions, DevTools, Dual-Target CDP
 │   ├── Sources/                       # PrismApp, PrismAppCore, PrismCoreService, PrismSecurity, UniFFI bindings
 │   ├── Packaging/                     # AppIcon, Hardened Runtime entitlements & Sparkle 2 appcast.xml
 │   ├── scripts/                       # build-xcframework.sh, download-cef.sh, bundle-app.sh, sign-and-notarize.sh
-│   └── Tests/                         # Swift Testing suites (46 suites / 376 tests)
+│   └── Tests/                         # Swift Testing suites (48 suites / 385 tests)
 ├── relay/
 │   └── cloudflare-worker/             # Cloudflare Worker + SQLite Durable Object WebSocket relay for Remote MCP
 ├── docs/                              # Technical specifications (Remote MCP Gateway & Multi-AI Relay)
@@ -75,7 +76,7 @@ resident-ai-browser/
 
 | Layer | Behavior |
 | :--- | :--- |
-| **Safe-by-Default Policies** (configurable in native `Settings -> Security & Expert Mode`) | Zero-AI sensitive domain blocking (`zero_ai_domains.toml`), Red-Tier Confirmation (`Strict` / `CriticalOnly` / `ExpertAutoApprove`), Cross-Origin & Cross-Pane Taint Tracking, and Agent Step Budget (default `15`, configurable up to `100` in Expert Mode). |
+| **Safe-by-Default Policies** (configurable in native `Settings -> Security & Expert Mode`) | Zero-AI sensitive domain blocking (`zero_ai_domains.toml`), Red-Tier Confirmation (`Strict` / `CriticalOnly` / `ExpertAutoApprove`), Cross-Origin & Cross-Pane Taint Tracking, and Agent Step Budget (default `15`, configurable up to `100` in Expert Mode). For authorized security testing, explicitly disabling **both** Global Zero-AI and Ora AI Zero-AI via Touch ID suspends relaxable guards (including remote MCP prompts) while logging every auto-approved action to the local append-only Audit Log; **re-enabling either Zero-AI switch, closing the window, or timer expiry immediately restores all security defenses**. |
 | **Non-Negotiable Core Invariants** (cannot be disabled) | 1. **Human UI-Only Policy Control**: `update_security_policy` is exposed exclusively to native AppKit Settings via UniFFI—**never** via MCP Tools, DSL, or web APIs.<br>2. **Touch ID / Password Unlock + Auto-Revert**: Relaxing guards requires macOS `LocalAuthentication`, displays a persistent `GUARD RELAXED` badge, and auto-reverts after 30 minutes or window close.<br>3. **Hardware Takeover & Audit Trail**: Pressing `Esc` aborts any active agent loop within `100ms`; every Expert auto-approved action is recorded in the local append-only Audit Log.<br>4. **macOS Keychain Only**: API keys, OpenRouter OAuth tokens, and local MCP bearer tokens are stored in `Security.framework` Keychain (plus `0600` `O_NOFOLLOW` ephemeral token files for local MCP discovery). |
 
 ---
@@ -228,14 +229,16 @@ npx cf deploy
 No Apple Developer ID certificate is required to assemble, sign inside-out, and verify the bundle and `.dmg` locally:
 
 ```bash
-./macos/scripts/bundle-app.sh --release
+./macos/scripts/bundle-app.sh --release --quit-running
 ./macos/scripts/sign-and-notarize.sh --adhoc --skip-notarize
 codesign --verify --deep --strict --verbose=2 macos/build/Prism.app
 hdiutil verify macos/build/ProjectPrism-macOS-arm64.dmg
 ```
 
+> **Note**: `bundle-app.sh` refuses to overwrite a currently running `Prism.app` in-place unless `--quit-running` is passed, preventing CEF browser/helper process version mismatches.
+
 Outputs:
-- Signed app bundle: `macos/build/Prism.app` (with embedded `prism-mcp-server`, `prism-mcp-stdio`, `zero_ai_domains.toml`, and CEF 156 framework + 3 Helper bundles)
+- Signed app bundle: `macos/build/Prism.app` (with embedded `prism-mcp-server`, `prism-mcp-stdio`, `zero_ai_domains.toml`, and CEF framework + 3 Helper bundles)
 - Verified disk image: `macos/build/ProjectPrism-macOS-arm64.dmg`
 
 ### 2. Production Release (Developer ID + Apple Notarization + Sparkle 2)

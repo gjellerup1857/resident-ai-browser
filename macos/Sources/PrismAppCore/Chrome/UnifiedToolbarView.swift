@@ -692,8 +692,11 @@ public final class UnifiedToolbarView: NSView, NSTextFieldDelegate {
         canGoForward: Bool,
         isLoading: Bool,
         blockedCount: Int,
-        shieldMode: ShieldMode
+        shieldMode: ShieldMode,
+        forceSyncAddressField: Bool = false
     ) {
+        let previousURL = currentURL
+        let previousDisplayed = Self.isPrismNewTabURL(previousURL) ? "" : previousURL
         currentURL = url
         isCurrentlyLoading = isLoading
         backButton.isEnabled = canGoBack
@@ -707,24 +710,53 @@ public final class UnifiedToolbarView: NSView, NSTextFieldDelegate {
         reloadButton.toolTip = isLoading ? "停止載入 (Esc)" : "重新整理 (⌘R)"
         reloadButton.refreshAppearanceColors()
 
-        let isEditingAddressBar: Bool
-        if let editor = addressField.currentEditor(), window?.firstResponder === editor {
-            isEditingAddressBar = true
-        } else {
-            isEditingAddressBar = false
-        }
-        if !isEditingAddressBar {
+        let activeEditor = addressField.currentEditor()
+        let hasEditorFocus = (activeEditor != nil && window?.firstResponder === activeEditor)
+        let editorText = activeEditor?.string ?? addressField.stringValue
+        let userTypedUncommittedDraft = hasEditorFocus
+            && editorText != previousDisplayed
+            && editorText != previousURL
+        let urlChangedWithoutUserDraft = hasEditorFocus && !userTypedUncommittedDraft && url != previousURL
+
+        if forceSyncAddressField || urlChangedWithoutUserDraft {
+            commitOrEndAddressEditing(syncURL: url)
+        } else if !hasEditorFocus {
             if Self.isPrismNewTabURL(url) {
                 addressField.stringValue = ""
             } else {
                 addressField.stringValue = url
             }
+            updateLeadingOmniboxBadge(for: url)
+        } else {
+            updateLeadingOmniboxBadge(for: url)
         }
-
-        updateLeadingOmniboxBadge(for: url)
 
         displayedShieldBlockedCount = blockedCount
         displayedShieldMode = shieldMode
+    }
+
+    /// Ends active omnibox editing / selection focus cleanly and optionally synchronizes the displayed URL.
+    public func commitOrEndAddressEditing(syncURL: String? = nil) {
+        dismissOmniboxSuggestions()
+        if let window {
+            if let editor = addressField.currentEditor(), window.firstResponder === editor {
+                window.makeFirstResponder(nil)
+            }
+            if addressField.currentEditor() != nil {
+                window.endEditing(for: addressField)
+            }
+        }
+        isAddressFieldFocused = false
+        updateAddressContainerAppearance()
+        if let syncURL {
+            currentURL = syncURL
+            if Self.isPrismNewTabURL(syncURL) {
+                addressField.stringValue = ""
+            } else {
+                addressField.stringValue = syncURL
+            }
+            updateLeadingOmniboxBadge(for: syncURL)
+        }
     }
 
     /// Updates the Brave-style outer bookmark ribbon button state (outline vs purple-blue filled).

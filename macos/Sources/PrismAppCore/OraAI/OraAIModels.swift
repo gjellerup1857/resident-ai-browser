@@ -1112,6 +1112,9 @@ public final class OraAIConfigStore: ObservableObject {
     }
 
     private func reloadSettingsIfExternal() {
+        // Ephemeral in-memory stores (`userDefaults == nil`, e.g. incognito or isolated test harnesses)
+        // have no backing UserDefaults to reload from; reloading `nil` would wipe in-memory mutations.
+        guard userDefaults != nil else { return }
         let reloaded = Self.loadSettings(from: userDefaults)
         if reloaded != settings {
             settings = reloaded
