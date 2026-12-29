@@ -1999,7 +1999,9 @@ public final class BrowserWindowController: NSWindowController,
                     // managed OAuth popup (`com.projectprism.cef.managed-oauth-popup`), preventing
                     // focus-suicide loops and `BrowserList::GetLastActive()` corruption.
                     if let keyWin = NSApp?.keyWindow {
-                        if keyWin.identifier?.rawValue == "com.projectprism.cef.managed-oauth-popup" {
+                        if let rawID = keyWin.identifier?.rawValue,
+                           rawID.hasPrefix("com.projectprism.cef.managed-")
+                        {
                             return
                         }
                         var ancestor: NSWindow? = keyWin

@@ -269,6 +269,43 @@ bool url_is_extension_or_devtools_scheme(const char *url) noexcept {
         || has_ascii_prefix_ci(url, "chrome://");
 }
 
+/// Returns true strictly for well-formed `chrome-extension://<32-char-a-p-id>/<path>` URLs
+/// created by installed MV3 extensions via `chrome.windows.create` (e.g. Bitwarden Passkey/FIDO2
+/// confirmation popouts `popup/index.html?...#/fido2`, vault unlock popouts, view-item popouts,
+/// or Web3 wallet approval popups). Rejects non-extension schemes, invalid IDs, control chars,
+/// and path traversal segments so rogue `http(s)`/`chrome://` frames remain strictly suppressed.
+bool is_allowed_extension_popout_url(const char *url) noexcept {
+    if (url == nullptr || !has_ascii_prefix_ci(url, "chrome-extension://")) {
+        return false;
+    }
+    static constexpr size_t kSchemeLen = 19; // strlen("chrome-extension://")
+    const char *host = url + kSchemeLen;
+    for (size_t i = 0; i < 32; ++i) {
+        const unsigned char c = static_cast<unsigned char>(host[i]);
+        const unsigned char lower = static_cast<unsigned char>(std::tolower(c));
+        if (lower < 'a' || lower > 'p') {
+            return false;
+        }
+    }
+    if (host[32] != '/') {
+        return false;
+    }
+    const char *rest = host + 33;
+    if (*rest == '\0') {
+        return false;
+    }
+    for (const char *p = rest; *p != '\0'; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c < 0x20U || c == 0x7FU) {
+            return false;
+        }
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\\' || p[2] == '\0')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool is_safe_pref_suffix(const char *suffix) noexcept {
     if (suffix == nullptr || suffix[0] == '\0') {
         return false;
@@ -4765,28 +4802,90 @@ void dispatch_suppressed_chrome_window_url_to_main(std::string url) {
     });
 }
 
-/// Suppresses any unmanaged top-level Chrome-style browser window created internally by CEF 156
-/// (e.g. `webstorePrivate` install dialog, extension `onInstalled` / `chrome.tabs.create` /
-/// `chrome.windows.create`), hiding and closing it immediately while forwarding valid `http(s)`
-/// URLs to Prism's native AppKit main window.
+/// Suppresses unmanaged top-level Chrome-style browser windows created internally by CEF
+/// (e.g. `webstorePrivate` install dialogs, extension `onInstalled` / `chrome.tabs.create`
+/// `http(s)` tabs), forwarding valid `http(s)` URLs to Prism's native AppKit main window —
+/// while explicitly PRESERVING legitimate `chrome-extension://<id>/...` popout windows created
+/// via `chrome.windows.create` (such as Bitwarden FIDO2 Passkey confirmation `vault_Fido2Popout`,
+/// vault unlock, view/edit cipher, and wallet signature prompts) with managed window tagging and
+/// neutral 100% zoom.
 class PrismChromeWindowSuppressorClient final : public CefClient,
                                                 public CefLifeSpanHandler,
                                                 public CefRequestHandler,
-                                                public CefDisplayHandler {
+                                                public CefDisplayHandler,
+                                                public CefLoadHandler {
 public:
     PrismChromeWindowSuppressorClient() = default;
 
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
     CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+    CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
 
     void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
         if (browser == nullptr) {
             return;
         }
+        const int browser_id = browser->GetIdentifier();
+        std::string initial_url;
         if (CefRefPtr<CefFrame> main_frame = browser->GetMainFrame(); main_frame != nullptr) {
-            forward_url_once(browser->GetIdentifier(), main_frame->GetURL().ToString());
+            initial_url = main_frame->GetURL().ToString();
         }
+
+        if (is_allowed_extension_popout_url(initial_url.c_str())) {
+            promote_to_allowed_extension_popout(browser);
+            return;
+        }
+
+        if (is_transient_blank_url(initial_url)) {
+            // `chrome.windows.create({ type: "popup", url: "chrome-extension://..." })` often
+            // delivers `OnAfterCreated` with an empty or `about:blank` main-frame URL right before
+            // `OnBeforeBrowse` navigates to `chrome-extension://...`. Park the window invisibly
+            // under a temporary managed tag for up to 500ms so legitimate extension Passkey/unlock
+            // popouts are promoted smoothly without flicker, while genuine orphan blank Chrome
+            // frames are deterministically closed on timeout.
+            {
+                std::lock_guard<std::mutex> lock(forwarded_mutex_);
+                pending_classification_ids_.insert(browser_id);
+            }
+            tag_window_as_pending_on_main(browser);
+
+            CefRefPtr<PrismChromeWindowSuppressorClient> self_ref(this);
+            CefRefPtr<CefBrowser> captured = browser;
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(500 * NSEC_PER_MSEC)),
+                dispatch_get_main_queue(),
+                ^{
+                    if (g_shutting_down.load(std::memory_order_acquire) || captured == nullptr) {
+                        return;
+                    }
+                    bool still_pending = false;
+                    {
+                        std::lock_guard<std::mutex> lock(self_ref->forwarded_mutex_);
+                        if (self_ref->allowed_extension_popout_ids_.count(browser_id) > 0) {
+                            return;
+                        }
+                        still_pending = (self_ref->pending_classification_ids_.erase(browser_id) > 0);
+                    }
+                    if (!still_pending) {
+                        return;
+                    }
+                    std::string latest_url;
+                    if (CefRefPtr<CefFrame> mf = captured->GetMainFrame(); mf != nullptr) {
+                        latest_url = mf->GetURL().ToString();
+                    }
+                    if (is_allowed_extension_popout_url(latest_url.c_str())) {
+                        self_ref->promote_to_allowed_extension_popout(captured);
+                        return;
+                    }
+                    self_ref->forward_url_once(browser_id, latest_url);
+                    hide_and_close_browser_on_main(captured);
+                }
+            );
+            return;
+        }
+
+        forward_url_once(browser_id, initial_url);
         hide_and_close_browser_on_main(browser);
     }
 
@@ -4794,8 +4893,11 @@ public:
         if (browser == nullptr) {
             return;
         }
+        const int browser_id = browser->GetIdentifier();
         std::lock_guard<std::mutex> lock(forwarded_mutex_);
-        forwarded_browser_ids_.erase(browser->GetIdentifier());
+        forwarded_browser_ids_.erase(browser_id);
+        allowed_extension_popout_ids_.erase(browser_id);
+        pending_classification_ids_.erase(browser_id);
     }
 
     bool OnBeforePopup(
@@ -4827,11 +4929,44 @@ public:
         bool /*user_gesture*/,
         bool /*is_redirect*/
     ) override {
-        if (browser != nullptr && frame != nullptr && frame->IsMain() && request != nullptr) {
-            const std::string url = request->GetURL().ToString();
-            forward_url_once(browser->GetIdentifier(), url);
-            hide_and_close_browser_on_main(browser);
+        if (browser == nullptr || frame == nullptr || request == nullptr) {
+            return true;
         }
+        const int browser_id = browser->GetIdentifier();
+        const std::string url = request->GetURL().ToString();
+
+        if (!frame->IsMain()) {
+            std::lock_guard<std::mutex> lock(forwarded_mutex_);
+            const bool keep_alive =
+                allowed_extension_popout_ids_.count(browser_id) > 0
+                || pending_classification_ids_.count(browser_id) > 0;
+            return !keep_alive;
+        }
+
+        if (is_allowed_extension_popout_url(url.c_str())) {
+            promote_to_allowed_extension_popout(browser);
+            return false;
+        }
+
+        bool is_allowed_popout = false;
+        {
+            std::lock_guard<std::mutex> lock(forwarded_mutex_);
+            is_allowed_popout = (allowed_extension_popout_ids_.count(browser_id) > 0);
+            if (!is_allowed_popout) {
+                pending_classification_ids_.erase(browser_id);
+            }
+        }
+        if (is_allowed_popout) {
+            // Keep the extension popout open if the user clicks an external help/account link,
+            // routing the external http(s) URL to a managed tab in the main Prism window.
+            if (url_has_http_or_https_scheme(url)) {
+                dispatch_suppressed_chrome_window_url_to_main(url);
+            }
+            return true;
+        }
+
+        forward_url_once(browser_id, url);
+        hide_and_close_browser_on_main(browser);
         return true;
     }
 
@@ -4840,13 +4975,195 @@ public:
         CefRefPtr<CefFrame> frame,
         const CefString &url
     ) override {
-        if (browser != nullptr && frame != nullptr && frame->IsMain()) {
-            forward_url_once(browser->GetIdentifier(), url.ToString());
-            hide_and_close_browser_on_main(browser);
+        if (browser == nullptr || frame == nullptr || !frame->IsMain()) {
+            return;
+        }
+        const int browser_id = browser->GetIdentifier();
+        const std::string url_str = url.ToString();
+
+        if (is_allowed_extension_popout_url(url_str.c_str())) {
+            promote_to_allowed_extension_popout(browser);
+            return;
+        }
+        if (is_transient_blank_url(url_str)) {
+            std::lock_guard<std::mutex> lock(forwarded_mutex_);
+            if (pending_classification_ids_.count(browser_id) > 0
+                || allowed_extension_popout_ids_.count(browser_id) > 0) {
+                return;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(forwarded_mutex_);
+            if (allowed_extension_popout_ids_.count(browser_id) > 0) {
+                return;
+            }
+            pending_classification_ids_.erase(browser_id);
+        }
+        forward_url_once(browser_id, url_str);
+        hide_and_close_browser_on_main(browser);
+    }
+
+    void OnLoadStart(
+        CefRefPtr<CefBrowser> browser,
+        CefRefPtr<CefFrame> frame,
+        TransitionType /*transition_type*/
+    ) override {
+        if (browser == nullptr || frame == nullptr || !frame->IsMain()) {
+            return;
+        }
+        if (is_allowed_popout_id(browser->GetIdentifier())) {
+            if (CefRefPtr<CefBrowserHost> host = browser->GetHost(); host != nullptr) {
+                host->SetZoomLevel(0.0);
+            }
+        }
+    }
+
+    void OnLoadEnd(
+        CefRefPtr<CefBrowser> browser,
+        CefRefPtr<CefFrame> frame,
+        int /*httpStatusCode*/
+    ) override {
+        if (browser == nullptr || frame == nullptr || !frame->IsMain()) {
+            return;
+        }
+        if (is_allowed_popout_id(browser->GetIdentifier())) {
+            if (CefRefPtr<CefBrowserHost> host = browser->GetHost(); host != nullptr) {
+                host->SetZoomLevel(0.0);
+            }
+            reveal_allowed_extension_popout_on_main(browser, false);
         }
     }
 
 private:
+    static bool is_transient_blank_url(const std::string &url) noexcept {
+        return url.empty() || url == "about:blank";
+    }
+
+    bool is_allowed_popout_id(int browser_id) {
+        std::lock_guard<std::mutex> lock(forwarded_mutex_);
+        return allowed_extension_popout_ids_.count(browser_id) > 0;
+    }
+
+    static NSWindow *resolve_top_nswindow_for_browser(CefRefPtr<CefBrowser> browser) {
+        if (browser == nullptr) {
+            return nil;
+        }
+        if (CefRefPtr<CefBrowserView> bv = CefBrowserView::GetForBrowser(browser); bv != nullptr) {
+            if (CefRefPtr<CefWindow> cef_win = bv->GetWindow(); cef_win != nullptr) {
+                CefWindowHandle wh = cef_win->GetWindowHandle();
+                id rawObj = (wh != nullptr) ? (__bridge id)wh : nil;
+                if ([rawObj isKindOfClass:[NSWindow class]]) {
+                    return (NSWindow *)rawObj;
+                }
+                if ([rawObj isKindOfClass:[NSView class]]) {
+                    return ((NSView *)rawObj).window;
+                }
+            }
+        }
+        if (CefRefPtr<CefBrowserHost> host = browser->GetHost(); host != nullptr) {
+            CefWindowHandle wh = host->GetWindowHandle();
+            id rawObj = (wh != nullptr) ? (__bridge id)wh : nil;
+            if ([rawObj isKindOfClass:[NSWindow class]]) {
+                return (NSWindow *)rawObj;
+            }
+            if ([rawObj isKindOfClass:[NSView class]]) {
+                return ((NSView *)rawObj).window;
+            }
+        }
+        return nil;
+    }
+
+    static void tag_window_as_pending_on_main(CefRefPtr<CefBrowser> browser) {
+        if (browser == nullptr) {
+            return;
+        }
+        CefRefPtr<CefBrowser> captured = browser;
+        auto applyPending = ^{
+            if (g_shutting_down.load(std::memory_order_acquire) || captured == nullptr) {
+                return;
+            }
+            NSWindow *topWin = resolve_top_nswindow_for_browser(captured);
+            if (topWin != nil) {
+                if (![topWin.identifier isEqualToString:@"com.projectprism.cef.managed-extension-popout"]) {
+                    topWin.identifier = @"com.projectprism.cef.managed-pending-popout";
+                    topWin.alphaValue = 0.0;
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            applyPending();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), applyPending);
+        }
+    }
+
+    static void reveal_allowed_extension_popout_on_main(
+        CefRefPtr<CefBrowser> browser,
+        bool bring_to_front
+    ) {
+        if (browser == nullptr) {
+            return;
+        }
+        CefRefPtr<CefBrowser> captured = browser;
+        auto applyReveal = ^{
+            if (g_shutting_down.load(std::memory_order_acquire) || captured == nullptr) {
+                return;
+            }
+            if (CefRefPtr<CefBrowserHost> host = captured->GetHost(); host != nullptr) {
+                host->SetZoomLevel(0.0);
+                if (bring_to_front) {
+                    host->SetFocus(true);
+                }
+            }
+            NSWindow *topWin = resolve_top_nswindow_for_browser(captured);
+            if (topWin != nil) {
+                // Tag BEFORE revealing so PrismAppDelegate's unexpected-window guard always
+                // whitelists this legitimate extension popout (e.g. Bitwarden Passkey / FIDO2).
+                topWin.identifier = @"com.projectprism.cef.managed-extension-popout";
+                topWin.releasedWhenClosed = NO;
+                topWin.alphaValue = 1.0;
+                if (bring_to_front) {
+                    [topWin makeKeyAndOrderFront:nil];
+                }
+            }
+            if (bring_to_front) {
+                if (CefRefPtr<CefBrowserView> bv = CefBrowserView::GetForBrowser(captured);
+                    bv != nullptr) {
+                    if (CefRefPtr<CefWindow> cef_win = bv->GetWindow();
+                        cef_win != nullptr && !cef_win->IsClosed()) {
+                        if (!cef_win->IsVisible()) {
+                            cef_win->Show();
+                        }
+                        if (!cef_win->IsActive()) {
+                            cef_win->Activate();
+                        }
+                    }
+                    bv->RequestFocus();
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            applyReveal();
+        }
+        // Re-apply once on the next main run-loop turn in case the native NSWindow was still
+        // attaching during `OnAfterCreated` / early `OnBeforeBrowse`.
+        dispatch_async(dispatch_get_main_queue(), applyReveal);
+    }
+
+    void promote_to_allowed_extension_popout(CefRefPtr<CefBrowser> browser) {
+        if (browser == nullptr) {
+            return;
+        }
+        const int browser_id = browser->GetIdentifier();
+        bool newly_promoted = false;
+        {
+            std::lock_guard<std::mutex> lock(forwarded_mutex_);
+            pending_classification_ids_.erase(browser_id);
+            newly_promoted = allowed_extension_popout_ids_.insert(browser_id).second;
+        }
+        reveal_allowed_extension_popout_on_main(browser, newly_promoted);
+    }
+
     void forward_url_once(int browser_id, const std::string &raw_url) {
         if (!url_has_http_or_https_scheme(raw_url)) {
             return;
@@ -4869,18 +5186,10 @@ private:
             if (captured == nullptr) {
                 return;
             }
-            CefRefPtr<CefBrowserHost> host = captured->GetHost();
-            if (host == nullptr) {
-                return;
-            }
-            CefWindowHandle win_handle = host->GetWindowHandle();
-            if (win_handle != nullptr) {
-                NSView *cefView = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(win_handle);
-                NSWindow *topWin = cefView.window;
-                if (topWin != nil) {
-                    topWin.alphaValue = 0.0;
-                    [topWin orderOut:nil];
-                }
+            NSWindow *topWin = resolve_top_nswindow_for_browser(captured);
+            if (topWin != nil) {
+                topWin.alphaValue = 0.0;
+                [topWin orderOut:nil];
             }
         };
         if ([NSThread isMainThread]) {
@@ -4903,6 +5212,8 @@ private:
 
     std::mutex forwarded_mutex_;
     std::unordered_set<int> forwarded_browser_ids_;
+    std::unordered_set<int> allowed_extension_popout_ids_;
+    std::unordered_set<int> pending_classification_ids_;
     IMPLEMENT_REFCOUNTING(PrismChromeWindowSuppressorClient);
 };
 
@@ -10965,6 +11276,10 @@ static bool set_staged_pref_and_dispatch(const char *key, StagedPrefValue val) {
 
 bool prism_cef_runtime_is_allowed_pref_key(const char *key) {
     return is_allowed_browser_pref_key(key);
+}
+
+bool prism_cef_is_allowed_extension_popout_url(const char *url) {
+    return is_allowed_extension_popout_url(url);
 }
 
 bool prism_cef_runtime_set_pref_bool(const char *key, bool value) {

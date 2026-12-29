@@ -1029,6 +1029,12 @@ void prism_cef_host_set_focus_ex(
 /// `prism_cef_runtime_set_pref_{bool,int,string}`.
 bool prism_cef_runtime_is_allowed_pref_key(const char * _Nullable key);
 
+/// Returns `true` if `url` is a legitimate `chrome-extension://<32-char-id>/...` extension
+/// popout URL (such as Bitwarden Passkey / FIDO2 confirmation `vault_Fido2Popout`, vault unlock,
+/// or wallet signature popups created via `chrome.windows.create`) that MUST be preserved as a
+/// managed native popup window instead of being suppressed by `PrismChromeWindowSuppressorClient`.
+bool prism_cef_is_allowed_extension_popout_url(const char * _Nullable url);
+
 /// Applies a whitelisted boolean preference to both Global and Incognito CEF RequestContexts
 /// (and stages it before `prism_cef_runtime_initialize()` if not yet initialized).
 bool prism_cef_runtime_set_pref_bool(const char * _Nullable key, bool value);

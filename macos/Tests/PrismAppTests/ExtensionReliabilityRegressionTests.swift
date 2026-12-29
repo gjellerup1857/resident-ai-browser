@@ -670,4 +670,65 @@ struct ExtensionReliabilityRegressionTests {
             : ""
         #expect(!extScript.contains(TypographyAndZoomApplier.injectedStyleElementID))
     }
+
+    // MARK: 10. Bitwarden Passkey / FIDO2 Popout Window Preservation (`chrome.windows.create`)
+
+    @Test("prism_cef_is_allowed_extension_popout_url preserves Bitwarden Passkey/FIDO2 popout URLs and rejects rogue http(s)/chrome/traversal URLs")
+    @MainActor
+    func bitwardenPasskeyPopoutURLAndManagedWindowWhitelist() {
+        func check(_ url: String) -> Bool {
+            url.withCString { prism_cef_is_allowed_extension_popout_url($0) }
+        }
+
+        // Legitimate Bitwarden Passkey (FIDO2), unlock, and view-item popouts created via `chrome.windows.create`.
+        let bitwardenFido2URL =
+            "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html?uilocation=popout&singleActionPopout=vault_Fido2Popout_abc123#/fido2?sessionId=abc123&fallbackSupported=true"
+        let bitwardenUnlockURL =
+            "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html?uilocation=popout&singleActionPopout=vault_unlock"
+        let musePanelURL =
+            "chrome-extension://jnakhhjmpmoohbjgfccbccfoifnmbdjd/panel/index.html"
+
+        #expect(check(bitwardenFido2URL) == true)
+        #expect(check(bitwardenUnlockURL) == true)
+        #expect(check(musePanelURL) == true)
+
+        // Rogue / invalid / non-extension URLs MUST remain suppressed by `PrismChromeWindowSuppressorClient`.
+        #expect(prism_cef_is_allowed_extension_popout_url(nil) == false)
+        #expect(check("") == false)
+        #expect(check("about:blank") == false)
+        #expect(check("https://chromewebstore.google.com/detail/bitwarden/nngceckbapebfimnlniiiahkandclblb") == false)
+        #expect(check("http://127.0.0.1:8080/popup") == false)
+        #expect(check("chrome://settings") == false)
+        #expect(check("javascript:alert(1)") == false)
+        #expect(check("chrome-extension://invalidshortid/popup.html") == false)
+        #expect(check("chrome-extension://nngceckbapebfimnlniiiahkandclblz/popup.html") == false) // 'z' outside [a-p]
+        #expect(check("chrome-extension://nngceckbapebfimnlniiiahkandclblb/") == false) // empty resource path
+        #expect(check("chrome-extension://nngceckbapebfimnlniiiahkandclblb/../etc/passwd") == false) // traversal
+
+        // Managed extension popout & pending-classification identifiers MUST be whitelisted by PrismAppDelegate.
+        final class MockBridgedContentView: NSView {}
+        let popoutWin = ChromeTestNativeWidgetMacNSWindow(
+            contentRect: NSRect(x: -3100, y: -3100, width: 400, height: 570),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        popoutWin.isReleasedWhenClosed = false
+        popoutWin.contentView = MockBridgedContentView(frame: NSRect(x: 0, y: 0, width: 400, height: 570))
+        popoutWin.identifier = NSUserInterfaceItemIdentifier("com.projectprism.cef.managed-extension-popout")
+        defer { popoutWin.orderOut(nil) }
+        #expect(PrismAppDelegate.isUnexpectedChromiumWindow(popoutWin) == false)
+
+        let pendingWin = ChromeTestNativeWidgetMacNSWindow(
+            contentRect: NSRect(x: -3050, y: -3050, width: 400, height: 570),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        pendingWin.isReleasedWhenClosed = false
+        pendingWin.contentView = MockBridgedContentView(frame: NSRect(x: 0, y: 0, width: 400, height: 570))
+        pendingWin.identifier = NSUserInterfaceItemIdentifier("com.projectprism.cef.managed-pending-popout")
+        defer { pendingWin.orderOut(nil) }
+        #expect(PrismAppDelegate.isUnexpectedChromiumWindow(pendingWin) == false)
+    }
 }
