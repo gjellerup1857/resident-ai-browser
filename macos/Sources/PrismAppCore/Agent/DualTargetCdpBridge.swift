@@ -1038,6 +1038,7 @@ public final class DualTargetCdpBridge {
 
     private var attachedHostsByPointer: [UInt: AttachedHostEntry] = [:]
     private var mainTabRevisions: [String: MainTabRevisionState] = [:]
+    private var backgroundFocusEmulationDepth: [String: Int] = [:]
     private var sidePanelLastURL: String = ""
     private var sidePanelCdpSnapshotsByRev: [UInt64: [String]] = [:]
     private var sidePanelIndexedElements: [UInt32: IndexedAxElementRef] = [:]
@@ -1096,6 +1097,25 @@ public final class DualTargetCdpBridge {
     /// Returns whether `url` is currently blocked by Zero-AI policy (live against `coreService`).
     public func isZeroAiBlocked(url: String) -> Bool {
         zeroAiEvaluator.isBlocked(url: url, policy: coreService.getSecurityPolicy())
+    }
+
+    /// Optional unified observer notified whenever ANY AI caller reads, acts on, or runs DSL
+    /// against a live browser tab so the window can automatically group and highlight AI-controlled
+    /// tabs without switching the user's active tab or stealing focus.
+    public var onAiTargetActivity: (@MainActor (_ targetID: String, _ source: String) -> Void)?
+
+    /// Emits an AI tab-control activity notification resolving `@active_tab` to its concrete tab ID.
+    public func notifyAiTargetActivity(targetID: String, source: String = "AI") {
+        let resolvedID: String
+        if targetID == DualTargetConstants.activeTabTargetID,
+           let active = hostProvider?.activeMainTabTarget
+        {
+            resolvedID = active.targetID
+        } else {
+            resolvedID = targetID
+        }
+        guard resolvedID != DualTargetConstants.sidePanelTargetID else { return }
+        onAiTargetActivity?(resolvedID, source)
     }
 
     /// Resolves and activates the target tab or side panel via `hostProvider`.
@@ -1676,6 +1696,7 @@ public final class DualTargetCdpBridge {
         maxTokens: UInt32 = 2048
     ) throws -> ReadPageResponse {
         let snapshot = resolveTargetSnapshot(for: targetID)
+        notifyAiTargetActivity(targetID: snapshot?.targetID ?? targetID, source: "AI")
 
         // SidePanel ALWAYS routes directly through Rust `PrismCoreService.readPage` first so
         // `ZeroAiDomain`, `SidePanelAiDisabled`, and cross-pane taint recording are enforced by Rust.
@@ -1825,6 +1846,7 @@ public final class DualTargetCdpBridge {
         timeoutSeconds: TimeInterval = 3.5
     ) async throws -> ReadPageResponse {
         var snapshot = resolveTargetSnapshot(for: targetID)
+        notifyAiTargetActivity(targetID: snapshot?.targetID ?? targetID, source: "AI")
         let isSidePanel = (targetID == DualTargetConstants.sidePanelTargetID || snapshot?.kind == .sidePanel)
 
         // 1. Strict Zero-AI & SidePanel AI-Read gate BEFORE touching CEF or waiting on load.
@@ -1970,6 +1992,7 @@ public final class DualTargetCdpBridge {
         visualPoint: CGPoint? = nil,
         surfaceMetadata: ActionSurfaceMetadata? = nil
     ) throws -> ActionResult {
+        notifyAiTargetActivity(targetID: request.targetId, source: "AI")
         let result = try authorizeAndCommitAction(
             request,
             surfaceMetadata: surfaceMetadata
@@ -1989,6 +2012,7 @@ public final class DualTargetCdpBridge {
         surfaceMetadata: ActionSurfaceMetadata? = nil,
         timeoutSeconds: TimeInterval = 2.0
     ) async throws -> ActionResult {
+        notifyAiTargetActivity(targetID: request.targetId, source: "AI")
         let result = try authorizeAndCommitAction(
             request,
             surfaceMetadata: surfaceMetadata
@@ -2332,11 +2356,21 @@ public final class DualTargetCdpBridge {
                let payload = response.payloadJSON,
                let parsed = Self.extractReadableContentWithIndex(fromCdpPayload: payload, mode: .axTree)
             {
-                let extracted = parsed.content
+                var extracted = parsed.content
                 let lineCount = Self.normalizedSnapshotLines(from: extracted).count
                 if lineCount >= 3 {
                     if !parsed.elements.isEmpty {
                         storeIndexedElements(parsed.elements, for: targetID)
+                    }
+                    // For canvas-rendered apps (e.g. Lark Sheets, Google Sheets, Figma), AXTree
+                    // often exposes only outer toolbar chrome or stale loading placeholders.
+                    // Run a lightweight canvas/iframe diagnostic so AI never misdiagnoses a
+                    // rendered canvas spreadsheet as a blank/loading screen.
+                    if let canvasBanner = await captureCanvasPageDiagnosticsAsync(
+                        targetID: targetID,
+                        timeoutSeconds: min(perCallTimeout, 1.5)
+                    ), !canvasBanner.isEmpty {
+                        extracted = "\(canvasBanner)\n\n\(extracted)"
                     }
                     return extracted
                 }
@@ -2356,6 +2390,12 @@ public final class DualTargetCdpBridge {
                 }
                 if !parsed.elements.isEmpty {
                     storeIndexedElements(parsed.elements, for: targetID)
+                }
+                if let canvasBanner = await captureCanvasPageDiagnosticsAsync(
+                    targetID: targetID,
+                    timeoutSeconds: min(perCallTimeout, 1.5)
+                ), !canvasBanner.isEmpty {
+                    extracted = "\(canvasBanner)\n\n\(extracted)"
                 }
                 return extracted
             }
@@ -2454,13 +2494,108 @@ public final class DualTargetCdpBridge {
         return nil
     }
 
-    private static let liveReaderExtractionJS: String = """
+    private func captureCanvasPageDiagnosticsAsync(
+        targetID: String,
+        timeoutSeconds: TimeInterval
+    ) async -> String? {
+        let params: [String: Any] = [
+            "expression": Self.liveCanvasDiagnosticsJS,
+            "returnByValue": true,
+            "awaitPromise": false,
+        ]
+        guard let record = try? await dispatchCdp(
+            targetID: targetID,
+            method: "Runtime.evaluate",
+            paramsJSON: Self.encodeJSON(params),
+            timeoutSeconds: timeoutSeconds
+        ),
+              let response = record.response,
+              response.ok,
+              let payload = response.payloadJSON
+        else {
+            return nil
+        }
+        return Self.extractRuntimeEvaluateStringValue(fromCdpPayload: payload)
+    }
+
+    /// Lightweight diagnostic detecting `<canvas>`-rendered web apps (Lark Sheets, Google Sheets,
+    /// Excel Online, Figma, Miro) across the top document and same-origin iframes, returning a clear
+    /// structured notice + active sheet/cell metadata so AI calls `prism_screenshot_viewport` or
+    /// `prism_capture_screenshot` instead of falsely assuming the page is still loading.
+    public static let liveCanvasDiagnosticsJS: String = """
+    (function(){
+      try{
+        var collectDocs=function(rootDoc,acc,depth){
+          if(!rootDoc||depth>3){return;}
+          acc.push(rootDoc);
+          var iframes=rootDoc.querySelectorAll?rootDoc.querySelectorAll('iframe'):[];
+          for(var i=0;i<iframes.length&&acc.length<12;i++){
+            try{
+              var cd=iframes[i].contentDocument;
+              if(cd&&cd.documentElement){collectDocs(cd,acc,depth+1);}
+            }catch(_e){}
+          }
+        };
+        var docs=[];
+        collectDocs(document,docs,0);
+        var vw=Math.max(window.innerWidth||0,1);
+        var vh=Math.max(window.innerHeight||0,1);
+        var largeCanvases=[];
+        var formulaHints=[];
+        var activeSheetTabs=[];
+        for(var d=0;d<docs.length;d++){
+          var doc=docs[d];
+          var canvases=doc.querySelectorAll?doc.querySelectorAll('canvas'):[];
+          for(var c=0;c<canvases.length;c++){
+            var cv=canvases[c];
+            var st=window.getComputedStyle?window.getComputedStyle(cv):null;
+            if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){continue;}
+            var r=cv.getBoundingClientRect?cv.getBoundingClientRect():{width:0,height:0};
+            var w=Math.max(r.width||0,cv.clientWidth||0);
+            var h=Math.max(r.height||0,cv.clientHeight||0);
+            if(w>=300&&h>=200){
+              largeCanvases.push(Math.round(w)+'x'+Math.round(h));
+            }
+          }
+          var inputs=doc.querySelectorAll?doc.querySelectorAll('input[type="text"],[role="textbox"],[contenteditable="true"],[class*="formula"],[class*="cell-address"],[class*="name-box"]'):[];
+          for(var k=0;k<inputs.length&&formulaHints.length<6;k++){
+            var inp=inputs[k];
+            var val=String(inp.value!==undefined&&inp.value!==null?inp.value:(inp.innerText||inp.textContent||'')).replace(/\\s+/g,' ').trim();
+            if(val&&val.length<=160&&formulaHints.indexOf(val)<0){
+              var cls=String(inp.className||'')+' '+String(inp.getAttribute&&inp.getAttribute('aria-label')||'');
+              if(/formula|cell|name-box|address|bar|fx|sheet|input/i.test(cls)||/^[A-Z]{1,3}[0-9]{1,6}(:[A-Z]{1,3}[0-9]{1,6})?$/.test(val)){
+                formulaHints.push(val);
+              }
+            }
+          }
+          var tabs=doc.querySelectorAll?doc.querySelectorAll('[role="tab"],[class*="sheet-tab"],[class*="tab-item"]'):[];
+          for(var t=0;t<tabs.length&&activeSheetTabs.length<8;t++){
+            var tb=tabs[t];
+            var label=String(tb.innerText||tb.textContent||'').replace(/\\s+/g,' ').trim();
+            if(label&&label.length<=48&&activeSheetTabs.indexOf(label)<0){
+              activeSheetTabs.push(label);
+            }
+          }
+        }
+        if(largeCanvases.length===0){return '';}
+        var lines=[
+          '[Prism Canvas-Rendered Page Notice]',
+          'This page has finished rendering its primary content inside HTML <canvas> ('+largeCanvases.slice(0,4).join(', ')+'; viewport '+Math.round(vw)+'x'+Math.round(vh)+'), typical of spreadsheets/editors (Lark Sheets, Google Sheets, Excel Online, Figma).',
+          'DOM/AX text extraction only sees outer chrome/toolbars and cannot read cells painted on <canvas>. DO NOT assume the page is still loading or blank.',
+          'ACTION REQUIRED: Call `prism_screenshot_viewport` (or `prism_capture_screenshot`) on this target_id now to visually read the rendered cells, rows, and values directly as an image.'
+        ];
+        if(activeSheetTabs.length>0){lines.push('Detected sheet tabs: '+activeSheetTabs.join(' | '));}
+        if(formulaHints.length>0){lines.push('Detected cell/formula bar values: '+formulaHints.join(' | '));}
+        return lines.join('\\n');
+      }catch(e){return '';}
+    })()
+    """
+
+    public static let liveReaderExtractionJS: String = """
     (function(){
       try{
         var title=String(document.title||'').trim();
         var url=String(location.href||'');
-        var root=document.querySelector('main,article,[role="main"]')||document.body;
-        if(!root){return title?('# '+title+'\\n\\nURL: '+url):'';}
         var out=[];
         if(title){out.push('# '+title);}
         if(url){out.push('URL: '+url);}
@@ -2468,11 +2603,26 @@ public final class DualTargetCdpBridge {
         var seen={};
         var totalChars=0;
         var maxChars=28000;
+        var collectDocs=function(rootDoc,acc,depth){
+          if(!rootDoc||depth>3){return;}
+          acc.push(rootDoc);
+          var iframes=rootDoc.querySelectorAll?rootDoc.querySelectorAll('iframe'):[];
+          for(var i=0;i<iframes.length&&acc.length<12;i++){
+            try{
+              var cd=iframes[i].contentDocument;
+              if(cd&&cd.documentElement){collectDocs(cd,acc,depth+1);}
+            }catch(_e){}
+          }
+        };
         var isVisible=function(el){
           if(!el||el.nodeType!==1){return false;}
           if(el.hidden||el.getAttribute('aria-hidden')==='true'){return false;}
           var st=window.getComputedStyle?window.getComputedStyle(el):null;
           if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){return false;}
+          var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
+          if(r.width<=0&&r.height<=0&&!document.hidden&&((window.innerWidth||0)>0)){return false;}
+          var ident=(String(el.id||'')+' '+(typeof el.className==='string'?el.className:'')).toLowerCase();
+          if(/(^|[-_\\s])(skeleton|loading-mask|splash-loading|page-loading)([-_\\s]|$)/.test(ident)){return false;}
           return true;
         };
         var pushLine=function(line){
@@ -2482,31 +2632,62 @@ public final class DualTargetCdpBridge {
           out.push(clean);
           totalChars+=clean.length+1;
         };
-        var nodes=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,td,th,a[href],button');
-        for(var i=0;i<nodes.length&&totalChars<maxChars;i++){
-          var el=nodes[i];
-          if(!isVisible(el)){continue;}
-          var tag=el.tagName.toLowerCase();
-          var txt=String(el.innerText||el.textContent||'').replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
-          if(!txt||txt.length<2){continue;}
-          if(/^h[1-6]$/.test(tag)){
-            var lvl=parseInt(tag.charAt(1),10)||2;
-            pushLine(new Array(lvl+1).join('#')+' '+txt);
-          }else if(tag==='a'){
-            var href=el.href||'';
-            if(href&&/^https?:\\/\\//i.test(href)&&txt.length<=120){
-              pushLine('- ['+txt+']('+href+')');
-            }
-          }else if(tag==='li'){
-            pushLine('- '+txt);
-          }else if(tag==='button'){
-            if(txt.length<=80){pushLine('[Button: '+txt+']');}
-          }else{
-            pushLine(txt);
+        var docs=[];
+        collectDocs(document,docs,0);
+        var largeCanvases=[];
+        for(var d=0;d<docs.length;d++){
+          var canvases=docs[d].querySelectorAll?docs[d].querySelectorAll('canvas'):[];
+          for(var c=0;c<canvases.length;c++){
+            var cv=canvases[c];
+            var cst=window.getComputedStyle?window.getComputedStyle(cv):null;
+            if(cst&&(cst.display==='none'||cst.visibility==='hidden'||cst.opacity==='0')){continue;}
+            var cr=cv.getBoundingClientRect?cv.getBoundingClientRect():{width:0,height:0};
+            var cw=Math.max(cr.width||0,cv.clientWidth||0);
+            var ch=Math.max(cr.height||0,cv.clientHeight||0);
+            if(cw>=300&&ch>=200){largeCanvases.push(Math.round(cw)+'x'+Math.round(ch));}
           }
         }
-        if(out.length<=3&&root.innerText){
-          var rawLines=String(root.innerText).split(/\\r?\\n/);
+        if(largeCanvases.length>0){
+          pushLine('[Prism Canvas-Rendered Page Notice] Primary content is rendered on <canvas> ('+largeCanvases.slice(0,4).join(', ')+'; e.g. Lark Sheets, Google Sheets, Figma). DOM text only reflects outer toolbars; call `prism_screenshot_viewport` or `prism_capture_screenshot` to visually inspect all rendered spreadsheet cells and content.');
+        }
+        var selector='h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,td,th,[role="gridcell"],[role="cell"],[role="columnheader"],[role="rowheader"],a[href],button';
+        var scanRoot=function(root){
+          if(!root||!root.querySelectorAll){return;}
+          var nodes=root.querySelectorAll(selector);
+          for(var i=0;i<nodes.length&&totalChars<maxChars;i++){
+            var el=nodes[i];
+            if(!isVisible(el)){continue;}
+            var tag=el.tagName.toLowerCase();
+            var txt=String(el.innerText||el.textContent||'').replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
+            if(!txt||txt.length<2){continue;}
+            if(/^h[1-6]$/.test(tag)){
+              var lvl=parseInt(tag.charAt(1),10)||2;
+              pushLine(new Array(lvl+1).join('#')+' '+txt);
+            }else if(tag==='a'){
+              var href=el.href||'';
+              if(href&&/^https?:\\/\\//i.test(href)&&txt.length<=120){
+                pushLine('- ['+txt+']('+href+')');
+              }
+            }else if(tag==='li'){
+              pushLine('- '+txt);
+            }else if(tag==='button'){
+              if(txt.length<=80){pushLine('[Button: '+txt+']');}
+            }else{
+              pushLine(txt);
+            }
+          }
+        };
+        for(var d2=0;d2<docs.length&&totalChars<maxChars;d2++){
+          var mainRoot=(d2===0?(docs[d2].querySelector('main,article,[role="main"]')||docs[d2].body):docs[d2].body);
+          scanRoot(mainRoot);
+          var allEls=mainRoot&&mainRoot.querySelectorAll?mainRoot.querySelectorAll('*'):[];
+          for(var s=0;s<allEls.length&&totalChars<maxChars;s++){
+            if(allEls[s].shadowRoot){scanRoot(allEls[s].shadowRoot);}
+          }
+        }
+        var bodyRoot=document.querySelector('main,article,[role="main"]')||document.body;
+        if(out.length<=4&&bodyRoot&&bodyRoot.innerText){
+          var rawLines=String(bodyRoot.innerText).split(/\\r?\\n/);
           for(var j=0;j<rawLines.length&&totalChars<maxChars;j++){
             pushLine(rawLines[j]);
           }
@@ -2516,7 +2697,7 @@ public final class DualTargetCdpBridge {
     })()
     """
 
-    private static let liveAxOutlineExtractionJS: String = """
+    public static let liveAxOutlineExtractionJS: String = """
     (function(){
       try{
         var title=String(document.title||'').trim();
@@ -2526,63 +2707,98 @@ public final class DualTargetCdpBridge {
         nodeMap[1]=document.documentElement||document.body;
         var idx=2;
         var seen={};
+        var collectDocs=function(rootDoc,acc,depth){
+          if(!rootDoc||depth>3){return;}
+          acc.push(rootDoc);
+          var iframes=rootDoc.querySelectorAll?rootDoc.querySelectorAll('iframe'):[];
+          for(var i=0;i<iframes.length&&acc.length<12;i++){
+            try{
+              var cd=iframes[i].contentDocument;
+              if(cd&&cd.documentElement){collectDocs(cd,acc,depth+1);}
+            }catch(_e){}
+          }
+        };
         var isVisible=function(el){
           if(!el||el.nodeType!==1){return false;}
           if(el.hidden||el.getAttribute('aria-hidden')==='true'){return false;}
           var st=window.getComputedStyle?window.getComputedStyle(el):null;
-          if(st&&(st.display==='none'||st.visibility==='hidden')){return false;}
+          if(st&&(st.display==='none'||st.visibility==='hidden'||st.opacity==='0')){return false;}
+          var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
+          if(r.width<=0&&r.height<=0&&!document.hidden&&((window.innerWidth||0)>0)){return false;}
           return true;
         };
-        var labelForInput=function(el){
+        var labelForInput=function(doc,el){
           var id=el.getAttribute('id');
           if(id&&typeof CSS!=='undefined'&&CSS.escape){
-            var lbl=document.querySelector('label[for="'+CSS.escape(id)+'"]');
+            var lbl=doc.querySelector('label[for="'+CSS.escape(id)+'"]');
             if(lbl){return String(lbl.innerText||lbl.textContent||'').trim();}
           }
           var closest=el.closest?el.closest('label'):null;
           if(closest){return String(closest.innerText||closest.textContent||'').trim();}
           return '';
         };
-        var els=document.querySelectorAll('h1,h2,h3,h4,p,li,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="heading"],[role="tab"],[role="menuitem"],[role="combobox"],[role="textbox"],[contenteditable="true"]');
-        for(var i=0;i<els.length&&idx<=240;i++){
-          var el=els[i];
-          if(!isVisible(el)){continue;}
-          var tag=el.tagName.toLowerCase();
-          if(tag==='input'&&String(el.type||'').toLowerCase()==='hidden'){continue;}
-          var role=el.getAttribute('role')||'';
-          if(!role){
-            if(/^h[1-4]$/.test(tag)){role='heading';}
-            else if(tag==='a'){role='link';}
-            else if(tag==='button'){role='button';}
-            else if(tag==='input'||tag==='textarea'){
-              var itype=String(el.type||'').toLowerCase();
-              if(itype==='submit'||itype==='button'||itype==='reset'){role='button';}
-              else if(itype==='checkbox'){role='checkbox';}
-              else if(itype==='radio'){role='radio';}
-              else if(itype==='search'){role='searchbox';}
-              else{role='textbox';}
-            }
-            else if(tag==='select'){role='combobox';}
-            else if(tag==='li'){role='listitem';}
-            else if(el.isContentEditable){role='textbox';}
-            else{role='text';}
+        var docs=[];
+        collectDocs(document,docs,0);
+        var largeCanvases=[];
+        for(var d=0;d<docs.length;d++){
+          var cvs=docs[d].querySelectorAll?docs[d].querySelectorAll('canvas'):[];
+          for(var c=0;c<cvs.length;c++){
+            var cv=cvs[c];
+            var cst=window.getComputedStyle?window.getComputedStyle(cv):null;
+            if(cst&&(cst.display==='none'||cst.visibility==='hidden'||cst.opacity==='0')){continue;}
+            var cr=cv.getBoundingClientRect?cv.getBoundingClientRect():{width:0,height:0};
+            var cw=Math.max(cr.width||0,cv.clientWidth||0);
+            var ch=Math.max(cr.height||0,cv.clientHeight||0);
+            if(cw>=300&&ch>=200){largeCanvases.push(Math.round(cw)+'x'+Math.round(ch));}
           }
-          var isFormEl=(tag==='input'||tag==='textarea'||tag==='select'||el.isContentEditable);
-          var rawName=el.getAttribute('aria-label')
-            ||(isFormEl?(el.getAttribute('placeholder')||labelForInput(el)||el.getAttribute('title')||el.getAttribute('name')||el.getAttribute('id')||''):'')
-            ||el.innerText||el.textContent||el.getAttribute('placeholder')||el.getAttribute('title')||'';
-          var name=String(rawName).replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
-          if(!name&&isFormEl){name=tag+(el.type?(':'+el.type):'');}
-          if(!name){continue;}
-          if(name.length>220){name=name.slice(0,220)+'…';}
-          var key=isFormEl?(role+'|'+name+'|'+idx):(role+'|'+name);
-          if(seen[key]){continue;}
-          seen[key]=true;
-          nodeMap[idx]=el;
-          var extra='';
-          if(tag==='a'&&el.href&&/^https?:\\/\\//i.test(el.href)){extra=' ('+el.href+')';}
-          lines.push('['+idx+'] '+role+' "'+name.replace(/"/g,'\\\\"')+'"'+extra);
-          idx++;
+        }
+        if(largeCanvases.length>0){
+          lines.unshift('[Prism Canvas-Rendered Page Notice] Primary content is painted on <canvas> ('+largeCanvases.slice(0,4).join(', ')+'; e.g. Lark Sheets, Google Sheets, Figma). Call `prism_screenshot_viewport` or `prism_capture_screenshot` to visually read cells and tables instead of assuming the page is loading.');
+        }
+        var sel='h1,h2,h3,h4,p,li,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="heading"],[role="tab"],[role="menuitem"],[role="combobox"],[role="textbox"],[role="gridcell"],[role="cell"],[contenteditable="true"]';
+        for(var d2=0;d2<docs.length&&idx<=240;d2++){
+          var doc=docs[d2];
+          var els=doc.querySelectorAll?doc.querySelectorAll(sel):[];
+          for(var i=0;i<els.length&&idx<=240;i++){
+            var el=els[i];
+            if(!isVisible(el)){continue;}
+            var tag=el.tagName.toLowerCase();
+            if(tag==='input'&&String(el.type||'').toLowerCase()==='hidden'){continue;}
+            var role=el.getAttribute('role')||'';
+            if(!role){
+              if(/^h[1-4]$/.test(tag)){role='heading';}
+              else if(tag==='a'){role='link';}
+              else if(tag==='button'){role='button';}
+              else if(tag==='input'||tag==='textarea'){
+                var itype=String(el.type||'').toLowerCase();
+                if(itype==='submit'||itype==='button'||itype==='reset'){role='button';}
+                else if(itype==='checkbox'){role='checkbox';}
+                else if(itype==='radio'){role='radio';}
+                else if(itype==='search'){role='searchbox';}
+                else{role='textbox';}
+              }
+              else if(tag==='select'){role='combobox';}
+              else if(tag==='li'){role='listitem';}
+              else if(el.isContentEditable){role='textbox';}
+              else{role='text';}
+            }
+            var isFormEl=(tag==='input'||tag==='textarea'||tag==='select'||el.isContentEditable);
+            var rawName=el.getAttribute('aria-label')
+              ||(isFormEl?(el.getAttribute('placeholder')||labelForInput(doc,el)||el.getAttribute('title')||el.getAttribute('name')||el.getAttribute('id')||''):'')
+              ||el.innerText||el.textContent||el.getAttribute('placeholder')||el.getAttribute('title')||'';
+            var name=String(rawName).replace(/[\\t\\r\\n]+/g,' ').replace(/\\s{2,}/g,' ').trim();
+            if(!name&&isFormEl){name=tag+(el.type?(':'+el.type):'');}
+            if(!name){continue;}
+            if(name.length>220){name=name.slice(0,220)+'…';}
+            var key=isFormEl?(role+'|'+name+'|'+idx):(role+'|'+name);
+            if(seen[key]){continue;}
+            seen[key]=true;
+            nodeMap[idx]=el;
+            var extra='';
+            if(tag==='a'&&el.href&&/^https?:\\/\\//i.test(el.href)){extra=' ('+el.href+')';}
+            lines.push('['+idx+'] '+role+' "'+name.replace(/"/g,'\\\\"')+'"'+extra);
+            idx++;
+          }
         }
         window.__prismNodeMap=nodeMap;
         return lines.join('\\n');
@@ -2630,6 +2846,59 @@ public final class DualTargetCdpBridge {
         let indexedRef = request.nodeId.flatMap { lookupIndexedElement(nodeID: $0, targetID: request.targetId) }
         let shouldResolveLiveDom = (request.nodeId != nil)
             && (indexedRef != nil || prism_cef_runtime_backend_kind() == .liveCef)
+
+        // When an AI interacts with a non-active background tab, emulate renderer focus strictly
+        // inside that tab's isolated CDP session (refcounted per target so back-to-back clicks/typing
+        // never race) WITHOUT switching the user's active tab or stealing macOS window/keyboard focus.
+        let targetSnapshot = resolveTargetSnapshot(for: request.targetId)
+        let focusKey = targetSnapshot?.targetID ?? request.targetId
+        let emulateBackgroundFocus = (targetSnapshot?.isActive == false)
+            && (request.action == .click || request.action == .type || request.action == .select || request.action == .pressKey)
+            && prism_cef_runtime_backend_kind() == .liveCef
+        if emulateBackgroundFocus {
+            let nextDepth = (backgroundFocusEmulationDepth[focusKey] ?? 0) + 1
+            backgroundFocusEmulationDepth[focusKey] = nextDepth
+            if nextDepth == 1 {
+                _ = try? await dispatchCdp(
+                    targetID: request.targetId,
+                    method: "Emulation.setFocusEmulationEnabled",
+                    paramsJSON: Self.encodeJSON(["enabled": true]),
+                    timeoutSeconds: min(perCallTimeout, 1.0)
+                )
+            }
+        }
+
+        await performLiveCdpActionBodyAsync(
+            for: request,
+            visualPoint: visualPoint,
+            indexedRef: indexedRef,
+            shouldResolveLiveDom: shouldResolveLiveDom,
+            perCallTimeout: perCallTimeout
+        )
+
+        if emulateBackgroundFocus {
+            let remaining = max(0, (backgroundFocusEmulationDepth[focusKey] ?? 1) - 1)
+            if remaining == 0 {
+                backgroundFocusEmulationDepth.removeValue(forKey: focusKey)
+                _ = try? await dispatchCdp(
+                    targetID: request.targetId,
+                    method: "Emulation.setFocusEmulationEnabled",
+                    paramsJSON: Self.encodeJSON(["enabled": false]),
+                    timeoutSeconds: 0.8
+                )
+            } else {
+                backgroundFocusEmulationDepth[focusKey] = remaining
+            }
+        }
+    }
+
+    private func performLiveCdpActionBodyAsync(
+        for request: ActionRequest,
+        visualPoint: CGPoint?,
+        indexedRef: IndexedAxElementRef?,
+        shouldResolveLiveDom: Bool,
+        perCallTimeout: TimeInterval
+    ) async {
 
         switch request.action {
         case .click:
@@ -3489,7 +3758,9 @@ public final class DualTargetCdpBridge {
                 {
                     continue
                 }
-                _ = hostProvider?.navigateTarget(targetID: currentTarget, url: rawURL)
+                if hostProvider?.navigateTarget(targetID: currentTarget, url: rawURL) == true {
+                    notifyAiTargetActivity(targetID: currentTarget, source: "AI (DSL)")
+                }
             default:
                 break
             }

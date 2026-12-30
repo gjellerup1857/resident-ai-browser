@@ -2129,3 +2129,74 @@ async fn remote_origin_propagation_bridge_endpoints_and_cr02_hybrid_sidepanel_bl
     mock_bridge.abort();
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn screenshot_tools_emit_native_mcp_image_content_without_bloating_text_payload() {
+    let backend = Arc::new(StubCoreAndExtBackend::new(true));
+    let server = McpServer::with_config(backend.clone(), McpServerConfig::with_extensions())
+        .with_extension_backend(backend);
+
+    for (id, tool_name, arguments) in [
+        (
+            901,
+            "prism_capture_screenshot",
+            json!({ "target_id": "tab-normal", "selector": "canvas" }),
+        ),
+        (
+            902,
+            "prism_screenshot_viewport",
+            json!({ "target_id": "tab-normal", "format": "png", "quality": 85, "max_width": 1280 }),
+        ),
+    ] {
+        let resp = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": arguments
+                }
+            }))
+            .await
+            .unwrap();
+        let result = resp.result.expect("screenshot tool call should succeed");
+        assert_eq!(result["isError"], json!(false));
+
+        let content = result["content"]
+            .as_array()
+            .expect("MCP content array must exist");
+        assert_eq!(
+            content.len(),
+            2,
+            "{tool_name} must return metadata text block + native MCP ImageContent block"
+        );
+        assert_eq!(content[0]["type"], json!("text"));
+        let meta_text = content[0]["text"].as_str().unwrap();
+        let meta_json: serde_json::Value =
+            serde_json::from_str(meta_text).expect("content[0].text should be valid JSON metadata");
+        assert_eq!(meta_json["image_attached"], json!(true));
+        assert!(
+            meta_json.get("data_base64").is_none(),
+            "{tool_name} content[0].text must omit raw data_base64 to avoid blowing up model context"
+        );
+        assert!(meta_json["base64_length"].as_u64().unwrap_or(0) > 20);
+
+        assert_eq!(content[1]["type"], json!("image"));
+        assert_eq!(content[1]["mimeType"], json!("image/png"));
+        assert!(
+            content[1]["data"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBORw0KGgo"),
+            "{tool_name} content[1].data must carry the raw base64 image payload"
+        );
+
+        // structuredContent remains intact for backward compatibility.
+        assert_eq!(result["structuredContent"]["mime_type"], json!("image/png"));
+        assert!(result["structuredContent"]["data_base64"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo"));
+    }
+}

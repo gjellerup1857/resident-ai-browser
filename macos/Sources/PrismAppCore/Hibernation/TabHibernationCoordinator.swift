@@ -66,6 +66,14 @@ public protocol HibernatableTab: AnyObject {
     /// Reconstructs a live `PrismCefHostHandle`, navigates to `record.url`, restores
     /// `(scrollX, scrollY)` and `nonSensitiveFormJson`, and marks the tab active/awake.
     func restoreCefHostFromHibernation(record: HibernatedTabRecord)
+
+    /// When `true` (e.g. a tab actively controlled by an AI agent in the background),
+    /// the hibernation coordinator MUST NOT evict this tab on idle timeout or memory pressure.
+    var isProtectedFromHibernation: Bool { get }
+}
+
+public extension HibernatableTab {
+    var isProtectedFromHibernation: Bool { false }
 }
 
 /// Data source & lifecycle observer implemented by `TabManager` for window-scoped hibernation.
@@ -239,7 +247,7 @@ public final class TabHibernationCoordinator {
         let now = nowProvider()
         let activeID = source.activeHibernatableTabID
         let candidates = source.hibernatableTabs.filter { tab in
-            guard tab.id != activeID, !tab.isHibernated else { return false }
+            guard tab.id != activeID, !tab.isHibernated, !tab.isProtectedFromHibernation else { return false }
             return now.timeIntervalSince(tab.lastActiveAt) >= configuration.idleTimeoutSeconds
         }
 
@@ -259,7 +267,7 @@ public final class TabHibernationCoordinator {
 
         let activeID = source.activeHibernatableTabID
         let nonActiveLiveTabs = source.hibernatableTabs
-            .filter { $0.id != activeID && !$0.isHibernated }
+            .filter { $0.id != activeID && !$0.isHibernated && !$0.isProtectedFromHibernation }
             .sorted { $0.lastActiveAt < $1.lastActiveAt }
 
         guard !nonActiveLiveTabs.isEmpty else {
@@ -286,7 +294,7 @@ public final class TabHibernationCoordinator {
         guard !tab.isHibernated else {
             return store.record(for: tab.id)
         }
-        if !force, tabSource?.activeHibernatableTabID == tab.id {
+        if !force, (tabSource?.activeHibernatableTabID == tab.id || tab.isProtectedFromHibernation) {
             return nil
         }
 

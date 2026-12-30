@@ -3,6 +3,7 @@ import CefBridge
 import CoreGraphics
 import Foundation
 import ImageIO
+import JavaScriptCore
 import PrismAppCore
 import PrismCoreService
 import PrismSecurity
@@ -1249,14 +1250,21 @@ struct McpCodingToolsBridgeTests {
         #expect(evaluator.isBlocked(url: "https://www.104.com.tw/", policy: enabledPolicy) == false)
     }
 
-    @Test("Session Bridge act(navigate) and open_tab visibly navigate existing tabs and create real new tabs while blocking Zero-AI destinations")
+    @Test("Session Bridge act(navigate), open_tab, and run_dsl operate silently in background without stealing user focus and auto-group AI tabs")
     func sessionBridgeLiveNavigateAndOpenTabActuallyUpdateLiveTabs() async throws {
         let fixture = try await makeFixture()
         defer { fixture.teardown() }
 
+        // Create a dedicated tab where the user is currently working so we can verify
+        // zero focus interruption across all AI bridge operations.
+        let userWorkingTab = fixture.windowController.tabManager.createTab(
+            url: "https://docs.example.test/user-workspace",
+            select: true
+        )
         let initialCount = fixture.windowController.tabManager.tabs.count
+        #expect(fixture.windowController.tabManager.activeTab?.id == userWorkingTab.id)
 
-        // 1. Read safeTab first so axtree_rev is synced, then dispatch `act(navigate)` to a real URL.
+        // 1. Read safeTab (a background tab) first so axtree_rev is synced, then dispatch `act(navigate)` to a real URL.
         let readResp = try await fixture.post(
             action: "read_page",
             body: [
@@ -1266,6 +1274,7 @@ struct McpCodingToolsBridgeTests {
         )
         #expect(readResp.statusCode == 200)
         let currentRev = (readResp.json["axtree_rev"] as? NSNumber)?.uint64Value ?? 1
+        #expect(fixture.windowController.tabManager.activeTab?.id == userWorkingTab.id)
 
         let navResp = try await fixture.post(
             action: "act",
@@ -1279,9 +1288,12 @@ struct McpCodingToolsBridgeTests {
         #expect(navResp.statusCode == 200)
         #expect(navResp.json["executed"] as? Bool == true)
         #expect(fixture.safeTab.url == "https://www.cake.me/")
-        #expect(fixture.windowController.tabManager.activeTab?.id == fixture.safeTab.id)
+        // Non-intrusive invariant: navigating a background tab MUST NOT steal focus from userWorkingTab.
+        #expect(fixture.windowController.tabManager.activeTab?.id == userWorkingTab.id)
+        #expect(fixture.safeTab.isAiControlled == true)
 
-        // 2. `open_tab` creates a brand new live main browser tab and focuses it immediately.
+        // 2. `open_tab` creates a brand new live main browser tab in the background (even if activate: true is passed)
+        //    and joins the highlighted AI Control tab group without switching away from userWorkingTab.
         let openTabResp = try await fixture.post(
             action: "open_tab",
             body: [
@@ -1292,12 +1304,16 @@ struct McpCodingToolsBridgeTests {
         #expect(openTabResp.statusCode == 200)
         let openedTargetID = try #require(openTabResp.json["target_id"] as? String)
         #expect(openTabResp.json["url"] as? String == "https://www.104.com.tw/")
-        #expect(openTabResp.json["is_active"] as? Bool == true)
+        #expect(openTabResp.json["is_active"] as? Bool == false)
+        #expect(openTabResp.json["ai_grouped"] as? Bool == true)
         #expect(fixture.windowController.tabManager.tabs.count == initialCount + 1)
-        #expect(fixture.windowController.tabManager.activeTab?.targetID == openedTargetID)
-        #expect(fixture.windowController.tabManager.activeTab?.url == "https://www.104.com.tw/")
+        #expect(fixture.windowController.tabManager.activeTab?.id == userWorkingTab.id)
+        let openedTab = try #require(fixture.windowController.tabManager.tab(withTargetID: openedTargetID))
+        #expect(openedTab.url == "https://www.104.com.tw/")
+        #expect(openedTab.isAiControlled == true)
+        #expect(openedTab.groupID == fixture.windowController.tabManager.aiControlGroupID)
 
-        // 3. `act(navigate)` with `@new_tab` also creates and selects a real new tab.
+        // 3. `act(navigate)` with `@new_tab` also creates a background AI-grouped tab without stealing focus.
         let newTabActResp = try await fixture.post(
             action: "act",
             body: [
@@ -1308,10 +1324,16 @@ struct McpCodingToolsBridgeTests {
             ]
         )
         #expect(newTabActResp.statusCode == 200)
+        #expect(newTabActResp.json["is_active"] as? Bool == false)
+        #expect(newTabActResp.json["ai_grouped"] as? Bool == true)
         #expect(fixture.windowController.tabManager.tabs.count == initialCount + 2)
-        #expect(fixture.windowController.tabManager.activeTab?.url == "https://example.org/")
+        #expect(fixture.windowController.tabManager.activeTab?.id == userWorkingTab.id)
+        let thirdAiTargetID = try #require(newTabActResp.json["target_id"] as? String)
+        let thirdAiTab = try #require(fixture.windowController.tabManager.tab(withTargetID: thirdAiTargetID))
+        #expect(thirdAiTab.url == "https://example.org/")
+        #expect(thirdAiTab.groupID == fixture.windowController.tabManager.aiControlGroupID)
 
-        // 4. `run_dsl` with `use "<target_id>"; navigate "...";` visibly navigates the exact targeted tab.
+        // 4. `run_dsl` with `use "<target_id>"; navigate "...";` navigates the targeted tab silently in background.
         let dslScript = """
         policy {
             allow_origins: ["https://www.cake.me"];
@@ -1329,7 +1351,7 @@ struct McpCodingToolsBridgeTests {
         )
         #expect(dslResp.statusCode == 200)
         #expect(fixture.safeTab.url == "https://www.cake.me/jobs")
-        #expect(fixture.windowController.tabManager.activeTab?.id == fixture.safeTab.id)
+        #expect(fixture.windowController.tabManager.activeTab?.id == userWorkingTab.id)
 
         // 4b. `run_dsl` targeting a nonexistent tab ID MUST still fail closed with 404 ERR_TARGET_NOT_FOUND.
         let missingTargetDsl = """
@@ -1363,5 +1385,210 @@ struct McpCodingToolsBridgeTests {
         #expect(blockedOpen.statusCode == 403)
         #expect(blockedOpen.json["error_code"] as? String == "ERR_ZERO_AI_DOMAIN")
         #expect(fixture.windowController.tabManager.tabs.count == countBeforeBlocked)
+    }
+
+    @Test("Canvas diagnostics and Reader JS detect Lark Sheets <canvas> apps, surface sheet/cell hints, and filter hidden loading skeletons")
+    func canvasDiagnosticsAndReaderJsDetectLarkSheetsCanvasAndFilterHiddenSkeleton() throws {
+        let context = try #require(JSContext())
+        var jsException: String?
+        context.exceptionHandler = { _, exc in
+            jsException = exc?.toString()
+        }
+
+        // Mock a realistic Lark Sheets DOM: large rendered <canvas>, hidden loading skeleton,
+        // formula bar showing A1, and sheet tab "2026Q4".
+        let mockDomBootstrap = """
+        var window = {
+          innerWidth: 1280,
+          innerHeight: 820,
+          getComputedStyle: function(el) {
+            return el._style || { display: 'block', visibility: 'visible', opacity: '1' };
+          }
+        };
+        var location = { href: 'https://superxgr.larksuite.com/sheets/XjXAsaP2AhArgLtKdEmuOAIMsbd' };
+        var canvasEl = {
+          tagName: 'CANVAS',
+          clientWidth: 1180,
+          clientHeight: 620,
+          getBoundingClientRect: function() { return { width: 1180, height: 620 }; },
+          getAttribute: function() { return ''; }
+        };
+        var formulaInput = {
+          tagName: 'INPUT',
+          className: 'sheet-name-box',
+          value: 'A1',
+          getBoundingClientRect: function() { return { width: 80, height: 24 }; },
+          getAttribute: function(k) { return k === 'aria-label' ? 'cell-address' : ''; }
+        };
+        var sheetTab = {
+          tagName: 'DIV',
+          className: 'sheet-tab-item',
+          innerText: '2026Q4',
+          textContent: '2026Q4',
+          getBoundingClientRect: function() { return { width: 90, height: 28 }; },
+          getAttribute: function(k) { return k === 'role' ? 'tab' : ''; }
+        };
+        var hiddenLoader = {
+          tagName: 'DIV',
+          className: 'lark-loading-mask skeleton-wrapper',
+          innerText: '正在載入 Lark 試算表...',
+          textContent: '正在載入 Lark 試算表...',
+          _style: { display: 'none', visibility: 'hidden', opacity: '0' },
+          getBoundingClientRect: function() { return { width: 0, height: 0 }; },
+          getAttribute: function(k) { return k === 'aria-hidden' ? 'true' : ''; }
+        };
+        var toolbarHeading = {
+          tagName: 'H1',
+          className: 'doc-title',
+          innerText: '績效評核表-Eric',
+          textContent: '績效評核表-Eric',
+          getBoundingClientRect: function() { return { width: 260, height: 30 }; },
+          getAttribute: function() { return ''; }
+        };
+        var bodyEl = {
+          innerText: '績效評核表-Eric',
+          textContent: '績效評核表-Eric',
+          querySelectorAll: function(sel) {
+            if (sel.indexOf('h1') >= 0) return [toolbarHeading, hiddenLoader];
+            return [];
+          }
+        };
+        var document = {
+          title: '績效評核表-Eric - Lark 云文档',
+          documentElement: {},
+          body: bodyEl,
+          querySelector: function() { return null; },
+          querySelectorAll: function(sel) {
+            if (sel === 'iframe') return [];
+            if (sel === 'canvas') return [canvasEl];
+            if (sel.indexOf('formula') >= 0) return [formulaInput];
+            if (sel.indexOf('sheet-tab') >= 0) return [sheetTab];
+            if (sel.indexOf('h1') >= 0) return [toolbarHeading, hiddenLoader];
+            return [];
+          }
+        };
+        """
+        _ = context.evaluateScript(mockDomBootstrap)
+        #expect(jsException == nil)
+
+        let diagOutput = context.evaluateScript(DualTargetCdpBridge.liveCanvasDiagnosticsJS)?.toString() ?? ""
+        #expect(jsException == nil)
+        #expect(diagOutput.contains("[Prism Canvas-Rendered Page Notice]"))
+        #expect(diagOutput.contains("prism_screenshot_viewport"))
+        #expect(diagOutput.contains("1180x620"))
+        #expect(diagOutput.contains("2026Q4"))
+        #expect(diagOutput.contains("A1"))
+
+        let readerOutput = context.evaluateScript(DualTargetCdpBridge.liveReaderExtractionJS)?.toString() ?? ""
+        #expect(jsException == nil)
+        #expect(readerOutput.contains("[Prism Canvas-Rendered Page Notice]"))
+        #expect(readerOutput.contains("績效評核表-Eric"))
+        #expect(!readerOutput.contains("正在載入 Lark 試算表"))
+    }
+
+    @Test("CDP Page.captureScreenshot base64 extractor supports both direct and nested response shapes")
+    func cdpScreenshotPayloadExtractorSupportsDirectAndNestedShapes() {
+        let direct = #"{"data":"iVBORw0KGgoAAAANSUhEUg=="}"#
+        let nested = #"{"result":{"data":"R0lGODlhAQABAIAAAAAAAP==="}}"#
+        let empty = #"{"data":""}"#
+        let invalid = #"not-json"#
+
+        #expect(
+            AuthenticatedSessionBridgeServer.extractCdpScreenshotBase64(fromCdpPayload: direct)
+                == "iVBORw0KGgoAAAANSUhEUg=="
+        )
+        #expect(
+            AuthenticatedSessionBridgeServer.extractCdpScreenshotBase64(fromCdpPayload: nested)
+                == "R0lGODlhAQABAIAAAAAAAP==="
+        )
+        #expect(AuthenticatedSessionBridgeServer.extractCdpScreenshotBase64(fromCdpPayload: empty) == nil)
+        #expect(AuthenticatedSessionBridgeServer.extractCdpScreenshotBase64(fromCdpPayload: invalid) == nil)
+    }
+
+    @Test("AI Control tab group clusters AI tabs contiguously, renders glowing group headers in horizontal & vertical strips, supports collapse, and protects AI tabs from hibernation")
+    func aiControlTabGroupClustersHighlightsCollapsesAndProtectsFromHibernation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.teardown() }
+
+        let wc = fixture.windowController
+        let tm = wc.tabManager
+
+        let userTab = tm.createTab(url: "https://user.example.test/main", select: true)
+        let aiTabA = tm.createTab(url: "https://ai-a.example.test/", select: false)
+        let normalTabBetween = tm.createTab(url: "https://notes.example.test/", select: false)
+        let aiTabB = tm.createTab(url: "https://ai-b.example.test/", select: false)
+        #expect(tm.activeTab?.id == userTab.id)
+
+        // Mark both non-adjacent AI tabs under AI control: they MUST cluster contiguously into one AI group
+        // without changing the user's active tab.
+        let groupA = tm.markTabUnderAiControl(targetID: aiTabA.targetID, source: "AI (Remote MCP)", autoScheduleCooldown: false)
+        let groupB = tm.markTabUnderAiControl(targetID: aiTabB.targetID, source: "Multi-AI Relay", autoScheduleCooldown: false)
+
+        let aiGroup = try #require(groupA)
+        #expect(groupB?.id == aiGroup.id)
+        #expect(aiGroup.isAiManaged == true)
+        #expect(aiGroup.isAiActivelyOperating == true)
+        #expect(tm.activeTab?.id == userTab.id)
+        #expect(aiTabA.isAiControlled == true)
+        #expect(aiTabB.isAiControlled == true)
+        #expect(aiTabA.isProtectedFromHibernation == true)
+        #expect(aiTabB.isProtectedFromHibernation == true)
+        #expect(normalTabBetween.isAiControlled == false)
+
+        // Contiguous clustering check: aiTabA and aiTabB must now be adjacent in tab order.
+        let idxA = try #require(tm.tabs.firstIndex(where: { $0.id == aiTabA.id }))
+        let idxB = try #require(tm.tabs.firstIndex(where: { $0.id == aiTabB.id }))
+        #expect(abs(idxA - idxB) == 1)
+
+        // Horizontal TabStripView renders 1 glowing group header pill and highlights only AI tabs.
+        #expect(wc.tabStripView.renderedGroupHeaderCount == 1)
+        #expect(wc.tabStripView.isTabAiHighlighted(forTabID: aiTabA.id) == true)
+        #expect(wc.tabStripView.isTabAiHighlighted(forTabID: aiTabB.id) == true)
+        #expect(wc.tabStripView.isTabAiHighlighted(forTabID: userTab.id) == false)
+
+        // VerticalTabSidebarView also reflects the AI group header.
+        wc.setUseVerticalTabs(true, persistAndBroadcast: false)
+        #expect(wc.verticalTabSidebarView.renderedGroupHeaderCount == 1)
+        wc.setUseVerticalTabs(false, persistAndBroadcast: false)
+
+        // Clicking the group header pill collapses non-selected AI group members cleanly.
+        wc.tabStripView.simulateGroupHeaderClick(forGroupID: aiGroup.id)
+        #expect(wc.tabStripView.isTabHiddenByCollapse(forTabID: aiTabA.id) == true)
+        #expect(wc.tabStripView.isTabHiddenByCollapse(forTabID: aiTabB.id) == true)
+        #expect(wc.tabStripView.isTabHiddenByCollapse(forTabID: userTab.id) == false)
+
+        // Group context menu exposes dedicated AI Control management actions.
+        let groupMenu = try #require(wc.buildTabGroupContextMenu(forGroupID: aiGroup.id))
+        let menuTitles = groupMenu.items.map(\.title)
+        #expect(menuTitles.contains(where: { $0.contains("展開群組") }))
+        #expect(menuTitles.contains(where: { $0.contains("解散整個") }))
+
+        // Expand back and verify hibernation protection under critical memory pressure.
+        wc.tabStripView.simulateGroupHeaderClick(forGroupID: aiGroup.id)
+        #expect(wc.tabStripView.isTabHiddenByCollapse(forTabID: aiTabA.id) == false)
+        let evicted = tm.hibernationCoordinator.handleMemoryPressure(.critical)
+        let evictedIDs = Set(evicted.map(\.tabId))
+        #expect(!evictedIDs.contains(aiTabA.id))
+        #expect(!evictedIDs.contains(aiTabB.id))
+
+        // Hardware Esc emergency stop calms active AI operating pulse immediately.
+        _ = wc.triggerEmergencyAgentCancel()
+        let updatedGroup = try #require(tm.tabGroups.first(where: { $0.id == aiGroup.id }))
+        #expect(updatedGroup.isAiActivelyOperating == false)
+
+        // Releasing one tab leaves the other in the group; dismissing removes the group without closing tabs.
+        let countBeforeDismiss = tm.tabs.count
+        #expect(tm.releaseTabFromAiControl(tabID: aiTabA.id) == true)
+        #expect(aiTabA.isAiControlled == false)
+        #expect(aiTabA.groupID == nil)
+        #expect(wc.tabStripView.renderedGroupHeaderCount == 1)
+
+        wc.dismissAiControlGroup()
+        #expect(tm.aiControlGroupID == nil)
+        #expect(tm.tabs.count == countBeforeDismiss)
+        #expect(aiTabB.isAiControlled == false)
+        #expect(aiTabB.groupID == nil)
+        #expect(wc.tabStripView.renderedGroupHeaderCount == 0)
+        #expect(tm.activeTab?.id == userTab.id)
     }
 }

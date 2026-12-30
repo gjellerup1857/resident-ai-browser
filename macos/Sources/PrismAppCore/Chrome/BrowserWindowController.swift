@@ -971,9 +971,7 @@ public final class BrowserWindowController: NSWindowController,
                     self.sidePanelController.revealForCitation(excerpt: event.excerpt, animated: false)
                     return true
                 }
-                if let tab = self.tabManager.tab(withTargetID: targetID) {
-                    _ = self.tabManager.selectTab(id: tab.id)
-                }
+                // Non-intrusive: record highlight without stealing the user's currently viewed tab.
                 self.lastMainTabHighlightEvent = event
                 return true
             },
@@ -992,21 +990,36 @@ public final class BrowserWindowController: NSWindowController,
                     }
                 }
                 if targetID == "@new_tab" || targetID == "new_tab" {
-                    _ = self.tabManager.createTab(url: destinationURL, select: true)
+                    // Always spawn AI-requested tabs in the background (`select: false`) and group them.
+                    let created = self.tabManager.createTab(url: destinationURL, select: false)
+                    self.markTabUnderAiControl(targetID: created.targetID, source: "AI")
                     return true
                 }
-                if targetID == DualTargetConstants.activeTabTargetID {
-                    return self.tabManager.navigateActiveTab(to: destinationURL)
+                // Navigate the targeted tab directly in the background without switching user focus.
+                let navigated = self.tabManager.navigateTabInBackground(targetID: targetID, to: destinationURL)
+                if navigated {
+                    self.markTabUnderAiControl(targetID: targetID, source: "AI")
                 }
-                if let tab = self.tabManager.tab(withTargetID: targetID) {
-                    _ = self.tabManager.selectTab(id: tab.id)
-                    return self.tabManager.navigateActiveTab(to: destinationURL)
-                }
-                return false
+                return navigated
             }
         )
         dualTargetHostProvider = provider
         dualTargetCdpBridge.hostProvider = provider
+        dualTargetCdpBridge.onAiTargetActivity = { [weak self] targetID, source in
+            self?.markTabUnderAiControl(targetID: targetID, source: source)
+        }
+    }
+
+    /// Marks the tab matching `targetID` as operated by an AI channel and groups it into the
+    /// window's highlighted Brave/Chrome AI Control tab group without switching tabs or stealing focus.
+    public func markTabUnderAiControl(targetID: String, source: String = "AI") {
+        guard targetID != DualTargetConstants.sidePanelTargetID else { return }
+        _ = tabManager.markTabUnderAiControl(targetID: targetID, source: source)
+    }
+
+    /// Dissolves the window's AI Control tab group and clears AI control highlights without closing tabs.
+    public func dismissAiControlGroup() {
+        tabManager.dismissAiControlGroup()
     }
 
     /// Wires BP-01/02/04/05/06/07 native AI engines, page event channels, and Session Bridge hooks.
@@ -3246,6 +3259,7 @@ public final class BrowserWindowController: NSWindowController,
         actionRecorderEngine.cancelReplay(coreService: coreService)
         multiAiRelayEngine.emergencyStop()
         sidePanelMcpBridge.emergencyStop()
+        tabManager.setAiGroupActivelyOperating(false)
         coreService.cancelActiveAgent()
         return metrics
     }
@@ -4730,6 +4744,67 @@ public final class BrowserWindowController: NSWindowController,
         _ = tabManager.toggleMuteTab(id: id)
     }
 
+    public func tabStripView(_ view: TabStripView, didToggleGroupCollapsed groupID: UUID) {
+        _ = tabManager.toggleTabGroupCollapsed(id: groupID)
+    }
+
+    public func tabStripView(_ view: TabStripView, contextMenuForGroupWithID groupID: UUID) -> NSMenu? {
+        buildTabGroupContextMenu(forGroupID: groupID)
+    }
+
+    /// Builds a Brave/Chrome-aligned native AppKit context menu for a tab group header pill,
+    /// including dedicated controls for AI Control groups.
+    public func buildTabGroupContextMenu(forGroupID groupID: UUID) -> NSMenu? {
+        guard let group = tabManager.tabGroups.first(where: { $0.id == groupID }) else {
+            return nil
+        }
+        let menu = NSMenu(title: group.name)
+        menu.autoenablesItems = false
+
+        if group.isAiManaged {
+            let header = NSMenuItem(
+                title: "✦ \(group.name)（AI 背景操控中，不影響您操作）",
+                action: nil,
+                keyEquivalent: ""
+            )
+            header.isEnabled = false
+            menu.addItem(header)
+            menu.addItem(.separator())
+
+            if group.isAiActivelyOperating {
+                menu.addItem(makeTabContextItem(title: "暫停 AI 活躍脈動提示") { [weak self] in
+                    self?.tabManager.setAiGroupActivelyOperating(false)
+                })
+            }
+            menu.addItem(makeTabContextItem(title: "解散整個「\(group.name)」群組（保留分頁）") { [weak self] in
+                self?.dismissAiControlGroup()
+            })
+            menu.addItem(.separator())
+        }
+
+        menu.addItem(makeTabContextItem(title: group.isCollapsed ? "展開群組" : "折疊群組") { [weak self] in
+            _ = self?.tabManager.toggleTabGroupCollapsed(id: groupID)
+        })
+        menu.addItem(makeTabContextItem(title: "重新命名群組…") { [weak self] in
+            self?.promptRenameTabGroup(groupID: groupID)
+        })
+
+        let colorSubmenu = NSMenu(title: "變更群組顏色")
+        colorSubmenu.autoenablesItems = false
+        for color in TabGroupColor.allCases {
+            let colorItem = makeTabContextItem(title: color.displayName) { [weak self] in
+                _ = self?.tabManager.renameTabGroup(id: groupID, name: group.name, color: color)
+            }
+            colorItem.state = (group.color == color) ? .on : .off
+            colorSubmenu.addItem(colorItem)
+        }
+        let colorRoot = NSMenuItem(title: "變更群組顏色", action: nil, keyEquivalent: "")
+        colorRoot.submenu = colorSubmenu
+        menu.addItem(colorRoot)
+
+        return menu
+    }
+
     // MARK: - Brave-Grade Tab Right-Click Context Menu & Vertical Tabs
 
     /// Switches between horizontal top tabs and the Brave-style Vertical Tabs sidebar,
@@ -4794,6 +4869,18 @@ public final class BrowserWindowController: NSWindowController,
         if let currentGroup = tabManager.group(for: tab) {
             let groupSubmenu = NSMenu(title: "分頁群組")
             groupSubmenu.autoenablesItems = false
+            if currentGroup.isAiManaged {
+                groupSubmenu.addItem(makeTabContextItem(title: "釋放此分頁的 AI 操控並移出群組") { [weak self] in
+                    _ = self?.tabManager.releaseTabFromAiControl(tabID: tabID)
+                })
+                groupSubmenu.addItem(makeTabContextItem(title: "解散整個「\(currentGroup.name)」群組") { [weak self] in
+                    self?.dismissAiControlGroup()
+                })
+                groupSubmenu.addItem(.separator())
+            }
+            groupSubmenu.addItem(makeTabContextItem(title: currentGroup.isCollapsed ? "展開群組" : "折疊群組") { [weak self] in
+                _ = self?.tabManager.toggleTabGroupCollapsed(id: currentGroup.id)
+            })
             groupSubmenu.addItem(makeTabContextItem(title: "移至新群組") { [weak self] in
                 _ = self?.tabManager.createTabGroup(withTabID: tabID)
             })

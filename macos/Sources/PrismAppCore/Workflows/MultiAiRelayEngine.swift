@@ -142,6 +142,7 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
         guard let bridge = bridgeProvider() else {
             throw MultiAiRelayError.transportFailure(targetID: targetID, detail: "無使用中的瀏覽器視窗")
         }
+        bridge.notifyAiTargetActivity(targetID: targetID, source: "Multi-AI Relay")
 
         if !silentBackground {
             // Legacy foreground mode: explicitly switch tab focus only when the user opts out of silent background relay.
@@ -433,6 +434,7 @@ public final class LiveBrowserRelayTransport: MultiAiRelayTabTransport {
         guard let bridge = bridgeProvider() else {
             throw MultiAiRelayError.transportFailure(targetID: targetID, detail: "無使用中的瀏覽器視窗")
         }
+        bridge.notifyAiTargetActivity(targetID: targetID, source: "Multi-AI Relay")
 
         let lastPrompt = lastSentPromptByTarget[targetID]
         let observeScript = Self.buildObserveResponseScript(

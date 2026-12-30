@@ -15,6 +15,14 @@ public struct TabStripItemSnapshot: Equatable, Sendable {
     public let groupID: UUID?
     public let groupName: String?
     public let groupColor: TabGroupColor?
+    public let isAiControlled: Bool
+    public let aiControlSource: String?
+    public let isGroupAiManaged: Bool
+    public let isGroupAiActivelyOperating: Bool
+    public let isGroupCollapsed: Bool
+    public let isFirstInGroup: Bool
+    public let isLastInGroup: Bool
+    public let groupMemberCount: Int
 
     public init(
         id: UUID,
@@ -28,7 +36,15 @@ public struct TabStripItemSnapshot: Equatable, Sendable {
         isAudioMuted: Bool = false,
         groupID: UUID? = nil,
         groupName: String? = nil,
-        groupColor: TabGroupColor? = nil
+        groupColor: TabGroupColor? = nil,
+        isAiControlled: Bool = false,
+        aiControlSource: String? = nil,
+        isGroupAiManaged: Bool = false,
+        isGroupAiActivelyOperating: Bool = false,
+        isGroupCollapsed: Bool = false,
+        isFirstInGroup: Bool = false,
+        isLastInGroup: Bool = false,
+        groupMemberCount: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -42,6 +58,14 @@ public struct TabStripItemSnapshot: Equatable, Sendable {
         self.groupID = groupID
         self.groupName = groupName
         self.groupColor = groupColor
+        self.isAiControlled = isAiControlled
+        self.aiControlSource = aiControlSource
+        self.isGroupAiManaged = isGroupAiManaged
+        self.isGroupAiActivelyOperating = isGroupAiActivelyOperating
+        self.isGroupCollapsed = isGroupCollapsed
+        self.isFirstInGroup = isFirstInGroup
+        self.isLastInGroup = isLastInGroup
+        self.groupMemberCount = groupMemberCount
     }
 }
 
@@ -55,6 +79,8 @@ public protocol TabStripViewDelegate: AnyObject {
     func tabStripViewDidDoubleClickEmptySpace(_ view: TabStripView)
     func tabStripView(_ view: TabStripView, contextMenuForTabWithID id: UUID) -> NSMenu?
     func tabStripView(_ view: TabStripView, didToggleMuteForTabWithID id: UUID)
+    func tabStripView(_ view: TabStripView, didToggleGroupCollapsed groupID: UUID)
+    func tabStripView(_ view: TabStripView, contextMenuForGroupWithID groupID: UUID) -> NSMenu?
 }
 
 public extension TabStripViewDelegate {
@@ -63,6 +89,8 @@ public extension TabStripViewDelegate {
     func tabStripViewDidDoubleClickEmptySpace(_ view: TabStripView) {}
     func tabStripView(_ view: TabStripView, contextMenuForTabWithID id: UUID) -> NSMenu? { nil }
     func tabStripView(_ view: TabStripView, didToggleMuteForTabWithID id: UUID) {}
+    func tabStripView(_ view: TabStripView, didToggleGroupCollapsed groupID: UUID) {}
+    func tabStripView(_ view: TabStripView, contextMenuForGroupWithID groupID: UUID) -> NSMenu? { nil }
 }
 
 /// Brave-style top-row native AppKit tab strip (Layer 1, inline with macOS traffic lights).
@@ -113,9 +141,32 @@ public final class TabStripView: NSView {
     private var newTabTrailingToEdgeConstraint: NSLayoutConstraint?
 
     private var cardViewsByID: [UUID: TabCardView] = [:]
+    private var groupHeaderPillsByID: [UUID: TabGroupHeaderPillView] = [:]
+    private var orderedGroupHeaderIDs: [UUID] = []
     private var orderedIDs: [UUID] = []
     private var selectedID: UUID?
     private var pendingWindowDragEvent: NSEvent?
+
+    /// Number of rendered Chrome/Brave tab group header pills currently shown in the strip.
+    public var renderedGroupHeaderCount: Int {
+        orderedGroupHeaderIDs.count
+    }
+
+    /// Returns whether the AI-controlled highlight visual state is active on `tabID`.
+    public func isTabAiHighlighted(forTabID id: UUID) -> Bool {
+        cardViewsByID[id]?.isAiHighlightedCard ?? false
+    }
+
+    /// Returns whether `tabID` is currently hidden because its parent tab group is collapsed.
+    public func isTabHiddenByCollapse(forTabID id: UUID) -> Bool {
+        cardViewsByID[id]?.isHidden ?? false
+    }
+
+    /// Testable entry point simulating a click on a tab group header pill to toggle collapse.
+    public func simulateGroupHeaderClick(forGroupID groupID: UUID) {
+        guard groupHeaderPillsByID[groupID] != nil else { return }
+        delegate?.tabStripView(self, didToggleGroupCollapsed: groupID)
+    }
 
     public var hasPendingWindowDrag: Bool {
         pendingWindowDragEvent != nil
@@ -320,12 +371,21 @@ public final class TabStripView: NSView {
         }
 
         // 2. Across the tab strip scroll region, cover the entire vertical height (0...stripHeight,
-        //    including top/bottom 4pt breathing room) and project horizontal hits onto visible tab cards.
+        //    including top/bottom 4pt breathing room) and project horizontal hits onto visible group pills & tab cards.
         let scrollFrame = scrollView.frame
         if scrollFrame.width > 0,
            localPoint.x >= scrollFrame.minX,
            localPoint.x <= scrollFrame.maxX
         {
+            for groupID in orderedGroupHeaderIDs {
+                guard let pill = groupHeaderPillsByID[groupID], !pill.isHidden else { continue }
+                let pillFrameInStrip = pill.convert(pill.bounds, to: self)
+                let visibleMinX = max(pillFrameInStrip.minX, scrollFrame.minX)
+                let visibleMaxX = min(pillFrameInStrip.maxX, scrollFrame.maxX)
+                if visibleMaxX > visibleMinX && localPoint.x >= visibleMinX && localPoint.x <= visibleMaxX {
+                    return pill
+                }
+            }
             for id in orderedIDs {
                 guard let card = cardViewsByID[id], !card.isHidden else { continue }
                 let cardFrameInStrip = card.convert(card.bounds, to: self)
@@ -411,53 +471,123 @@ public final class TabStripView: NSView {
             }
         }
 
+        // Build ordered group header pills and visible tab cards (Brave / Chrome Tab Groups).
         var newSelectedID: UUID?
-        for (index, snapshot) in snapshots.enumerated() {
+        var activeGroupIDs: Set<UUID> = []
+        var nextGroupHeaderIDs: [UUID] = []
+        var desiredViews: [NSView] = []
+
+        for snapshot in snapshots {
             if snapshot.isSelected {
                 newSelectedID = snapshot.id
             }
 
-            if let card = cardViewsByID[snapshot.id] {
-                card.apply(snapshot, animated: animated)
-                if stackView.arrangedSubviews.indices.contains(index),
-                   stackView.arrangedSubviews[index] !== card {
-                    stackView.removeArrangedSubview(card)
-                    stackView.insertArrangedSubview(card, at: index)
+            if !snapshot.isPinned,
+               let groupID = snapshot.groupID,
+               let groupColor = snapshot.groupColor,
+               snapshot.isFirstInGroup,
+               activeGroupIDs.insert(groupID).inserted
+            {
+                nextGroupHeaderIDs.append(groupID)
+                let pill: TabGroupHeaderPillView
+                if let existing = groupHeaderPillsByID[groupID] {
+                    pill = existing
+                } else {
+                    let created = TabGroupHeaderPillView(groupID: groupID)
+                    created.onToggleCollapse = { [weak self] gid in
+                        guard let self else { return }
+                        self.delegate?.tabStripView(self, didToggleGroupCollapsed: gid)
+                    }
+                    created.onContextMenuRequested = { [weak self] gid in
+                        guard let self else { return nil }
+                        return self.delegate?.tabStripView(self, contextMenuForGroupWithID: gid)
+                    }
+                    groupHeaderPillsByID[groupID] = created
+                    pill = created
                 }
+                pill.configure(
+                    title: snapshot.groupName ?? "群組",
+                    color: groupColor,
+                    isAiManaged: snapshot.isGroupAiManaged,
+                    isAiActive: snapshot.isGroupAiActivelyOperating,
+                    isCollapsed: snapshot.isGroupCollapsed,
+                    memberCount: max(1, snapshot.groupMemberCount),
+                    sourceLabel: snapshot.aiControlSource
+                )
+                pill.isHidden = false
+                desiredViews.append(pill)
+            }
+
+            let card: TabCardView
+            if let existing = cardViewsByID[snapshot.id] {
+                existing.apply(snapshot, animated: animated)
+                card = existing
             } else {
-                let card = TabCardView(tabID: snapshot.id, faviconCache: faviconCache)
-                card.onSelect = { [weak self] id in
+                let created = TabCardView(tabID: snapshot.id, faviconCache: faviconCache)
+                created.onSelect = { [weak self] id in
                     guard let self else { return }
                     self.delegate?.tabStripView(self, didSelectTabWithID: id)
                 }
-                card.onClose = { [weak self] id in
+                created.onClose = { [weak self] id in
                     guard let self else { return }
                     self.delegate?.tabStripView(self, didCloseTabWithID: id)
                 }
-                card.onToggleMute = { [weak self] id in
+                created.onToggleMute = { [weak self] id in
                     guard let self else { return }
                     self.delegate?.tabStripView(self, didToggleMuteForTabWithID: id)
                 }
-                card.onContextMenuRequested = { [weak self] id in
+                created.onContextMenuRequested = { [weak self] id in
                     guard let self else { return nil }
                     return self.delegate?.tabStripView(self, contextMenuForTabWithID: id)
                 }
-                card.onMiddleClick = { [weak self] id in
+                created.onMiddleClick = { [weak self] id in
                     self?.handleMiddleClick(onTabID: id)
                 }
-                card.onDragMoved = { [weak self] id, pointInWindow in
+                created.onDragMoved = { [weak self] id, pointInWindow in
                     self?.handleCardDragMoved(tabID: id, pointInWindow: pointInWindow)
                 }
-                card.onHoverChanged = { [weak self] _ in
+                created.onHoverChanged = { [weak self] _ in
                     self?.refreshTabDividers()
                 }
-                card.apply(snapshot, animated: false)
-                cardViewsByID[snapshot.id] = card
-                if index <= stackView.arrangedSubviews.count {
-                    stackView.insertArrangedSubview(card, at: index)
-                } else {
-                    stackView.addArrangedSubview(card)
-                }
+                created.apply(snapshot, animated: false)
+                cardViewsByID[snapshot.id] = created
+                card = created
+            }
+
+            let hiddenByCollapse = !snapshot.isPinned && snapshot.isGroupCollapsed && !snapshot.isSelected
+            card.isHidden = hiddenByCollapse
+            if !hiddenByCollapse {
+                desiredViews.append(card)
+            }
+        }
+
+        for staleGroupID in orderedGroupHeaderIDs where !activeGroupIDs.contains(staleGroupID) {
+            if let pill = groupHeaderPillsByID.removeValue(forKey: staleGroupID) {
+                stackView.removeArrangedSubview(pill)
+                pill.removeFromSuperview()
+            }
+        }
+        orderedGroupHeaderIDs = nextGroupHeaderIDs
+
+        // Reconcile `stackView.arrangedSubviews` cleanly in order.
+        let desiredSet = Set(desiredViews.map(ObjectIdentifier.init))
+        for existing in stackView.arrangedSubviews where !desiredSet.contains(ObjectIdentifier(existing)) {
+            stackView.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+        }
+        for (targetIdx, view) in desiredViews.enumerated() {
+            if stackView.arrangedSubviews.indices.contains(targetIdx),
+               stackView.arrangedSubviews[targetIdx] === view
+            {
+                continue
+            }
+            if view.superview === stackView {
+                stackView.removeArrangedSubview(view)
+            }
+            if targetIdx <= stackView.arrangedSubviews.count {
+                stackView.insertArrangedSubview(view, at: targetIdx)
+            } else {
+                stackView.addArrangedSubview(view)
             }
         }
 
@@ -468,7 +598,7 @@ public final class TabStripView: NSView {
         refreshTabDividers()
         recalculateTabWidths()
 
-        if selectionChanged, let activeID = newSelectedID, let activeCard = cardViewsByID[activeID] {
+        if selectionChanged, let activeID = newSelectedID, let activeCard = cardViewsByID[activeID], !activeCard.isHidden {
             stackView.layoutSubtreeIfNeeded()
             activeCard.scrollToVisible(activeCard.bounds)
         }
@@ -539,12 +669,21 @@ public final class TabStripView: NSView {
         return card.convert(card.bounds, to: self)
     }
 
-    /// Computes dynamic tab width for the current strip width (`38pt` pinned, `220pt` down to `56pt` regular).
+    /// Computes dynamic tab width for the current strip width (`38pt` pinned, `220pt` down to `56pt` regular),
+    /// accounting for any visible Brave/Chrome tab group header pills.
     public func recalculateTabWidths() {
-        let count = orderedIDs.count
+        let visibleCards = orderedIDs.compactMap { id -> TabCardView? in
+            guard let card = cardViewsByID[id], !card.isHidden else { return nil }
+            return card
+        }
+        let visiblePills = orderedGroupHeaderIDs.compactMap { id -> TabGroupHeaderPillView? in
+            guard let pill = groupHeaderPillsByID[id], !pill.isHidden else { return nil }
+            return pill
+        }
+        let totalArrangedCount = visibleCards.count + visiblePills.count
         let available = availableWidthForTabs()
 
-        guard count > 0 else {
+        guard totalArrangedCount > 0 else {
             currentTabWidth = Self.maxTabWidth
             if scrollViewWidthConstraint?.constant != 0 {
                 scrollViewWidthConstraint?.constant = 0
@@ -552,16 +691,17 @@ public final class TabStripView: NSView {
             return
         }
 
-        let pinnedCount = orderedIDs.reduce(into: 0) { acc, id in
-            if cardViewsByID[id]?.isPinnedCard == true { acc += 1 }
+        let pinnedCount = visibleCards.reduce(into: 0) { acc, card in
+            if card.isPinnedCard { acc += 1 }
         }
-        let regularCount = count - pinnedCount
-        let totalSpacing = CGFloat(max(0, count - 1)) * Self.tabSpacing
+        let regularCount = visibleCards.count - pinnedCount
+        let totalSpacing = CGFloat(max(0, totalArrangedCount - 1)) * Self.tabSpacing
         let pinnedTotalWidth = CGFloat(pinnedCount) * Self.pinnedTabWidth
+        let pillsTotalWidth = visiblePills.reduce(CGFloat(0)) { $0 + $1.measuredPillWidth }
 
         let targetWidth: CGFloat
         if regularCount > 0 {
-            let remainingForRegular = max(Self.minTabWidth, available - totalSpacing - pinnedTotalWidth)
+            let remainingForRegular = max(Self.minTabWidth, available - totalSpacing - pinnedTotalWidth - pillsTotalWidth)
             let rawWidth = remainingForRegular / CGFloat(regularCount)
             targetWidth = min(Self.maxTabWidth, max(Self.minTabWidth, floor(rawWidth)))
         } else {
@@ -569,12 +709,11 @@ public final class TabStripView: NSView {
         }
         currentTabWidth = targetWidth
 
-        for id in orderedIDs {
-            guard let card = cardViewsByID[id] else { continue }
+        for card in visibleCards {
             card.updateTargetWidth(card.isPinnedCard ? Self.pinnedTabWidth : targetWidth)
         }
 
-        let contentWidth = pinnedTotalWidth + CGFloat(regularCount) * targetWidth + totalSpacing
+        let contentWidth = pinnedTotalWidth + pillsTotalWidth + CGFloat(regularCount) * targetWidth + totalSpacing
         let clampedScrollWidth = min(available, contentWidth)
         if scrollViewWidthConstraint?.constant != clampedScrollWidth {
             scrollViewWidthConstraint?.constant = clampedScrollWidth
@@ -595,6 +734,9 @@ public final class TabStripView: NSView {
         }
         newTabButton.refreshAppearanceColors()
         tabSearchButton.refreshAppearanceColors()
+        for pill in groupHeaderPillsByID.values {
+            pill.refreshAppearanceColors()
+        }
         for card in cardViewsByID.values {
             card.refreshAppearanceColors()
         }
@@ -648,9 +790,10 @@ public final class TabStripView: NSView {
         let movedID = orderedIDs.remove(at: sourceIndex)
         orderedIDs.insert(movedID, at: destinationIndex)
 
-        if let card = cardViewsByID[movedID] {
+        if let card = cardViewsByID[movedID], !card.isHidden {
             stackView.removeArrangedSubview(card)
-            stackView.insertArrangedSubview(card, at: destinationIndex)
+            let clampedIndex = min(destinationIndex, stackView.arrangedSubviews.count)
+            stackView.insertArrangedSubview(card, at: clampedIndex)
         }
 
         refreshTabDividers()
@@ -957,6 +1100,195 @@ private final class TabCloseButton: NSButton {
     }
 }
 
+// MARK: - Brave / Chrome Tab Group Header Pill (`✦ AI 操控中` & Custom Groups)
+
+@MainActor
+private final class TabGroupHeaderPillView: NSView {
+    let groupID: UUID
+    var onToggleCollapse: ((UUID) -> Void)?
+    var onContextMenuRequested: ((UUID) -> NSMenu?)?
+
+    private let iconView = NSImageView()
+    private let pulseDot = NSView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var widthConstraint: NSLayoutConstraint?
+
+    private var groupColor: TabGroupColor = .purple
+    private var isAiManaged: Bool = false
+    private var isAiActive: Bool = false
+    private var isCollapsed: Bool = false
+
+    private(set) var measuredPillWidth: CGFloat = 68
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    init(groupID: UUID) {
+        self.groupID = groupID
+        super.init(frame: .zero)
+        setupView()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func setupView() {
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityIdentifier("prism.tabGroupHeaderPill")
+
+        iconView.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "AI 操控中")?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .bold))
+        iconView.contentTintColor = .white
+        iconView.isHidden = true
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        pulseDot.wantsLayer = true
+        pulseDot.layer?.cornerRadius = 3
+        pulseDot.layer?.backgroundColor = NSColor(srgbRed: 0.45, green: 0.96, blue: 0.85, alpha: 1.0).cgColor
+        pulseDot.isHidden = true
+        pulseDot.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = .white
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(pulseDot)
+        addSubview(iconView)
+        addSubview(titleLabel)
+
+        let width = widthAnchor.constraint(equalToConstant: measuredPillWidth)
+        widthConstraint = width
+
+        NSLayoutConstraint.activate([
+            width,
+            heightAnchor.constraint(equalToConstant: 24),
+
+            pulseDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            pulseDot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pulseDot.widthAnchor.constraint(equalToConstant: 6),
+            pulseDot.heightAnchor.constraint(equalToConstant: 6),
+
+            iconView.leadingAnchor.constraint(equalTo: pulseDot.trailingAnchor, constant: 3),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 11),
+            iconView.heightAnchor.constraint(equalToConstant: 11),
+
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+        ])
+
+        refreshAppearanceColors()
+    }
+
+    func configure(
+        title: String,
+        color: TabGroupColor,
+        isAiManaged: Bool,
+        isAiActive: Bool,
+        isCollapsed: Bool,
+        memberCount: Int,
+        sourceLabel: String?
+    ) {
+        self.groupColor = color
+        self.isAiManaged = isAiManaged
+        self.isAiActive = isAiActive
+        self.isCollapsed = isCollapsed
+
+        let collapseGlyph = isCollapsed ? " ▸" : ""
+        let countSuffix = memberCount > 1 ? " (\(memberCount))" : ""
+        let displayTitle = "\(title)\(countSuffix)\(collapseGlyph)"
+        titleLabel.stringValue = displayTitle
+
+        iconView.isHidden = !isAiManaged
+        pulseDot.isHidden = !isAiManaged
+
+        // Adjust leading anchor cleanly between AI pill (dot + sparkle + title) and standard pill (title only).
+        let textWidth = ceil((displayTitle as NSString).size(withAttributes: [.font: titleLabel.font ?? NSFont.systemFont(ofSize: 11, weight: .semibold)]).width)
+        let extraLeading: CGFloat = isAiManaged ? 31 : 8
+        let computedWidth = min(168, max(isAiManaged ? 88 : 42, extraLeading + textWidth + 10))
+        measuredPillWidth = computedWidth
+        if widthConstraint?.constant != computedWidth {
+            widthConstraint?.constant = computedWidth
+        }
+
+        if let existing = constraints.first(where: { $0.firstItem === titleLabel && $0.firstAttribute == .leading }) {
+            existing.isActive = false
+            removeConstraint(existing)
+        }
+        let leadingConstraint = isAiManaged
+            ? titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4)
+            : titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8)
+        leadingConstraint.isActive = true
+
+        if isAiManaged {
+            let src = sourceLabel ?? "AI"
+            toolTip = "✦ \(src) 正在背景操控這組分頁（共 \(memberCount) 個）— 不影響您目前操作。點擊可折疊／展開，右鍵可解散群組。"
+        } else {
+            toolTip = "分頁群組「\(title)」（共 \(memberCount) 個）— 點擊折疊／展開，右鍵管理群組。"
+        }
+
+        refreshAppearanceColors()
+    }
+
+    func refreshAppearanceColors() {
+        let baseColor = isAiManaged
+            ? NSColor(srgbRed: 0.46, green: 0.30, blue: 0.96, alpha: 1.0)
+            : groupColor.nsColor
+        layer?.backgroundColor = baseColor.cgColor
+        if isAiManaged {
+            layer?.borderWidth = 1.0
+            layer?.borderColor = NSColor(srgbRed: 0.50, green: 0.85, blue: 1.0, alpha: isAiActive ? 0.95 : 0.55).cgColor
+            layer?.shadowColor = baseColor.cgColor
+            layer?.shadowOpacity = isAiActive ? 0.55 : 0.25
+            layer?.shadowRadius = isAiActive ? 5.0 : 2.5
+            layer?.shadowOffset = .zero
+            if isAiActive {
+                if pulseDot.layer?.animation(forKey: "prismAiPillPulse") == nil {
+                    let pulse = CABasicAnimation(keyPath: "opacity")
+                    pulse.fromValue = 1.0
+                    pulse.toValue = 0.25
+                    pulse.duration = 0.95
+                    pulse.autoreverses = true
+                    pulse.repeatCount = .infinity
+                    pulseDot.layer?.add(pulse, forKey: "prismAiPillPulse")
+                }
+            } else {
+                pulseDot.layer?.removeAnimation(forKey: "prismAiPillPulse")
+                pulseDot.layer?.opacity = 0.75
+            }
+        } else {
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+            layer?.shadowOpacity = 0
+            pulseDot.layer?.removeAnimation(forKey: "prismAiPillPulse")
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if bounds.contains(local) {
+            onToggleCollapse?(groupID)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onContextMenuRequested?(groupID)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let contextMenu = onContextMenuRequested?(groupID) {
+            NSMenu.popUpContextMenu(contextMenu, with: event, for: self)
+            return
+        }
+        super.rightMouseDown(with: event)
+    }
+}
+
 // MARK: - Brave Floating Tab Card
 
 @MainActor
@@ -973,6 +1305,7 @@ private final class TabCardView: NSView {
     var onHoverChanged: ((Bool) -> Void)?
 
     private let faviconView = NSImageView()
+    private let aiSparkleBadgeView = NSImageView()
     private let groupDotView = NSView()
     private let groupUnderlineView = NSView()
     private let titleLabel = NSTextField(labelWithString: "新分頁")
@@ -982,6 +1315,8 @@ private final class TabCardView: NSView {
     private var widthConstraint: NSLayoutConstraint?
     private var faviconLeadingConstraint: NSLayoutConstraint?
     private var faviconCenterXConstraint: NSLayoutConstraint?
+    private var titleLeadingToFaviconConstraint: NSLayoutConstraint?
+    private var titleLeadingToAiBadgeConstraint: NSLayoutConstraint?
     private var titleTrailingToCloseConstraint: NSLayoutConstraint?
     private var titleTrailingToMuteConstraint: NSLayoutConstraint?
     private var titleTrailingToEdgeConstraint: NSLayoutConstraint?
@@ -999,6 +1334,11 @@ private final class TabCardView: NSView {
 
     var isPinnedCard: Bool {
         currentSnapshot?.isPinned ?? false
+    }
+
+    var isAiHighlightedCard: Bool {
+        guard let snap = currentSnapshot else { return false }
+        return snap.isAiControlled || (!snap.isPinned && snap.isGroupAiManaged)
     }
 
     var isCloseButtonHidden: Bool {
@@ -1086,6 +1426,12 @@ private final class TabCardView: NSView {
         faviconView.contentTintColor = TabStripPalette.globeIconTint
         faviconView.translatesAutoresizingMaskIntoConstraints = false
 
+        aiSparkleBadgeView.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "AI 操控中")?
+            .withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold))
+        aiSparkleBadgeView.contentTintColor = NSColor(srgbRed: 0.62, green: 0.42, blue: 1.0, alpha: 1.0)
+        aiSparkleBadgeView.isHidden = true
+        aiSparkleBadgeView.translatesAutoresizingMaskIntoConstraints = false
+
         groupDotView.wantsLayer = true
         groupDotView.layer?.cornerRadius = 3
         groupDotView.isHidden = true
@@ -1121,6 +1467,7 @@ private final class TabCardView: NSView {
         addSubview(groupUnderlineView)
         addSubview(groupDotView)
         addSubview(faviconView)
+        addSubview(aiSparkleBadgeView)
         addSubview(titleLabel)
         addSubview(muteButton)
         addSubview(closeButton)
@@ -1133,6 +1480,11 @@ private final class TabCardView: NSView {
         let favCenterX = faviconView.centerXAnchor.constraint(equalTo: centerXAnchor)
         faviconLeadingConstraint = favLeading
         faviconCenterXConstraint = favCenterX
+
+        let titleToFavicon = titleLabel.leadingAnchor.constraint(equalTo: faviconView.trailingAnchor, constant: 6)
+        let titleToAiBadge = titleLabel.leadingAnchor.constraint(equalTo: aiSparkleBadgeView.trailingAnchor, constant: 4)
+        titleLeadingToFaviconConstraint = titleToFavicon
+        titleLeadingToAiBadgeConstraint = titleToAiBadge
 
         let trailingClose = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -4)
         let trailingMute = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteButton.leadingAnchor, constant: -4)
@@ -1150,8 +1502,8 @@ private final class TabCardView: NSView {
             width,
             heightAnchor.constraint(equalToConstant: 30),
 
-            groupUnderlineView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            groupUnderlineView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            groupUnderlineView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            groupUnderlineView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             groupUnderlineView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
             groupUnderlineView.heightAnchor.constraint(equalToConstant: 2.5),
 
@@ -1165,7 +1517,12 @@ private final class TabCardView: NSView {
             faviconView.widthAnchor.constraint(equalToConstant: 14),
             faviconView.heightAnchor.constraint(equalToConstant: 14),
 
-            titleLabel.leadingAnchor.constraint(equalTo: faviconView.trailingAnchor, constant: 6),
+            aiSparkleBadgeView.leadingAnchor.constraint(equalTo: faviconView.trailingAnchor, constant: 4),
+            aiSparkleBadgeView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            aiSparkleBadgeView.widthAnchor.constraint(equalToConstant: 12),
+            aiSparkleBadgeView.heightAnchor.constraint(equalToConstant: 12),
+
+            titleToFavicon,
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             trailingEdge,
 
@@ -1223,7 +1580,10 @@ private final class TabCardView: NSView {
         titleLabel.textColor = resolvedTitleColor(for: snapshot)
 
         var tooltipParts: [String] = [snapshot.title]
-        if let groupName = snapshot.groupName, !groupName.isEmpty {
+        if snapshot.isAiControlled || snapshot.isGroupAiManaged {
+            let source = snapshot.aiControlSource ?? "AI"
+            tooltipParts.append("✦ 正由 \(source) 背景操控中（不影響您目前操作）")
+        } else if let groupName = snapshot.groupName, !groupName.isEmpty {
             tooltipParts.append("群組：\(groupName)")
         }
         if snapshot.isPinned {
@@ -1324,6 +1684,9 @@ private final class TabCardView: NSView {
         let isPinned = currentSnapshot?.isPinned ?? false
         let isMuted = currentSnapshot?.isAudioMuted ?? false
         let groupColor = currentSnapshot?.groupColor
+        let isAiHighlighted = (currentSnapshot?.isAiControlled ?? false)
+            || (!isPinned && (currentSnapshot?.isGroupAiManaged ?? false))
+        let isAiActivePulse = isAiHighlighted && ((currentSnapshot?.isGroupAiActivelyOperating ?? false) || (isPinned && (currentSnapshot?.isAiControlled ?? false)))
 
         let showClose = !isPinned && (isSelected || isHovered)
         closeButton.isHidden = !showClose
@@ -1333,6 +1696,11 @@ private final class TabCardView: NSView {
         faviconLeadingConstraint?.isActive = !isPinned
         faviconCenterXConstraint?.isActive = isPinned
 
+        let showAiBadgeInline = isAiHighlighted && !isPinned
+        aiSparkleBadgeView.isHidden = !showAiBadgeInline
+        titleLeadingToAiBadgeConstraint?.isActive = showAiBadgeInline
+        titleLeadingToFaviconConstraint?.isActive = !showAiBadgeInline
+
         muteTrailingToCloseConstraint?.isActive = isMuted && showClose
         muteTrailingToEdgeConstraint?.isActive = isMuted && !showClose
 
@@ -1340,9 +1708,17 @@ private final class TabCardView: NSView {
         titleTrailingToCloseConstraint?.isActive = !isPinned && !isMuted && showClose
         titleTrailingToEdgeConstraint?.isActive = !isPinned && !isMuted && !showClose
 
-        trailingDivider.isHidden = isSelected || isHovered || isDividerSuppressed
+        trailingDivider.isHidden = isSelected || isHovered || isDividerSuppressed || isAiHighlighted
 
-        if let groupColor, !isPinned {
+        let aiAccent = NSColor(srgbRed: 0.56, green: 0.40, blue: 1.00, alpha: 1.0)
+        if isAiHighlighted {
+            groupUnderlineView.isHidden = false
+            groupDotView.isHidden = true
+            groupUnderlineView.layer?.backgroundColor = aiAccent.cgColor
+            aiSparkleBadgeView.contentTintColor = isAiActivePulse
+                ? NSColor(srgbRed: 0.42, green: 0.78, blue: 1.00, alpha: 1.0)
+                : aiAccent
+        } else if let groupColor, !isPinned {
             groupUnderlineView.isHidden = false
             groupDotView.isHidden = false
             groupUnderlineView.layer?.backgroundColor = groupColor.nsColor.cgColor
@@ -1362,29 +1738,55 @@ private final class TabCardView: NSView {
 
         var targetBackground = NSColor.clear.cgColor
         var targetBorder = NSColor.clear.cgColor
+        var targetBorderWidth: CGFloat = isSelected ? 0.5 : 0
         var dividerColor = NSColor.clear.cgColor
         var isDarkAppearance = true
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             isDarkAppearance = self.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            if isSelected {
+            if isAiHighlighted {
+                if isSelected {
+                    targetBackground = (
+                        isDarkAppearance
+                            ? NSColor(srgbRed: 0.24, green: 0.22, blue: 0.36, alpha: 1.0)
+                            : NSColor(srgbRed: 0.94, green: 0.92, blue: 1.00, alpha: 1.0)
+                    ).cgColor
+                } else {
+                    targetBackground = (
+                        isDarkAppearance
+                            ? NSColor(srgbRed: 0.38, green: 0.28, blue: 0.78, alpha: self.isHovered ? 0.30 : 0.22)
+                            : NSColor(srgbRed: 0.45, green: 0.30, blue: 0.95, alpha: self.isHovered ? 0.17 : 0.11)
+                    ).cgColor
+                }
+                targetBorder = aiAccent.withAlphaComponent(isAiActivePulse ? 0.92 : 0.62).cgColor
+                targetBorderWidth = isAiActivePulse ? 1.5 : 1.0
+            } else if isSelected {
                 targetBackground = TabStripPalette.activeCardBackground.cgColor
                 targetBorder = TabStripPalette.activeCardBorder.cgColor
+                targetBorderWidth = 0.5
             } else if self.isHovered {
                 targetBackground = TabStripPalette.hoverCardBackground.cgColor
+                targetBorderWidth = 0
             }
             dividerColor = TabStripPalette.tabDivider.cgColor
         }
 
-        let showLightShadow = isSelected && !isDarkAppearance
+        let showLightShadow = isSelected && !isDarkAppearance && !isAiHighlighted
         let update: @MainActor () -> Void = {
             self.layer?.backgroundColor = targetBackground
-            self.layer?.borderWidth = isSelected ? 0.5 : 0
+            self.layer?.borderWidth = targetBorderWidth
             self.layer?.borderColor = targetBorder
-            self.layer?.shadowColor = showLightShadow ? NSColor.black.cgColor : nil
-            self.layer?.shadowOpacity = showLightShadow ? 0.08 : 0
-            self.layer?.shadowRadius = showLightShadow ? 2.0 : 0
-            self.layer?.shadowOffset = showLightShadow ? CGSize(width: 0, height: -0.5) : .zero
+            if isAiHighlighted {
+                self.layer?.shadowColor = aiAccent.cgColor
+                self.layer?.shadowOpacity = isAiActivePulse ? 0.45 : 0.22
+                self.layer?.shadowRadius = isAiActivePulse ? 4.5 : 2.5
+                self.layer?.shadowOffset = .zero
+            } else {
+                self.layer?.shadowColor = showLightShadow ? NSColor.black.cgColor : nil
+                self.layer?.shadowOpacity = showLightShadow ? 0.08 : 0
+                self.layer?.shadowRadius = showLightShadow ? 2.0 : 0
+                self.layer?.shadowOffset = showLightShadow ? CGSize(width: 0, height: -0.5) : .zero
+            }
             self.trailingDivider.layer?.backgroundColor = dividerColor
         }
 
@@ -1392,6 +1794,21 @@ private final class TabCardView: NSView {
             PrismMotion.animate(duration: PrismMotion.fastDuration, changes: update)
         } else {
             update()
+        }
+
+        if isAiActivePulse {
+            if aiSparkleBadgeView.layer?.animation(forKey: "prismAiSparklePulse") == nil {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1.0
+                pulse.toValue = 0.42
+                pulse.duration = 1.05
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                aiSparkleBadgeView.wantsLayer = true
+                aiSparkleBadgeView.layer?.add(pulse, forKey: "prismAiSparklePulse")
+            }
+        } else {
+            aiSparkleBadgeView.layer?.removeAnimation(forKey: "prismAiSparklePulse")
         }
     }
 

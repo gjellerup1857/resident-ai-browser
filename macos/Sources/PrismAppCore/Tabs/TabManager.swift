@@ -71,13 +71,19 @@ public final class TabManager: HibernationTabSource {
         }
     }
 
+    public static let aiControlGroupDefaultName = "AI 操控中"
+    public static let aiControlIdleCooldownSeconds: UInt64 = 18
+
     public private(set) var tabs: [TabItem] = []
     public private(set) var selectedTabID: UUID?
     public private(set) var closedTabsStack: [ClosedTabRecord] = []
     public private(set) var tabGroups: [TabGroup] = []
+    /// Identifier of the window's auto-managed AI Control `TabGroup` (if active).
+    public private(set) var aiControlGroupID: UUID?
     /// Canonical origins (`scheme://host[:port]`) muted at the site level across all matching tabs.
     public private(set) var mutedOrigins: Set<String> = []
     private var nextTabGroupColorIndex: Int = 0
+    private var aiIdleCooldownTask: Task<Void, Never>?
 
     /// Cumulative blocked ad/tracker counts per canonical site origin within this window.
     public private(set) var siteBlockedCounts: [String: Int] = [:]
@@ -554,6 +560,9 @@ public final class TabManager: HibernationTabSource {
             return false
         }
         tab.setGroupID(nil)
+        if tab.isAiControlled {
+            tab.setAiControlState(controlled: false)
+        }
         pruneEmptyTabGroups()
         delegate?.tabManager(self, didReorderTabs: tabs)
         return true
@@ -572,6 +581,201 @@ public final class TabManager: HibernationTabSource {
         }
         delegate?.tabManager(self, didReorderTabs: tabs)
         return true
+    }
+
+    /// Toggles collapsed/expanded state on a Brave/Chrome tab group pill.
+    @discardableResult
+    public func toggleTabGroupCollapsed(id groupID: UUID) -> Bool {
+        guard let idx = tabGroups.firstIndex(where: { $0.id == groupID }) else { return false }
+        tabGroups[idx].isCollapsed.toggle()
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        return true
+    }
+
+    /// Marks the tab matching `targetID` as actively operated by an AI channel, grouping it
+    /// into this window's highlighted Brave/Chrome AI Control tab group and clustering all
+    /// AI-operated tabs contiguously WITHOUT switching `selectedTabID` or stealing user focus.
+    @discardableResult
+    public func markTabUnderAiControl(
+        targetID: String,
+        source: String = "AI",
+        autoScheduleCooldown: Bool = true
+    ) -> TabGroup? {
+        let resolvedTab: TabItem?
+        if targetID == DualTargetConstants.activeTabTargetID {
+            resolvedTab = activeTab
+        } else {
+            resolvedTab = tab(withTargetID: targetID)
+        }
+        guard let resolvedTab else { return nil }
+        return markTabUnderAiControl(
+            tabID: resolvedTab.id,
+            source: source,
+            autoScheduleCooldown: autoScheduleCooldown
+        )
+    }
+
+    /// Marks `tabID` as actively operated by an AI channel, ensuring it belongs to the window's
+    /// dedicated highlighted AI Control tab group without altering the user's selected tab.
+    @discardableResult
+    public func markTabUnderAiControl(
+        tabID: UUID,
+        source: String = "AI",
+        autoScheduleCooldown: Bool = true
+    ) -> TabGroup? {
+        guard let tabIndex = tabs.firstIndex(where: { $0.id == tabID }) else { return nil }
+        let tab = tabs[tabIndex]
+        let cleanSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSource = cleanSource.isEmpty ? "AI" : cleanSource
+
+        // Respect user-pinned tabs: keep them pinned in place while still highlighting them
+        // as AI-controlled and protecting them from hibernation.
+        if tab.isPinned {
+            tab.setAiControlState(controlled: true, source: resolvedSource)
+            delegate?.tabManager(self, didUpdateTab: tab)
+            return aiControlGroupID.flatMap { id in tabGroups.first(where: { $0.id == id }) }
+        }
+
+        let groupIndex: Int
+        if let existingID = aiControlGroupID,
+           let idx = tabGroups.firstIndex(where: { $0.id == existingID })
+        {
+            tabGroups[idx].isAiManaged = true
+            tabGroups[idx].isAiActivelyOperating = true
+            tabGroups[idx].aiAgentLabel = resolvedSource
+            groupIndex = idx
+        } else {
+            let group = TabGroup(
+                name: Self.aiControlGroupDefaultName,
+                color: .purple,
+                isAiManaged: true,
+                isAiActivelyOperating: true,
+                isCollapsed: false,
+                aiAgentLabel: resolvedSource
+            )
+            tabGroups.append(group)
+            aiControlGroupID = group.id
+            groupIndex = tabGroups.count - 1
+        }
+
+        let targetGroup = tabGroups[groupIndex]
+        let previousGroupID = tab.groupID
+        tab.setAiControlState(controlled: true, source: resolvedSource)
+        if previousGroupID != targetGroup.id {
+            tab.setGroupID(targetGroup.id)
+            clusterTabContiguouslyWithGroup(tabID: tabID, groupID: targetGroup.id)
+        }
+        pruneEmptyTabGroups()
+
+        if autoScheduleCooldown {
+            scheduleAiIdleCooldown()
+        }
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        return tabGroups.first(where: { $0.id == targetGroup.id })
+    }
+
+    /// Releases a single tab from AI control and removes it from the AI Control group without closing it.
+    @discardableResult
+    public func releaseTabFromAiControl(tabID: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == tabID }) else { return false }
+        let wasAi = tab.isAiControlled || (aiControlGroupID != nil && tab.groupID == aiControlGroupID)
+        guard wasAi else { return false }
+        tab.setAiControlState(controlled: false)
+        if let aiID = aiControlGroupID, tab.groupID == aiID {
+            tab.setGroupID(nil)
+        }
+        pruneEmptyTabGroups()
+        delegate?.tabManager(self, didReorderTabs: tabs)
+        return true
+    }
+
+    /// Updates whether the AI Control group is actively executing (pulsing glow vs. calm steady highlight).
+    public func setAiGroupActivelyOperating(_ active: Bool) {
+        guard let aiID = aiControlGroupID,
+              let idx = tabGroups.firstIndex(where: { $0.id == aiID })
+        else {
+            return
+        }
+        guard tabGroups[idx].isAiActivelyOperating != active else { return }
+        tabGroups[idx].isAiActivelyOperating = active
+        if !active {
+            aiIdleCooldownTask?.cancel()
+            aiIdleCooldownTask = nil
+        }
+        delegate?.tabManager(self, didReorderTabs: tabs)
+    }
+
+    /// Releases all AI-controlled tabs and dissolves the AI Control group without closing tabs or switching focus.
+    public func dismissAiControlGroup() {
+        aiIdleCooldownTask?.cancel()
+        aiIdleCooldownTask = nil
+        let targetGroupID = aiControlGroupID
+        var changed = false
+        for tab in tabs {
+            if tab.isAiControlled {
+                tab.setAiControlState(controlled: false)
+                changed = true
+            }
+            if let targetGroupID, tab.groupID == targetGroupID {
+                tab.setGroupID(nil)
+                changed = true
+            }
+        }
+        if let targetGroupID {
+            tabGroups.removeAll { $0.id == targetGroupID }
+            aiControlGroupID = nil
+            changed = true
+        }
+        pruneEmptyTabGroups()
+        if changed {
+            delegate?.tabManager(self, didReorderTabs: tabs)
+        }
+    }
+
+    /// Navigates the tab matching `targetID` strictly in the background WITHOUT changing `selectedTabID`
+    /// or stealing user focus.
+    @discardableResult
+    public func navigateTabInBackground(targetID: String, to rawInput: String) -> Bool {
+        let targetTab: TabItem?
+        if targetID == DualTargetConstants.activeTabTargetID {
+            targetTab = activeTab
+        } else {
+            targetTab = tab(withTargetID: targetID)
+        }
+        guard let targetTab else { return false }
+        if targetTab.isHibernated {
+            _ = targetTab.wakeIfNeeded(using: hibernationCoordinator)
+        }
+        return targetTab.navigate(
+            to: rawInput,
+            coreService: coreService,
+            searchEngine: defaultSearchEngine,
+            extendedSearchEngine: defaultExtendedSearchEngine
+        )
+    }
+
+    private func clusterTabContiguouslyWithGroup(tabID: UUID, groupID: UUID) {
+        guard let currentIndex = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let otherGroupIndices = tabs.indices.filter { idx in
+            tabs[idx].id != tabID && tabs[idx].groupID == groupID
+        }
+        guard let lastGroupIndex = otherGroupIndices.max() else { return }
+        let desiredIndex = (currentIndex < lastGroupIndex) ? lastGroupIndex : (lastGroupIndex + 1)
+        let minUnpinned = pinnedTabCount
+        let clampedDest = min(max(desiredIndex, minUnpinned), tabs.count - 1)
+        guard clampedDest != currentIndex else { return }
+        let moved = tabs.remove(at: currentIndex)
+        tabs.insert(moved, at: clampedDest)
+    }
+
+    private func scheduleAiIdleCooldown() {
+        aiIdleCooldownTask?.cancel()
+        let cooldownNanos = Self.aiControlIdleCooldownSeconds * 1_000_000_000
+        aiIdleCooldownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: cooldownNanos)
+            guard !Task.isCancelled, let self else { return }
+            self.setAiGroupActivelyOperating(false)
+        }
     }
 
     /// Closes all duplicate tabs sharing the same normalized URL, keeping `keepingTabID` (if provided)
@@ -655,6 +859,11 @@ public final class TabManager: HibernationTabSource {
     private func pruneEmptyTabGroups() {
         let activeGroupIDs = Set(tabs.compactMap(\.groupID))
         tabGroups.removeAll { !activeGroupIDs.contains($0.id) }
+        if let aiID = aiControlGroupID, !activeGroupIDs.contains(aiID) {
+            aiControlGroupID = nil
+            aiIdleCooldownTask?.cancel()
+            aiIdleCooldownTask = nil
+        }
     }
 
     private static func deduplicationKey(for rawURL: String) -> String {
@@ -681,9 +890,13 @@ public final class TabManager: HibernationTabSource {
         ))
 
         hibernationCoordinator.discardSnapshot(for: id)
+        let closedHadGroup = removed.groupID != nil
         removed.teardown()
         pruneEmptyTabGroups()
         delegate?.tabManager(self, didCloseTabWithID: id)
+        if closedHadGroup && !tabs.isEmpty {
+            delegate?.tabManager(self, didReorderTabs: tabs)
+        }
 
         if tabs.isEmpty {
             selectedTabID = nil
@@ -827,11 +1040,46 @@ public final class TabManager: HibernationTabSource {
     }
 
     public func stripSnapshots() -> [TabStripItemSnapshot] {
-        tabs.map { snapshot(for: $0) }
+        var groupCounts: [UUID: Int] = [:]
+        for tab in tabs where !tab.isPinned {
+            if let gid = tab.groupID {
+                groupCounts[gid, default: 0] += 1
+            }
+        }
+        return tabs.enumerated().map { index, tab in
+            snapshot(for: tab, atIndex: index, groupCounts: groupCounts)
+        }
     }
 
     public func snapshot(for tab: TabItem) -> TabStripItemSnapshot {
-        let tabGroup = group(for: tab)
+        let index = tabs.firstIndex(where: { $0.id == tab.id }) ?? 0
+        var groupCounts: [UUID: Int] = [:]
+        for candidate in tabs where !candidate.isPinned {
+            if let gid = candidate.groupID {
+                groupCounts[gid, default: 0] += 1
+            }
+        }
+        return snapshot(for: tab, atIndex: index, groupCounts: groupCounts)
+    }
+
+    private func snapshot(
+        for tab: TabItem,
+        atIndex index: Int,
+        groupCounts: [UUID: Int]
+    ) -> TabStripItemSnapshot {
+        let tabGroup = tab.isPinned ? nil : group(for: tab)
+        let gid = tabGroup?.id
+        let isFirstInGroup: Bool
+        let isLastInGroup: Bool
+        if let gid {
+            let prevMatches = (index > 0) && (!tabs[index - 1].isPinned) && (tabs[index - 1].groupID == gid)
+            let nextMatches = (index + 1 < tabs.count) && (!tabs[index + 1].isPinned) && (tabs[index + 1].groupID == gid)
+            isFirstInGroup = !prevMatches
+            isLastInGroup = !nextMatches
+        } else {
+            isFirstInGroup = false
+            isLastInGroup = false
+        }
         return TabStripItemSnapshot(
             id: tab.id,
             title: tab.title,
@@ -842,9 +1090,17 @@ public final class TabManager: HibernationTabSource {
             isHibernated: tab.isHibernated,
             isPinned: tab.isPinned,
             isAudioMuted: tab.isAudioMuted,
-            groupID: tabGroup?.id,
+            groupID: gid,
             groupName: tabGroup?.name,
-            groupColor: tabGroup?.color
+            groupColor: tabGroup?.color,
+            isAiControlled: tab.isAiControlled,
+            aiControlSource: tab.aiControlSource,
+            isGroupAiManaged: tabGroup?.isAiManaged ?? false,
+            isGroupAiActivelyOperating: tabGroup?.isAiActivelyOperating ?? false,
+            isGroupCollapsed: tabGroup?.isCollapsed ?? false,
+            isFirstInGroup: isFirstInGroup,
+            isLastInGroup: isLastInGroup,
+            groupMemberCount: gid.map { groupCounts[$0, default: 1] } ?? 0
         )
     }
 
@@ -855,6 +1111,8 @@ public final class TabManager: HibernationTabSource {
 
     /// Stops hibernation monitoring and tears down every tab host cleanly when the owning window closes.
     public func teardownAllTabs() {
+        aiIdleCooldownTask?.cancel()
+        aiIdleCooldownTask = nil
         hibernationCoordinator.stopMonitoring()
         hibernationCoordinator.attach(source: nil)
 

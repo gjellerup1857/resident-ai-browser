@@ -584,7 +584,7 @@ pub fn extension_tool_definitions() -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "prism_capture_screenshot".to_owned(),
-            description: "Capture a base64 PNG screenshot of a non-Zero-AI tab viewport or matching CSS selector."
+            description: "Capture a real Chromium GPU screenshot (returned as native MCP image content) of a non-Zero-AI tab viewport or matching CSS selector. Essential for <canvas>-rendered web apps such as Lark Sheets, Google Sheets, Excel Online, Figma, or visual inspection."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -820,7 +820,7 @@ pub fn extension_tool_definitions() -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "prism_screenshot_viewport".to_owned(),
-            description: "Capture a bandwidth-friendly viewport screenshot (JPEG/WebP/PNG, bounded width and quality) of a non-Zero-AI tab."
+            description: "Capture a bandwidth-friendly real Chromium viewport screenshot (JPEG/WebP/PNG, returned as native MCP image content) of a non-Zero-AI tab without stealing focus. Recommended whenever prism_read_page reports <canvas>-rendered content (e.g. Lark Sheets, Google Sheets, Figma)."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",

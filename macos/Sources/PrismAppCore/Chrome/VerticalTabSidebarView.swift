@@ -28,6 +28,8 @@ public final class VerticalTabSidebarView: NSView {
 
     private var widthConstraint: NSLayoutConstraint?
     private var rowViewsByID: [UUID: VerticalTabRowView] = [:]
+    private var groupHeaderViewsByID: [UUID: VerticalTabGroupHeaderView] = [:]
+    private var orderedGroupHeaderIDs: [UUID] = []
     private var orderedIDs: [UUID] = []
     private var selectedID: UUID?
 
@@ -35,6 +37,10 @@ public final class VerticalTabSidebarView: NSView {
 
     public var renderedTabCount: Int {
         orderedIDs.count
+    }
+
+    public var renderedGroupHeaderCount: Int {
+        orderedGroupHeaderIDs.count
     }
 
     public var renderedTabOrder: [UUID] {
@@ -207,44 +213,114 @@ public final class VerticalTabSidebarView: NSView {
         }
 
         var newSelectedID: UUID?
-        for (index, snapshot) in snapshots.enumerated() {
+        var activeGroupIDs: Set<UUID> = []
+        var nextGroupHeaderIDs: [UUID] = []
+        var desiredViews: [NSView] = []
+
+        for snapshot in snapshots {
             if snapshot.isSelected {
                 newSelectedID = snapshot.id
             }
-            if let row = rowViewsByID[snapshot.id] {
-                row.apply(snapshot)
-                if stackView.arrangedSubviews.indices.contains(index),
-                   stackView.arrangedSubviews[index] !== row
-                {
-                    stackView.removeArrangedSubview(row)
-                    stackView.insertArrangedSubview(row, at: index)
+
+            if !snapshot.isPinned,
+               let groupID = snapshot.groupID,
+               let groupColor = snapshot.groupColor,
+               snapshot.isFirstInGroup,
+               activeGroupIDs.insert(groupID).inserted
+            {
+                nextGroupHeaderIDs.append(groupID)
+                let header: VerticalTabGroupHeaderView
+                if let existing = groupHeaderViewsByID[groupID] {
+                    header = existing
+                } else {
+                    let created = VerticalTabGroupHeaderView(groupID: groupID)
+                    created.onToggleCollapse = { [weak self, weak hostStripView] gid in
+                        guard let self, let hostStripView else { return }
+                        self.delegate?.tabStripView(hostStripView, didToggleGroupCollapsed: gid)
+                    }
+                    created.onContextMenuRequested = { [weak self, weak hostStripView] gid in
+                        guard let self, let hostStripView else { return nil }
+                        return self.delegate?.tabStripView(hostStripView, contextMenuForGroupWithID: gid)
+                    }
+                    groupHeaderViewsByID[groupID] = created
+                    header = created
                 }
+                header.configure(
+                    title: snapshot.groupName ?? "群組",
+                    color: groupColor,
+                    isAiManaged: snapshot.isGroupAiManaged,
+                    isAiActive: snapshot.isGroupAiActivelyOperating,
+                    isCollapsed: snapshot.isGroupCollapsed,
+                    memberCount: max(1, snapshot.groupMemberCount),
+                    sourceLabel: snapshot.aiControlSource
+                )
+                header.isHidden = false
+                desiredViews.append(header)
+            }
+
+            let row: VerticalTabRowView
+            if let existing = rowViewsByID[snapshot.id] {
+                existing.apply(snapshot)
+                row = existing
             } else {
-                let row = VerticalTabRowView(tabID: snapshot.id, faviconCache: faviconCache)
-                row.onSelect = { [weak self, weak hostStripView] id in
+                let created = VerticalTabRowView(tabID: snapshot.id, faviconCache: faviconCache)
+                created.onSelect = { [weak self, weak hostStripView] id in
                     guard let self, let hostStripView else { return }
                     self.delegate?.tabStripView(hostStripView, didSelectTabWithID: id)
                 }
-                row.onClose = { [weak self, weak hostStripView] id in
+                created.onClose = { [weak self, weak hostStripView] id in
                     guard let self, let hostStripView else { return }
                     self.delegate?.tabStripView(hostStripView, didCloseTabWithID: id)
                 }
-                row.onToggleMute = { [weak self, weak hostStripView] id in
+                created.onToggleMute = { [weak self, weak hostStripView] id in
                     guard let self, let hostStripView else { return }
                     self.delegate?.tabStripView(hostStripView, didToggleMuteForTabWithID: id)
                 }
-                row.onContextMenuRequested = { [weak self, weak hostStripView] id in
+                created.onContextMenuRequested = { [weak self, weak hostStripView] id in
                     guard let self, let hostStripView else { return nil }
                     return self.delegate?.tabStripView(hostStripView, contextMenuForTabWithID: id)
                 }
-                row.apply(snapshot)
-                rowViewsByID[snapshot.id] = row
-                if index <= stackView.arrangedSubviews.count {
-                    stackView.insertArrangedSubview(row, at: index)
-                } else {
-                    stackView.addArrangedSubview(row)
-                }
-                row.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -12).isActive = true
+                created.apply(snapshot)
+                rowViewsByID[snapshot.id] = created
+                row = created
+            }
+
+            let hiddenByCollapse = !snapshot.isPinned && snapshot.isGroupCollapsed && !snapshot.isSelected
+            row.isHidden = hiddenByCollapse
+            if !hiddenByCollapse {
+                desiredViews.append(row)
+            }
+        }
+
+        for staleGroupID in orderedGroupHeaderIDs where !activeGroupIDs.contains(staleGroupID) {
+            if let header = groupHeaderViewsByID.removeValue(forKey: staleGroupID) {
+                stackView.removeArrangedSubview(header)
+                header.removeFromSuperview()
+            }
+        }
+        orderedGroupHeaderIDs = nextGroupHeaderIDs
+
+        let desiredSet = Set(desiredViews.map(ObjectIdentifier.init))
+        for existing in stackView.arrangedSubviews where !desiredSet.contains(ObjectIdentifier(existing)) {
+            stackView.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+        }
+        for (targetIdx, view) in desiredViews.enumerated() {
+            if stackView.arrangedSubviews.indices.contains(targetIdx),
+               stackView.arrangedSubviews[targetIdx] === view
+            {
+                continue
+            }
+            if view.superview === stackView {
+                stackView.removeArrangedSubview(view)
+            }
+            if targetIdx <= stackView.arrangedSubviews.count {
+                stackView.insertArrangedSubview(view, at: targetIdx)
+            } else {
+                stackView.addArrangedSubview(view)
+            }
+            if !view.constraints.contains(where: { $0.firstAttribute == .width && $0.secondItem === stackView }) {
+                view.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -12).isActive = true
             }
         }
 
@@ -286,6 +362,9 @@ public final class VerticalTabSidebarView: NSView {
         searchButton.contentTintColor = .secondaryLabelColor
         horizontalToggleButton.contentTintColor = .secondaryLabelColor
         newTabButton.contentTintColor = .labelColor
+        for header in groupHeaderViewsByID.values {
+            header.refreshAppearanceColors()
+        }
         for row in rowViewsByID.values {
             row.refreshAppearanceColors()
         }
@@ -455,10 +534,18 @@ private final class VerticalTabRowView: NSView {
 
         if let groupColor = snapshot.groupColor, let groupName = snapshot.groupName, !snapshot.isPinned {
             groupStripe.isHidden = false
-            groupStripe.layer?.backgroundColor = groupColor.nsColor.cgColor
             groupTagLabel.isHidden = false
-            groupTagLabel.stringValue = " \(groupName) "
-            groupTagLabel.textColor = groupColor.nsColor
+            if snapshot.isAiControlled || snapshot.isGroupAiManaged {
+                let aiAccent = NSColor(srgbRed: 0.56, green: 0.40, blue: 1.00, alpha: 1.0)
+                groupStripe.layer?.backgroundColor = aiAccent.cgColor
+                groupTagLabel.stringValue = " ✦ \(groupName) "
+                groupTagLabel.textColor = aiAccent
+                toolTip = "\(snapshot.title) · ✦ 正由 \(snapshot.aiControlSource ?? "AI") 背景操控中（不影響您目前操作）"
+            } else {
+                groupStripe.layer?.backgroundColor = groupColor.nsColor.cgColor
+                groupTagLabel.stringValue = " \(groupName) "
+                groupTagLabel.textColor = groupColor.nsColor
+            }
         } else {
             groupStripe.isHidden = true
             groupTagLabel.isHidden = true
@@ -496,27 +583,45 @@ private final class VerticalTabRowView: NSView {
     func refreshAppearanceColors() {
         let isSelected = currentSnapshot?.isSelected ?? false
         let isPinned = currentSnapshot?.isPinned ?? false
+        let isAiHighlighted = (currentSnapshot?.isAiControlled ?? false)
+            || (!isPinned && (currentSnapshot?.isGroupAiManaged ?? false))
+        let isAiActive = isAiHighlighted && ((currentSnapshot?.isGroupAiActivelyOperating ?? false) || (isPinned && (currentSnapshot?.isAiControlled ?? false)))
         closeButton.isHidden = isPinned || !(isSelected || isHovered)
         titleLabel.textColor = isSelected ? .labelColor : .secondaryLabelColor
         closeButton.contentTintColor = .secondaryLabelColor
         muteButton.contentTintColor = .secondaryLabelColor
 
+        let aiAccent = NSColor(srgbRed: 0.56, green: 0.40, blue: 1.00, alpha: 1.0)
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = self.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            if isSelected {
+            if isAiHighlighted {
+                self.layer?.backgroundColor = (
+                    isDark
+                        ? NSColor(srgbRed: 0.36, green: 0.26, blue: 0.78, alpha: isSelected ? 0.34 : (self.isHovered ? 0.26 : 0.20))
+                        : NSColor(srgbRed: 0.46, green: 0.30, blue: 0.96, alpha: isSelected ? 0.18 : (self.isHovered ? 0.14 : 0.10))
+                ).cgColor
+                self.layer?.borderWidth = isAiActive ? 1.25 : 0.85
+                self.layer?.borderColor = aiAccent.withAlphaComponent(isAiActive ? 0.88 : 0.55).cgColor
+            } else if isSelected {
                 self.layer?.backgroundColor = (
                     isDark
                         ? NSColor(srgbRed: 0x33 / 255.0, green: 0x35 / 255.0, blue: 0x3C / 255.0, alpha: 1.0)
                         : NSColor.white
                 ).cgColor
+                self.layer?.borderWidth = 0
+                self.layer?.borderColor = nil
             } else if self.isHovered {
                 self.layer?.backgroundColor = (
                     isDark
                         ? NSColor.white.withAlphaComponent(0.06)
                         : NSColor.black.withAlphaComponent(0.05)
                 ).cgColor
+                self.layer?.borderWidth = 0
+                self.layer?.borderColor = nil
             } else {
                 self.layer?.backgroundColor = NSColor.clear.cgColor
+                self.layer?.borderWidth = 0
+                self.layer?.borderColor = nil
             }
         }
     }
@@ -580,5 +685,172 @@ private final class VerticalTabRowView: NSView {
 
     @objc private func handleToggleMute() {
         onToggleMute?(tabID)
+    }
+}
+
+/// Brave/Chrome-style collapsible group header bar rendered above group members inside
+/// `VerticalTabSidebarView`, with distinct glowing accent styling for AI-managed groups.
+@MainActor
+private final class VerticalTabGroupHeaderView: NSView {
+    let groupID: UUID
+
+    var onToggleCollapse: ((UUID) -> Void)?
+    var onContextMenuRequested: ((UUID) -> NSMenu?)?
+
+    private let chevronView = NSImageView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+    private let activeDot = NSView()
+
+    private var groupColor: TabGroupColor = .purple
+    private var isAiManaged: Bool = false
+    private var isAiActive: Bool = false
+    private var isCollapsed: Bool = false
+
+    init(groupID: UUID) {
+        self.groupID = groupID
+        super.init(frame: .zero)
+        setupView()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func setupView() {
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        translatesAutoresizingMaskIntoConstraints = false
+
+        chevronView.imageScaling = .scaleProportionallyDown
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "AI 操控群組")?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        activeDot.wantsLayer = true
+        activeDot.layer?.cornerRadius = 3
+        activeDot.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(chevronView)
+        addSubview(iconView)
+        addSubview(titleLabel)
+        addSubview(activeDot)
+        addSubview(countLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+
+            chevronView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 9),
+            chevronView.heightAnchor.constraint(equalToConstant: 9),
+
+            iconView.leadingAnchor.constraint(equalTo: chevronView.trailingAnchor, constant: 4),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 11),
+            iconView.heightAnchor.constraint(equalToConstant: 11),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: activeDot.leadingAnchor, constant: -6),
+
+            activeDot.trailingAnchor.constraint(equalTo: countLabel.leadingAnchor, constant: -5),
+            activeDot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            activeDot.widthAnchor.constraint(equalToConstant: 6),
+            activeDot.heightAnchor.constraint(equalToConstant: 6),
+
+            countLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            countLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    func configure(
+        title: String,
+        color: TabGroupColor,
+        isAiManaged: Bool,
+        isAiActive: Bool,
+        isCollapsed: Bool,
+        memberCount: Int,
+        sourceLabel: String?
+    ) {
+        self.groupColor = color
+        self.isAiManaged = isAiManaged
+        self.isAiActive = isAiActive
+        self.isCollapsed = isCollapsed
+
+        let chevronSymbol = isCollapsed ? "chevron.right" : "chevron.down"
+        chevronView.image = NSImage(systemSymbolName: chevronSymbol, accessibilityDescription: isCollapsed ? "展開群組" : "折疊群組")?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .bold))
+        iconView.image = NSImage(
+            systemSymbolName: isAiManaged ? "sparkles" : "circle.fill",
+            accessibilityDescription: isAiManaged ? "AI 操控群組" : "分頁群組"
+        )?.withSymbolConfiguration(.init(pointSize: isAiManaged ? 10 : 7.5, weight: .semibold))
+        iconView.isHidden = false
+        titleLabel.stringValue = title
+        countLabel.stringValue = "\(memberCount)"
+        activeDot.isHidden = !(isAiManaged && isAiActive)
+        if isAiManaged {
+            let sourceDesc = sourceLabel ?? "AI"
+            toolTip = "✦ \(title)（\(memberCount) 個分頁正由 \(sourceDesc) 背景操控，不干擾您操作）· 點擊折疊／展開，右鍵管理"
+        } else {
+            toolTip = "\(title)（\(memberCount) 個分頁）· 點擊折疊／展開，右鍵管理"
+        }
+        refreshAppearanceColors()
+    }
+
+    func refreshAppearanceColors() {
+        let accent = isAiManaged
+            ? NSColor(srgbRed: 0.56, green: 0.40, blue: 1.00, alpha: 1.0)
+            : groupColor.nsColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = self.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if self.isAiManaged {
+                self.layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.28 : 0.16).cgColor
+                self.layer?.borderWidth = self.isAiActive ? 1.1 : 0.75
+                self.layer?.borderColor = accent.withAlphaComponent(self.isAiActive ? 0.88 : 0.50).cgColor
+                self.activeDot.layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.90, blue: 0.82, alpha: 1.0).cgColor
+            } else {
+                self.layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.22 : 0.14).cgColor
+                self.layer?.borderWidth = 0.75
+                self.layer?.borderColor = accent.withAlphaComponent(0.45).cgColor
+            }
+        }
+        chevronView.contentTintColor = accent
+        iconView.contentTintColor = accent
+        titleLabel.textColor = accent
+        countLabel.textColor = accent.withAlphaComponent(0.85)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            if let menu = onContextMenuRequested?(groupID) {
+                NSMenu.popUpContextMenu(menu, with: event, for: self)
+                return
+            }
+        }
+        onToggleCollapse?(groupID)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let menu = onContextMenuRequested?(groupID) {
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            return
+        }
+        super.rightMouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onContextMenuRequested?(groupID)
     }
 }

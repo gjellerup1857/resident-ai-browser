@@ -972,12 +972,14 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             let deltaSinceRev = (body["delta_since_rev"] as? NSNumber)?.uint64Value
             let maxTokens = (body["max_tokens"] as? NSNumber)?.uint32Value ?? 2048
 
+            let aiSource = isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
             let resp = try await bridge.readPageAsync(
                 targetID: targetID,
                 mode: mode,
                 deltaSinceRev: deltaSinceRev,
                 maxTokens: maxTokens
             )
+            windowController.markTabUnderAiControl(targetID: resp.targetId, source: aiSource)
             observedAxTreeRevByTarget[resp.targetId] = resp.axtreeRev
             return [
                 "target_id": resp.targetId,
@@ -1105,13 +1107,19 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                         )
                     }
                 }
-                let created = windowController.tabManager.createTab(url: rawDest, select: true)
+                // Non-intrusive invariant: AI-spawned tabs ALWAYS launch in the background
+                // (`select: false`) and join the highlighted AI Control tab group without switching focus.
+                let aiSource = isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+                let created = windowController.tabManager.createTab(url: rawDest, select: false)
+                windowController.markTabUnderAiControl(targetID: created.targetID, source: aiSource)
                 return [
                     "executed": true,
                     "evaluated_tier": Self.serializeRiskTier(.green),
                     "new_axtree_rev": UInt64(1),
                     "target_id": created.targetID,
-                    "message": "Opened new tab \(created.targetID) at \(created.url)",
+                    "is_active": windowController.tabManager.selectedTabID == created.id,
+                    "ai_grouped": true,
+                    "message": "Opened background AI tab \(created.targetID) at \(created.url) without switching user focus",
                 ]
             }
 
@@ -1123,6 +1131,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                 )
                 : nil
 
+            let aiSource = isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
             let result = try await bridge.executeActionAsync(
                 ActionRequest(
                     targetId: targetID,
@@ -1137,6 +1146,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             )
             if let snapshot = bridge.resolveTargetSnapshot(for: targetID) {
                 observedAxTreeRevByTarget[snapshot.targetID] = result.newAxtreeRev
+                windowController.markTabUnderAiControl(targetID: snapshot.targetID, source: aiSource)
             }
             var out: [String: Any] = [
                 "executed": result.executed,
@@ -1301,18 +1311,21 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
         case "wait_for":
             return try await handleWaitFor(
                 body: body,
+                isRemoteRequest: isRemoteRequest,
                 windowController: windowController
             )
 
         case "read_console_and_errors":
             return try handleReadConsoleAndErrors(
                 body: body,
+                isRemoteRequest: isRemoteRequest,
                 windowController: windowController
             )
 
         case "screenshot_viewport":
-            return try handleScreenshotViewport(
+            return try await handleScreenshotViewport(
                 body: body,
+                isRemoteRequest: isRemoteRequest,
                 windowController: windowController
             )
 
@@ -1339,7 +1352,10 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                     message: "Destination URL \(rawURL) is blocked by Zero-AI policy"
                 )
             }
-            let activate = (body["activate"] as? Bool) ?? true
+            // Non-intrusive invariant: AI-opened tabs ALWAYS launch in the background (`select: false`)
+            // and automatically join the highlighted AI Control tab group so they never steal focus
+            // or switch away from the user's active tab.
+            _ = body["activate"] as? Bool
             if isRemoteRequest {
                 let risk = Self.evaluateRemoteActRedRisk(
                     action: .navigate,
@@ -1376,12 +1392,15 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
                     }
                 }
             }
-            let newTab = windowController.tabManager.createTab(url: rawURL, select: activate)
+            let aiSource = isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+            let newTab = windowController.tabManager.createTab(url: rawURL, select: false)
+            windowController.markTabUnderAiControl(targetID: newTab.targetID, source: aiSource)
             return [
                 "target_id": newTab.targetID,
                 "url": newTab.url,
                 "title": newTab.title,
                 "is_active": windowController.tabManager.selectedTabID == newTab.id,
+                "ai_grouped": true,
             ]
 
         case "debug_console":
@@ -1389,6 +1408,10 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             let levelRaw = (body["level"] as? String)?.lowercased() ?? "all"
             let limit = min(max((body["limit"] as? NSNumber)?.intValue ?? 50, 1), 200)
             let (handle, snapshot) = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
+            windowController.markTabUnderAiControl(
+                targetID: snapshot.targetID,
+                source: isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+            )
 
             let minLevel: CefConsoleSeverity
             switch levelRaw {
@@ -1430,6 +1453,10 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             let targetID = (body["target_id"] as? String) ?? DualTargetConstants.activeTabTargetID
             let limit = min(max((body["limit"] as? NSNumber)?.intValue ?? 50, 1), 200)
             let (handle, snapshot) = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
+            windowController.markTabUnderAiControl(
+                targetID: snapshot.targetID,
+                source: isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+            )
 
             let failed = try debugBridge.fetchFailedNetworkRequests(
                 from: handle,
@@ -1461,24 +1488,49 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             let targetID = (body["target_id"] as? String) ?? DualTargetConstants.activeTabTargetID
             let selector = body["selector"] as? String
             let (handle, snapshot) = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
+            let aiSource = isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+            windowController.markTabUnderAiControl(targetID: snapshot.targetID, source: aiSource)
 
-            let pngBase64 = try debugBridge.captureScreenshotPNGBase64(
-                from: handle,
-                url: snapshot.url,
-                rect: nil
+            let pngData = try await captureLiveScreenshotPNGDataAsync(
+                selector: selector,
+                handle: handle,
+                snapshot: snapshot,
+                bridge: bridge,
+                debugBridge: debugBridge
             )
-            var width: UInt32 = 0
-            var height: UInt32 = 0
-            if let pngData = Data(base64Encoded: pngBase64),
-               let rep = NSBitmapImageRep(data: pngData)
-            {
-                width = UInt32(max(0, rep.pixelsWide))
-                height = UInt32(max(0, rep.pixelsHigh))
+
+            let finalBase64: String
+            let finalMime: String
+            let width: UInt32
+            let height: UInt32
+            if pngData.count > Self.maxScreenshotOutputBytes {
+                let compressed = try Self.encodeViewportScreenshot(
+                    pngData: pngData,
+                    format: .jpeg,
+                    quality: 82,
+                    maxWidth: 1600,
+                    maxOutputBytes: Self.maxScreenshotOutputBytes
+                )
+                finalBase64 = compressed.base64
+                finalMime = compressed.mimeType
+                width = compressed.width
+                height = compressed.height
+            } else {
+                finalBase64 = pngData.base64EncodedString()
+                finalMime = "image/png"
+                if let rep = NSBitmapImageRep(data: pngData) {
+                    width = UInt32(max(0, rep.pixelsWide))
+                    height = UInt32(max(0, rep.pixelsHigh))
+                } else {
+                    width = 0
+                    height = 0
+                }
             }
+
             var out: [String: Any] = [
                 "target_id": snapshot.targetID,
-                "mime_type": "image/png",
-                "data_base64": pngBase64,
+                "mime_type": finalMime,
+                "data_base64": finalBase64,
                 "width": width,
                 "height": height,
             ]
@@ -1496,6 +1548,10 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             let textContains = body["text_contains"] as? String
             let debounceMs = min(max((body["debounce_ms"] as? NSNumber)?.intValue ?? 250, 50), 10_000)
             let (handle, snapshot) = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
+            windowController.markTabUnderAiControl(
+                targetID: snapshot.targetID,
+                source: isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+            )
 
             let subID = "live-domsub-\(nextSubscriptionSeq)"
             nextSubscriptionSeq &+= 1
@@ -1583,6 +1639,10 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
 
         // 1. Strict Zero-AI & SidePanel AI Read gate BEFORE any DOM/CDP probe.
         let (handle, snapshot) = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
+        windowController.markTabUnderAiControl(
+            targetID: snapshot.targetID,
+            source: isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+        )
 
         // 2. Validate payload fields (`content`, `mode`, `axtree_rev`, optional `node_id`).
         guard let content = body["content"] as? String else {
@@ -1774,6 +1834,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
 
     private func handleWaitFor(
         body: [String: Any],
+        isRemoteRequest: Bool,
         windowController: BrowserWindowController
     ) async throws -> [String: Any] {
         let bridge = windowController.dualTargetCdpBridge
@@ -1786,6 +1847,10 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
         // 1. Strict Zero-AI & SidePanel AI Read gate BEFORE polling.
         let initialHost = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
         let canonicalTargetID = initialHost.1.targetID
+        windowController.markTabUnderAiControl(
+            targetID: canonicalTargetID,
+            source: isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+        )
 
         // 2. Parse & validate wait conditions and clamp `timeout_ms` strictly to <= 15_000ms.
         let rawText = (body["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1984,6 +2049,7 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
 
     private func handleReadConsoleAndErrors(
         body: [String: Any],
+        isRemoteRequest: Bool,
         windowController: BrowserWindowController
     ) throws -> [String: Any] {
         let debugBridge = windowController.cefLiveDebugBridge
@@ -1995,6 +2061,10 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
 
         // Strict Zero-AI & SidePanel AI Read gate first.
         let (handle, snapshot) = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
+        windowController.markTabUnderAiControl(
+            targetID: snapshot.targetID,
+            source: isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+        )
 
         let rawLimit: Int
         if let num = body["limit"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
@@ -2081,10 +2151,116 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
         ]
     }
 
+    /// Extracts base64 image data from a Chromium CDP `Page.captureScreenshot` response JSON
+    /// (`{"data":"..."}` or `{"result":{"data":"..."}}`).
+    public static func extractCdpScreenshotBase64(fromCdpPayload payload: String) -> String? {
+        guard let data = payload.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        if let direct = obj["data"] as? String, !direct.isEmpty {
+            return direct
+        }
+        if let result = obj["result"] as? [String: Any],
+           let nested = result["data"] as? String,
+           !nested.isEmpty
+        {
+            return nested
+        }
+        return nil
+    }
+
+    /// Captures a real Chromium GPU-composited PNG screenshot via CDP `Page.captureScreenshot`
+    /// (`fromSurface: true`), which works reliably on `<canvas>` apps (Lark Sheets, Google Sheets,
+    /// Figma), Chrome-runtime child windows, AND background tabs without switching user focus.
+    /// Falls back cleanly to AppKit `debugBridge.captureScreenshotPNGBase64` in BridgeHostOnly tests.
+    private func captureLiveScreenshotPNGDataAsync(
+        selector: String?,
+        handle: OpaquePointer,
+        snapshot: DualTargetHostSnapshot,
+        bridge: DualTargetCdpBridge,
+        debugBridge: CefLiveDebugBridge
+    ) async throws -> Data {
+        if prism_cef_runtime_backend_kind() == .liveCef {
+            var params: [String: Any] = [
+                "format": "png",
+                "fromSurface": true,
+            ]
+
+            if let rawSelector = selector?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawSelector.isEmpty,
+               let selectorData = try? JSONSerialization.data(withJSONObject: rawSelector, options: [.fragmentsAllowed]),
+               let selectorJSON = String(data: selectorData, encoding: .utf8)
+            {
+                let rectJS = """
+                (function(sel){
+                  try{
+                    var el=document.querySelector(sel);
+                    if(!el){return '';}
+                    var r=el.getBoundingClientRect();
+                    if(!r||r.width<=0||r.height<=0){return '';}
+                    return JSON.stringify({x:Math.max(0,r.left),y:Math.max(0,r.top),width:r.width,height:r.height,scale:1});
+                  }catch(e){return '';}
+                })(\(selectorJSON))
+                """
+                if let rectParamsData = try? JSONSerialization.data(withJSONObject: [
+                    "expression": rectJS,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                ]),
+                   let rectParamsJSON = String(data: rectParamsData, encoding: .utf8),
+                   let evalRec = try? await bridge.dispatchCdp(
+                       targetID: snapshot.targetID,
+                       method: "Runtime.evaluate",
+                       paramsJSON: rectParamsJSON,
+                       timeoutSeconds: 1.5
+                   ),
+                   let evalPayload = evalRec.response?.payloadJSON,
+                   evalRec.response?.ok == true,
+                   let rectStr = DualTargetCdpBridge.extractRuntimeEvaluateStringValue(fromCdpPayload: evalPayload),
+                   let rectRaw = rectStr.data(using: .utf8),
+                   let clipObj = try? JSONSerialization.jsonObject(with: rectRaw) as? [String: Any]
+                {
+                    params["clip"] = clipObj
+                }
+            }
+
+            if let paramsData = try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys]),
+               let paramsJSON = String(data: paramsData, encoding: .utf8),
+               let shotRec = try? await bridge.dispatchCdp(
+                   targetID: snapshot.targetID,
+                   method: "Page.captureScreenshot",
+                   paramsJSON: paramsJSON,
+                   timeoutSeconds: 4.5
+               ),
+               shotRec.response?.ok == true,
+               let shotPayload = shotRec.response?.payloadJSON,
+               let cdpBase64 = Self.extractCdpScreenshotBase64(fromCdpPayload: shotPayload),
+               let decoded = Data(base64Encoded: cdpBase64),
+               !decoded.isEmpty
+            {
+                return decoded
+            }
+        }
+
+        let fallbackBase64 = try debugBridge.captureScreenshotPNGBase64(
+            from: handle,
+            url: snapshot.url,
+            rect: nil
+        )
+        guard let pngData = Data(base64Encoded: fallbackBase64), !pngData.isEmpty else {
+            throw PrismError.InternalError(message: "Failed to decode captured viewport PNG data")
+        }
+        return pngData
+    }
+
     private func handleScreenshotViewport(
         body: [String: Any],
+        isRemoteRequest: Bool,
         windowController: BrowserWindowController
-    ) throws -> [String: Any] {
+    ) async throws -> [String: Any] {
+        let bridge = windowController.dualTargetCdpBridge
         let debugBridge = windowController.cefLiveDebugBridge
         let rawTargetID = (body["target_id"] as? String) ?? DualTargetConstants.activeTabTargetID
         let targetID = rawTargetID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2094,6 +2270,8 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
 
         // 1. MANDATORY Zero-AI & SidePanel AI Read gate BEFORE touching any viewport pixels (0 bytes leaked).
         let (handle, snapshot) = try resolveSafeDebugHost(targetID: targetID, windowController: windowController)
+        let aiSource = isRemoteRequest ? "AI (Remote MCP)" : "AI (MCP)"
+        windowController.markTabUnderAiControl(targetID: snapshot.targetID, source: aiSource)
 
         // 2. Validate `format`, `quality`, and `max_width`.
         let format: ViewportScreenshotFormat
@@ -2136,15 +2314,15 @@ public final class AuthenticatedSessionBridgeServer: ObservableObject {
             maxWidth = 1280
         }
 
-        // 3. Capture real viewport PNG and resize/compress strictly within 2 MiB.
-        let pngBase64 = try debugBridge.captureScreenshotPNGBase64(
-            from: handle,
-            url: snapshot.url,
-            rect: nil
+        // 3. Capture real Chromium GPU-composited PNG (including <canvas> spreadsheets & background tabs)
+        // and resize/compress strictly within 2 MiB.
+        let pngData = try await captureLiveScreenshotPNGDataAsync(
+            selector: nil,
+            handle: handle,
+            snapshot: snapshot,
+            bridge: bridge,
+            debugBridge: debugBridge
         )
-        guard let pngData = Data(base64Encoded: pngBase64), !pngData.isEmpty else {
-            throw PrismError.InternalError(message: "Failed to decode captured viewport PNG data")
-        }
 
         let encoded = try Self.encodeViewportScreenshot(
             pngData: pngData,

@@ -652,10 +652,40 @@ fn format_tool_outcome(
 ) -> JsonRpcResponse {
     match outcome {
         Ok(Ok(payload)) => {
-            // Preserve the exact serialized payload in `content[0].text` for backward compatibility
-            // with existing clients/tests, while annotating `structuredContent` for untrusted
-            // web-derived read tools.
-            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+            // Check whether the tool returned an image screenshot payload (`data_base64` + `mime_type`).
+            // Emit a native MCP `ImageContent` block (`{"type":"image","data":...,"mimeType":...}`)
+            // so visual MCP clients (ChatGPT, Claude, Cursor) can directly inspect `<canvas>` pages
+            // such as Lark Sheets / Google Sheets / Figma, while keeping concise JSON metadata in
+            // `content[0].text` and preserving the complete payload (including `data_base64`) inside
+            // `structuredContent` for backward compatibility.
+            let image_block: Option<(String, String)> = payload.as_object().and_then(|obj| {
+                let data = obj.get("data_base64").and_then(Value::as_str)?;
+                let mime = obj.get("mime_type").and_then(Value::as_str)?;
+                if !data.is_empty() && mime.starts_with("image/") {
+                    Some((data.to_owned(), mime.to_owned()))
+                } else {
+                    None
+                }
+            });
+
+            let text = if image_block.is_some() {
+                let mut summary = payload.clone();
+                if let Some(obj) = summary.as_object_mut() {
+                    let b64_len = obj
+                        .get("data_base64")
+                        .and_then(Value::as_str)
+                        .map_or(0, str::len);
+                    obj.remove("data_base64");
+                    obj.insert("image_attached".to_owned(), Value::Bool(true));
+                    obj.insert("base64_length".to_owned(), Value::from(b64_len));
+                }
+                serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_owned())
+            } else {
+                // Preserve the exact serialized payload in `content[0].text` for backward compatibility
+                // with existing clients/tests.
+                serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+            };
+
             let mut structured = payload;
             if mark_untrusted_web_content {
                 if let Some(obj) = structured.as_object_mut() {
@@ -666,16 +696,24 @@ fn format_tool_outcome(
                     );
                 }
             }
+
+            let mut content = vec![json!({
+                "type": "text",
+                "text": text
+            })];
+            if let Some((data_b64, mime_type)) = image_block {
+                content.push(json!({
+                    "type": "image",
+                    "data": data_b64,
+                    "mimeType": mime_type
+                }));
+            }
+
             JsonRpcResponse::success(
                 id,
                 json!({
                     "isError": false,
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": text
-                        }
-                    ],
+                    "content": content,
                     "structuredContent": structured
                 }),
             )

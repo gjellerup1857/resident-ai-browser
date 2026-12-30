@@ -274,15 +274,34 @@ public enum TabGroupColor: String, CaseIterable, Sendable, Codable, Equatable, H
 }
 
 /// Named, color-coded tab group owned by a window's `TabManager`.
+/// Supports both user-created Brave/Chrome groups and auto-managed AI Control groups
+/// (`isAiManaged == true`) that highlight tabs actively operated by any AI channel without
+/// interrupting the user's active tab or OS focus.
 public struct TabGroup: Identifiable, Sendable, Equatable, Hashable {
     public let id: UUID
     public var name: String
     public var color: TabGroupColor
+    public var isAiManaged: Bool
+    public var isAiActivelyOperating: Bool
+    public var isCollapsed: Bool
+    public var aiAgentLabel: String?
 
-    public init(id: UUID = UUID(), name: String, color: TabGroupColor = .blue) {
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        color: TabGroupColor = .blue,
+        isAiManaged: Bool = false,
+        isAiActivelyOperating: Bool = false,
+        isCollapsed: Bool = false,
+        aiAgentLabel: String? = nil
+    ) {
         self.id = id
         self.name = name
         self.color = color
+        self.isAiManaged = isAiManaged
+        self.isAiActivelyOperating = isAiActivelyOperating
+        self.isCollapsed = isCollapsed
+        self.aiAgentLabel = aiAgentLabel
     }
 }
 
@@ -319,9 +338,17 @@ public final class TabItem: Identifiable, HibernatableTab {
     public private(set) var isAudioMuted: Bool = false
     /// Optional owning `TabGroup.id` when this tab belongs to a color-coded tab group.
     public private(set) var groupID: UUID?
+    /// Whether this tab is currently controlled/accessed by any AI channel (MCP, Ora AI, Relay, SidePanel Bridge).
+    public private(set) var isAiControlled: Bool = false
+    /// Human-readable label describing the AI source currently operating this tab (e.g. `"AI (MCP)"`, `"Multi-AI Relay"`).
+    public private(set) var aiControlSource: String?
+    /// Timestamp of the most recent AI operation on this tab.
+    public private(set) var lastAiActivityAt: Date?
 
     /// Whether this tab is currently hibernated with its `PrismCefHostHandle` physically destroyed.
     public private(set) var isHibernated: Bool = false
+    /// Protects AI-controlled background tabs from idle or memory-pressure hibernation while operating.
+    public var isProtectedFromHibernation: Bool { isAiControlled }
     /// Timestamp of the tab's most recent active interaction (used for 15-min idle & LRU eviction).
     public var lastActiveAt: Date
     /// Most recent non-sensitive hibernation snapshot while hibernated (`nil` when live).
@@ -936,6 +963,26 @@ public final class TabItem: Identifiable, HibernatableTab {
         guard groupID != newGroupID else { return }
         groupID = newGroupID
         onStateUpdated?(self)
+    }
+
+    /// Marks or clears active AI control state on this tab and refreshes its activity timestamp
+    /// (preventing memory-pressure hibernation while an AI is actively reading or acting on it).
+    public func setAiControlState(controlled: Bool, source: String? = nil, at date: Date = Date()) {
+        let normalizedSource = controlled
+            ? (source?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? source : "AI")
+            : nil
+        let changed = (isAiControlled != controlled) || (aiControlSource != normalizedSource)
+        isAiControlled = controlled
+        aiControlSource = normalizedSource
+        if controlled {
+            lastAiActivityAt = date
+            markActive(at: date)
+        } else {
+            lastAiActivityAt = nil
+        }
+        if changed {
+            onStateUpdated?(self)
+        }
     }
 
     public func find(query: String, forward: Bool = true, matchCase: Bool = false, findNext: Bool = false) {
