@@ -322,7 +322,6 @@ public final class BrowserWindowController: NSWindowController,
     private var lastIndexedMemoryByTabID: [UUID: (url: String, loadEndCount: Int)] = [:]
     private var lastInjectedExtensionByTabID: [UUID: (url: String, loadEndCount: Int)] = [:]
     private var lastSyncedFaviconByTabID: [UUID: (url: String, faviconURL: String)] = [:]
-    private var lastInstalledSelectionHookByTabID: [UUID: (url: String, loadEndCount: Int)] = [:]
     private var lastSessionHistoryKeyByTabID: [UUID: (url: String, title: String)] = [:]
     private var lastMemoryHintsKey: (tabID: UUID, url: String, loadEndCount: Int)?
     private var memoryHintsTask: Task<Void, Never>?
@@ -1012,29 +1011,7 @@ public final class BrowserWindowController: NSWindowController,
 
     /// Wires BP-01/02/04/05/06/07 native AI engines, page event channels, and Session Bridge hooks.
     private func configureBlueprintIntegrations() {
-        // 1. Selection Action Bar -> Ora AI sidebar follow-up handoff.
-        intelligenceCoordinator.selectionBar.onContinueInOraAI = { [weak self] prompt, assistantResponse in
-            guard let self else { return }
-            self.sidePanelController.showOraAIPanel(animated: true)
-            let oraView = self.ensureOraAISidebarView()
-            self.sidePanelController.setCustomPanelView(oraView)
-            oraView.viewModel.activeConversation.messages.append(
-                OraAIMessage(role: .user, content: prompt)
-            )
-            oraView.viewModel.activeConversation.messages.append(
-                OraAIMessage(
-                    role: .assistant,
-                    content: assistantResponse,
-                    modelID: oraView.viewModel.effectiveModelID,
-                    provider: oraView.viewModel.selectedProvider
-                )
-            )
-            oraView.viewModel.activeConversation.updatedAt = Date()
-            oraView.viewModel.configStore.upsertConversation(oraView.viewModel.activeConversation)
-            oraView.notifyActiveTabChanged()
-        }
-
-        // 2. Generative Page Remodeling <-> CefLiveDebugBridge (`data-prism-remodel="1"`).
+        // 1. Generative Page Remodeling <-> CefLiveDebugBridge (`data-prism-remodel="1"`).
         intelligenceCoordinator.remodelEngine.onApplyRemodel = { [weak self] targetID, payload in
             guard let self,
                   let handle = self.resolveCefHostHandle(for: targetID),
@@ -1189,22 +1166,10 @@ public final class BrowserWindowController: NSWindowController,
 
     private func handleCefPageEvent(_ event: CefPageEvent, tab: TabItem?, targetID: String) {
         switch event {
-        case .selection(let payload):
-            let url = payload.pageURL.isEmpty ? (tab?.url ?? "") : payload.pageURL
-            let title = tab?.title ?? ""
-            let screenRect = convertViewportRectToScreen(
-                CGRect(x: payload.rectX, y: payload.rectY, width: payload.rectWidth, height: payload.rectHeight)
-            )
-            _ = intelligenceCoordinator.selectionBar.present(
-                for: PageTextSelectionContext(
-                    selectedText: payload.text,
-                    url: url,
-                    title: title,
-                    screenRect: screenRect,
-                    targetID: targetID
-                ),
-                attachPanel: window?.isVisible == true
-            )
+        case .selection:
+            // Floating selection action bar permanently removed so webpage typing & IME never
+            // suffer sticky floating overlays or keyup DOM reflow / IPC overhead.
+            break
 
         case .recorderAction(let payload):
             guard actionRecorderEngine.isRecording else { return }
@@ -1368,15 +1333,6 @@ public final class BrowserWindowController: NSWindowController,
         }
     }
 
-    private func convertViewportRectToScreen(_ cssRect: CGRect) -> CGRect {
-        guard let window else { return cssRect }
-        let containerBounds = webContentContainer.bounds
-        let flippedY = max(0, containerBounds.height - cssRect.origin.y - cssRect.height)
-        let localRect = NSRect(x: cssRect.origin.x, y: flippedY, width: max(cssRect.width, 40), height: max(cssRect.height, 20))
-        let windowRect = webContentContainer.convert(localRect, to: nil)
-        return window.convertToScreen(windowRect)
-    }
-
     private func installActivePageHooksIfNeeded(for tab: TabItem) {
         guard !tab.isInternalPage,
               !tab.isLoading,
@@ -1389,14 +1345,6 @@ public final class BrowserWindowController: NSWindowController,
         }
         guard !dualTargetCdpBridge.isZeroAiBlocked(url: tab.url) else { return }
 
-        let previous = lastInstalledSelectionHookByTabID[tab.id]
-        let needsSelectionInstall = (previous == nil)
-            || (previous?.url != tab.url)
-            || (tab.loadEndCount > (previous?.loadEndCount ?? -1))
-        if needsSelectionInstall {
-            lastInstalledSelectionHookByTabID[tab.id] = (url: tab.url, loadEndCount: tab.loadEndCount)
-            try? cefLiveDebugBridge.installSelectionObserver(on: handle, url: tab.url, enabled: true)
-        }
         if actionRecorderEngine.isRecording {
             try? cefLiveDebugBridge.installActionRecorder(on: handle, url: tab.url, enabled: true)
         }
@@ -2003,28 +1951,36 @@ public final class BrowserWindowController: NSWindowController,
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, let hostWin = self.window else { return }
-                    // Never release CEF focus when focus moves to any owned child/grandchild
-                    // window (e.g. CEF `chromeChildWindow`, Bitwarden inline overlay, Chromium
-                    // Autofill dropdown, SidePanel drawer, or floating native panels), or to a
-                    // managed OAuth popup (`com.projectprism.cef.managed-oauth-popup`), preventing
-                    // focus-suicide loops and `BrowserList::GetLastActive()` corruption.
-                    if let keyWin = NSApp?.keyWindow {
-                        if let rawID = keyWin.identifier?.rawValue,
-                           rawID.hasPrefix("com.projectprism.cef.managed-")
-                        {
-                            return
-                        }
-                        var ancestor: NSWindow? = keyWin
-                        var depth = 0
-                        while let current = ancestor, depth < 8 {
-                            if current === hostWin {
-                                return
+                    let immediateDecision = Self.evaluateCefFocusReleaseOnHostResignKey(
+                        hostWindow: hostWin,
+                        currentKeyWindow: NSApp?.keyWindow,
+                        appIsActive: NSApp?.isActive ?? false
+                    )
+                    switch immediateDecision {
+                    case .keepFocus:
+                        return
+                    case .releaseImmediately:
+                        self.releaseAllCefFocus()
+                    case .deferUntilKeyHandoffSettles:
+                        // During AppKit window key handoff (e.g. `hostWin` -> `chromeChildWindow`
+                        // or macOS IME/Caps Lock input source transitions), `NSApp.keyWindow` is
+                        // transiently `nil` inside `didResignKeyNotification`. Re-evaluate on the
+                        // next run-loop turn once the destination key window has settled so we
+                        // never disrupt an active CEF `RenderWidgetHostViewCocoa` IME session.
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self, let settledHost = self.window else { return }
+                                let settledDecision = Self.evaluateCefFocusReleaseOnHostResignKey(
+                                    hostWindow: settledHost,
+                                    currentKeyWindow: NSApp?.keyWindow,
+                                    appIsActive: NSApp?.isActive ?? false
+                                )
+                                if settledDecision == .releaseImmediately {
+                                    self.releaseAllCefFocus()
+                                }
                             }
-                            ancestor = current.parent
-                            depth += 1
                         }
                     }
-                    self.releaseAllCefFocus()
                 }
             }
             systemObserverBox.add(resignKeyToken)
@@ -3772,8 +3728,49 @@ public final class BrowserWindowController: NSWindowController,
         }
     }
 
+    /// Decision returned by `evaluateCefFocusReleaseOnHostResignKey` when `hostWindow` resigns key.
+    public enum HostResignKeyFocusDecision: Equatable, Sendable {
+        case keepFocus
+        case deferUntilKeyHandoffSettles
+        case releaseImmediately
+    }
+
+    /// Determines whether Live CEF focus should be released when `hostWindow` resigns key.
+    /// Keeps focus for `hostWindow`, owned child/grandchild windows (CEF `chromeChildWindow`,
+    /// Autofill dropdowns, SidePanel, Bitwarden inline overlays), and managed CEF windows;
+    /// defers while `NSApp.keyWindow` is transiently `nil` during an active-app handoff so
+    /// macOS IME / Caps Lock switches never suffer premature `SetFocus(false)` focus loss.
+    public static func evaluateCefFocusReleaseOnHostResignKey(
+        hostWindow: NSWindow,
+        currentKeyWindow: NSWindow?,
+        appIsActive: Bool
+    ) -> HostResignKeyFocusDecision {
+        guard let keyWin = currentKeyWindow else {
+            return appIsActive ? .deferUntilKeyHandoffSettles : .releaseImmediately
+        }
+        if keyWin === hostWindow {
+            return .keepFocus
+        }
+        if let rawID = keyWin.identifier?.rawValue,
+           rawID.hasPrefix("com.projectprism.cef.managed-")
+        {
+            return .keepFocus
+        }
+        var ancestor: NSWindow? = keyWin
+        var depth = 0
+        while let current = ancestor, depth < 8 {
+            if current === hostWindow {
+                return .keepFocus
+            }
+            ancestor = current.parent
+            depth += 1
+        }
+        return .releaseImmediately
+    }
+
     private func handleBrowserShortcutEvent(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Mask strictly to shortcut modifiers so Caps Lock / Function / NumericPad flags never break shortcuts.
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
         // Control+Tab / Control+Shift+Tab tab cycling (keyCode 48 == Tab).
         if flags == [.control] && event.keyCode == 48 {
@@ -3953,7 +3950,6 @@ public final class BrowserWindowController: NSWindowController,
         workflowRecorderPopoverController.close()
         multiAiRelayPopoverController.close()
         multiAiRelayEngine.emergencyStop()
-        intelligenceCoordinator.selectionBar.dismiss()
 
         _ = liveActionCoordinator.triggerHardwareEscTakeover()
         oraAISidebarView?.cancelActiveGeneration()
@@ -4427,7 +4423,6 @@ public final class BrowserWindowController: NSWindowController,
     }
 
     public func tabManager(_ manager: TabManager, didSelectTab tab: TabItem?) {
-        intelligenceCoordinator.selectionBar.dismiss()
         toolbarView.dismissOmniboxSuggestions()
         if let ownerID = devToolsOwnerTabID, ownerID != tab?.id {
             closeEmbeddedDevToolsAndDeviceMode()
@@ -4510,7 +4505,6 @@ public final class BrowserWindowController: NSWindowController,
         lastIndexedMemoryByTabID.removeValue(forKey: id)
         lastInjectedExtensionByTabID.removeValue(forKey: id)
         lastSyncedFaviconByTabID.removeValue(forKey: id)
-        lastInstalledSelectionHookByTabID.removeValue(forKey: id)
         lastSessionHistoryKeyByTabID.removeValue(forKey: id)
         if lastMemoryHintsKey?.tabID == id {
             lastMemoryHintsKey = nil

@@ -1162,6 +1162,25 @@ size_t prism_cef_js_escape_string_literal(
     size_t out_buf_size
 );
 
+/// Maximum external message pump timer interval in milliseconds (33ms, per CEF `cef_app.h`).
+int64_t prism_cef_external_pump_max_timer_delay_ms(void);
+
+/// Computes the effective next pump delay in milliseconds given a requested CEF `delay_ms`
+/// and any currently armed timer remaining time (`current_remaining_ms < 0` if unarmed).
+/// Guarantees:
+/// - `requested_delay_ms <= 0` always returns `0` (immediate wakeup).
+/// - Positive delays are clamped to `[1, prism_cef_external_pump_max_timer_delay_ms()]`.
+/// - A later delay NEVER cancels or postpones an earlier already-armed timer.
+int64_t prism_cef_compute_next_pump_delay_ms(
+    int64_t requested_delay_ms,
+    int64_t current_remaining_ms
+);
+
+/// Returns `true` for `NSEventType` values that require an immediate non-blocking CEF
+/// message-pump wakeup after AppKit finishes dispatching (`FlagsChanged`, `KeyDown`, `KeyUp`)
+/// so macOS Caps Lock / IME input source switching and Bopomofo composition stay lock-step.
+bool prism_cef_should_wake_pump_for_nsevent_type(int64_t event_type);
+
 PRISM_NULLABILITY_END
 
 #ifdef __cplusplus

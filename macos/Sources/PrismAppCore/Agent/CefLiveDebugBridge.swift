@@ -704,39 +704,7 @@ public final class CefLiveDebugBridge {
         }
     }
 
-    // MARK: - 6. Selection Action Bar Observer Script
-
-    /// Installs or removes the native text-selection observer that emits `selection` events
-    /// (selected text + viewport bounding rect) via `__PRISM_BRIDGE_EVENT__:`.
-    /// Automatically excludes password and sensitive input fields.
-    public func installSelectionObserver(
-        on handle: OpaquePointer,
-        url: String? = nil,
-        enabled: Bool = true
-    ) throws {
-        if enabled {
-            try assertAllowedForLiveDebug(handle: handle, explicitURL: url)
-        } else if prism_cef_host_is_torn_down(handle) {
-            throw CefLiveDebugError.hostTornDown
-        }
-
-        let script: String
-        if enabled {
-            script = Self.selectionObserverInstallScript
-        } else {
-            script = """
-            (function(){
-              if(window.__prismSelectionObserver && typeof window.__prismSelectionObserver.dispose==='function'){
-                window.__prismSelectionObserver.dispose();
-              }
-              delete window.__prismSelectionObserver;
-            })();
-            """
-        }
-        try injectPrivilegedScript(handle: handle, script: script, origin: "prism://selection-observer.js")
-    }
-
-    // MARK: - 7. Action Recorder Observer Script
+    // MARK: - 6. Action Recorder Observer Script
 
     /// Installs or stops the user interaction recorder (`click`, `input`, `change`, `keydown`, `scroll`).
     /// Sensitive fields (`password`, `credit-card`, `cvv`, `token`, `otp`, etc.) are automatically
@@ -1324,65 +1292,6 @@ public final class CefLiveDebugBridge {
     }
 
     // MARK: - Embedded Privileged Page Observer Scripts
-
-    private static let selectionObserverInstallScript: String = """
-    (function(){
-      if(window.__prismSelectionObserver && typeof window.__prismSelectionObserver.dispose==='function'){
-        window.__prismSelectionObserver.dispose();
-      }
-      var timer=null;
-      var lastEmitted='';
-      var isSensitiveEl=function(el){
-        if(!el){return false;}
-        var tag=String(el.tagName||'').toLowerCase();
-        var type=String(el.type||'').toLowerCase();
-        if(type==='password'){return true;}
-        if(tag==='input'||tag==='textarea'){
-          var meta=(String(el.name||'')+' '+String(el.id||'')+' '+String(el.autocomplete||'')).toLowerCase();
-          if(/pass|pwd|cvv|cvc|card|cc-|ssn|secret|token|otp|pin/.test(meta)){return true;}
-        }
-        return false;
-      };
-      var emit=function(){
-        timer=null;
-        if(isSensitiveEl(document.activeElement)){return;}
-        var sel=window.getSelection();
-        if(!sel||sel.rangeCount===0){return;}
-        var text=String(sel.toString()||'').trim();
-        if(!text){return;}
-        if(text.length>4000){text=text.slice(0,4000);}
-        var range=sel.getRangeAt(0);
-        var rect=range.getBoundingClientRect();
-        if(rect.width<=0&&rect.height<=0){return;}
-        var sig=text+'@'+Math.round(rect.left)+','+Math.round(rect.top);
-        if(sig===lastEmitted){return;}
-        lastEmitted=sig;
-        console.debug('__PRISM_BRIDGE_EVENT__:'+JSON.stringify({
-          kind:'selection',
-          text:text,
-          rect_x:Number(rect.left||0),
-          rect_y:Number(rect.top||0),
-          rect_width:Number(rect.width||0),
-          rect_height:Number(rect.height||0),
-          page_url:String(window.location.href||''),
-          timestamp_ms:Date.now()
-        }));
-      };
-      var schedule=function(){
-        if(timer){clearTimeout(timer);}
-        timer=setTimeout(emit,120);
-      };
-      document.addEventListener('mouseup',schedule,true);
-      document.addEventListener('keyup',schedule,true);
-      window.__prismSelectionObserver={
-        dispose:function(){
-          if(timer){clearTimeout(timer);timer=null;}
-          document.removeEventListener('mouseup',schedule,true);
-          document.removeEventListener('keyup',schedule,true);
-        }
-      };
-    })();
-    """
 
     private static let actionRecorderInstallScript: String = """
     (function(){

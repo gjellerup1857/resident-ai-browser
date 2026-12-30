@@ -1158,89 +1158,96 @@ private func makeTestOraAIConfigStore() throws -> OraAIConfigStore {
 
 // MARK: - BP-05 Test Suite
 
-@Suite("BP-05: Selection Bar, Page Remodel, Cross-Tab Radar, Dark Pattern X-Ray & Video Timeline", .serialized)
+@Suite("BP-05: No-Selection-Bar Guard, Page Remodel, Cross-Tab Radar, Dark Pattern X-Ray & Video Timeline", .serialized)
 @MainActor
 struct NativeAIIntelligenceEnginesTests {
-    // MARK: 1. Selection Action Bar
+    // MARK: 1. Selection Action Bar Permanently Removed & Focus-Handoff IME Protection
 
-    @Test("SelectionActionBar streams 4 quick actions via OraAIClient, hands off to Ora AI, and blocks Zero-AI domains with 0 bytes")
-    func selectionActionBarStreamsAndBlocksZeroAi() async throws {
+    @Test("Selection events never spawn floating panels, and host resign-key defers CEF focus release during active handoff")
+    func selectionBarPermanentlyRemovedAndHostResignKeyDefersDuringHandoff() throws {
         _ = NSApplication.shared
+
+        // 1. Confirm the sticky floating SelectionActionFloatingPanel class no longer exists in the module.
+        #expect(NSClassFromString("PrismAppCore.SelectionActionFloatingPanel") == nil)
+
+        // 2. Dispatching a `.selection` page event into BrowserWindowController must be a strict no-op
+        // that never creates or orders front any floating NSPanel over webpage editors.
         let core = PrismCoreService(dataDir: ":memory:")
-        let store = try makeTestOraAIConfigStore()
-        let transport = StubIntelligenceHTTPTransport(
-            streamChunks: { _ in ["這是", "精準翻譯", "結果。"] }
-        )
-        let client = OraAIClient(transport: transport)
-        let controller = SelectionActionBarController(
+        let controller = BrowserWindowController(
             coreService: core,
-            client: client,
-            configStore: store
+            initialURL: "https://gemini.google.com/app",
+            preferencesStore: nil
         )
-        defer { controller.dismiss() }
+        defer { controller.performCleanupOnClose() }
 
-        // 1. Zero-AI banking & path-traversal bypass URLs must NEVER show the bar or send any request.
-        for blockedURL in [
-            "https://secure.chase.com/accounts/checking",
-            "HTTPS://CHASE.COM./login",
-            "https://stripe.com/%64ashboard/payments",
-        ] {
-            let shown = controller.present(
-                for: PageTextSelectionContext(
-                    selectedText: "Account Balance $99,999",
-                    url: blockedURL,
-                    title: "Sensitive Page",
-                    screenRect: CGRect(x: 300, y: 400, width: 140, height: 24)
-                ),
-                attachPanel: false
+        let panelsBefore = NSApp.windows.filter { $0 is NSPanel && $0.isVisible }.count
+        controller.dispatchLivePageEvent(
+            .selection(
+                CefSelectionEventPayload(
+                    text: "PrismAI test selection",
+                    rectX: 200,
+                    rectY: 300,
+                    rectWidth: 180,
+                    rectHeight: 24,
+                    pageURL: "https://gemini.google.com/app",
+                    timestampMs: 0
+                )
             )
-            #expect(shown == false)
-            #expect(controller.isVisible == false)
-            #expect(controller.context == nil)
-        }
-        #expect(transport.requestCount == 0)
-
-        // 2. Non-activating panel anchors above selection and clamps inside screen bounds.
-        let clampedOrigin = SelectionActionBarController.computeAnchorOrigin(
-            for: CGRect(x: 1380, y: 880, width: 100, height: 20),
-            panelSize: SelectionActionBarController.compactBarSize,
-            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 900)
         )
-        #expect(clampedOrigin.x + SelectionActionBarController.compactBarSize.width <= 1440)
-        #expect(clampedOrigin.y < 880)
+        let panelsAfter = NSApp.windows.filter { $0 is NSPanel && $0.isVisible }.count
+        #expect(panelsAfter == panelsBefore)
 
-        // 3. Safe webpage shows non-activating floating panel and streams real OraAIClient output.
-        let safeContext = PageTextSelectionContext(
-            selectedText: "Swift 6 enforces compile-time data race safety.",
-            url: "https://docs.example.com/swift6",
-            title: "Swift 6 Guide",
-            screenRect: CGRect(x: 300, y: 400, width: 220, height: 24)
+        // 3. Verify host resign-key focus handoff logic protects active CEF/IME transitions.
+        let hostWin = try #require(controller.window)
+        let managedCefWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
         )
-        #expect(controller.present(for: safeContext, attachPanel: true) == true)
-        #expect(controller.isVisible == true)
-        let panel = try #require(controller.floatingPanel)
-        #expect(panel.canBecomeKey == false)
-        #expect(panel.isReleasedWhenClosed == false)
+        managedCefWin.identifier = NSUserInterfaceItemIdentifier("com.projectprism.cef.managed-chrome-tab")
+        let unrelatedWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
 
-        for action in SelectionActionKind.allCases {
-            let output = try await controller.performAction(action)
-            #expect(output == "這是精準翻譯結果。")
-            #expect(controller.activeAction == action)
-            #expect(controller.streamedOutput == "這是精準翻譯結果。")
-        }
-        #expect(transport.requestCount == SelectionActionKind.allCases.count)
-
-        // 4. Continue in Ora AI hands off prompt + response and dismisses panel cleanly.
-        var handedOffPrompt: String?
-        var handedOffResponse: String?
-        controller.onContinueInOraAI = { prompt, response in
-            handedOffPrompt = prompt
-            handedOffResponse = response
-        }
-        #expect(controller.continueInOraAI() == true)
-        #expect(handedOffPrompt?.contains("Swift 6") == true)
-        #expect(handedOffResponse == "這是精準翻譯結果。")
-        #expect(controller.isVisible == false)
+        #expect(
+            BrowserWindowController.evaluateCefFocusReleaseOnHostResignKey(
+                hostWindow: hostWin,
+                currentKeyWindow: hostWin,
+                appIsActive: true
+            ) == .keepFocus
+        )
+        #expect(
+            BrowserWindowController.evaluateCefFocusReleaseOnHostResignKey(
+                hostWindow: hostWin,
+                currentKeyWindow: managedCefWin,
+                appIsActive: true
+            ) == .keepFocus
+        )
+        #expect(
+            BrowserWindowController.evaluateCefFocusReleaseOnHostResignKey(
+                hostWindow: hostWin,
+                currentKeyWindow: nil,
+                appIsActive: true
+            ) == .deferUntilKeyHandoffSettles
+        )
+        #expect(
+            BrowserWindowController.evaluateCefFocusReleaseOnHostResignKey(
+                hostWindow: hostWin,
+                currentKeyWindow: nil,
+                appIsActive: false
+            ) == .releaseImmediately
+        )
+        #expect(
+            BrowserWindowController.evaluateCefFocusReleaseOnHostResignKey(
+                hostWindow: hostWin,
+                currentKeyWindow: unrelatedWin,
+                appIsActive: true
+            ) == .releaseImmediately
+        )
     }
 
     // MARK: 2. Generative Page Remodeling & Strict CSS Sanitizer

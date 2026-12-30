@@ -150,6 +150,59 @@ struct CefBridgeLiveCefAndDisplayTests {
         }
     }
 
+    @MainActor
+    @Test("External message pump obeys CEF 33ms ceiling, preserves earlier deadlines, and wakes on Caps Lock / key events")
+    func externalMessagePumpCeilingAndKeyboardWakeupInvariants() throws {
+        // 1. CEF `cef_app.h` requires a <= 33ms maximum interval so IME / IPC never starves.
+        #expect(prism_cef_external_pump_max_timer_delay_ms() == 33)
+
+        // 2. Immediate requests (`<= 0`) always take precedence over any armed delayed timer.
+        #expect(prism_cef_compute_next_pump_delay_ms(0, 25) == 0)
+        #expect(prism_cef_compute_next_pump_delay_ms(-5, 10) == 0)
+
+        // 3. Unarmed positive delays clamp cleanly into [1, 33] ms.
+        #expect(prism_cef_compute_next_pump_delay_ms(500, -1) == 33)
+        #expect(prism_cef_compute_next_pump_delay_ms(12, -1) == 12)
+        #expect(prism_cef_compute_next_pump_delay_ms(1, -1) == 1)
+
+        // 4. A later request MUST NEVER cancel or postpone an earlier already-armed timer.
+        #expect(prism_cef_compute_next_pump_delay_ms(500, 5) == 5)
+        #expect(prism_cef_compute_next_pump_delay_ms(33, 4) == 4)
+
+        // 5. An earlier request MUST pull in a later already-armed timer.
+        #expect(prism_cef_compute_next_pump_delay_ms(4, 28) == 4)
+
+        // 6. Caps Lock (`flagsChanged`), `keyDown`, and `keyUp` must wake the CEF pump immediately,
+        // while passive pointer/scroll events do not cause redundant pump wakes.
+        #expect(prism_cef_should_wake_pump_for_nsevent_type(Int64(NSEvent.EventType.flagsChanged.rawValue)) == true)
+        #expect(prism_cef_should_wake_pump_for_nsevent_type(Int64(NSEvent.EventType.keyDown.rawValue)) == true)
+        #expect(prism_cef_should_wake_pump_for_nsevent_type(Int64(NSEvent.EventType.keyUp.rawValue)) == true)
+        #expect(prism_cef_should_wake_pump_for_nsevent_type(Int64(NSEvent.EventType.mouseMoved.rawValue)) == false)
+        #expect(prism_cef_should_wake_pump_for_nsevent_type(Int64(NSEvent.EventType.scrollWheel.rawValue)) == false)
+
+        // 7. Dispatching a real AppKit Caps Lock `flagsChanged` event (keyCode 57) through
+        // `NSApp.sendEvent` must cleanly restore `isHandlingSendEvent` without throwing or swallowing.
+        prism_cef_install_nsapplication()
+        let app = try #require(NSApp)
+        if let capsEvent = NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: .capsLock,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 57
+        ) {
+            app.sendEvent(capsEvent)
+            if let prismApp = app as? PrismCefApplication {
+                #expect(prismApp.isHandlingSendEvent() == false)
+            }
+        }
+    }
+
     @Test("Display callbacks and OnBeforePopup synchronize URL, title, loading, favicon, and popups")
     func displayCallbacksAndPopupDispatch() throws {
         let handle = try #require(makeDisplayTestHost(id: "display-tab", initialURL: "https://start.example.com"))

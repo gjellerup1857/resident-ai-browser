@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -83,6 +84,10 @@
 @interface PrismCefApplication () <CefAppProtocol>
 @end
 
+// Forward declarations for immediate non-blocking CEF external message pump wakeups
+// triggered after AppKit dispatches keyboard / Caps Lock (`flagsChanged`) events.
+static void prism_cef_request_immediate_pump_work_if_running(void);
+
 @implementation PrismCefApplication {
     BOOL _handlingSendEvent;
 }
@@ -103,102 +108,207 @@
     } @finally {
         _handlingSendEvent = previous;
     }
+    // Never swallow or alter `flagsChanged` / `keyDown` / `keyUp`; simply wake the
+    // `kCFRunLoopCommonModes` external pump immediately afterward so Chromium's
+    // `RenderWidgetHostViewCocoa` / `NSTextInputContext` synchronizes Caps Lock
+    // input-source switches and CJK IME composition on the very next run-loop pass.
+    if (event != nil && prism_cef_should_wake_pump_for_nsevent_type(static_cast<int64_t>(event.type))) {
+        prism_cef_request_immediate_pump_work_if_running();
+    }
 }
 
 @end
 
 // ============================================================================
-// Message Pump Main-Thread Fallback Timer Target
+// CEF 158 External Message Pump (`CFRunLoopSource` + `CFRunLoopTimer` in CommonModes)
 // ============================================================================
-
-// Forward declaration for the low-frequency fallback tick helper implemented below
-// once the anonymous-namespace pump state atomics are in scope.
-static void prism_cef_handle_fallback_pump_tick(void);
-
-@interface PrismCefMessagePumpDriver : NSObject
-@property (nonatomic, strong, nullable) NSTimer *fallbackTimer;
-- (void)startFallbackTimer;
-- (void)stopFallbackTimer;
-@end
-
-@implementation PrismCefMessagePumpDriver
-
-- (void)startFallbackTimer {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self startFallbackTimer];
-        });
-        return;
-    }
-    if (self.fallbackTimer != nil) {
-        return;
-    }
-    // Low-frequency safety-net timer restricted strictly to `NSDefaultRunLoopMode` (never
-    // `NSRunLoopCommonModes`) so scrolling, tab dragging, and menu tracking stay 100% stutter-free.
-    // Active work is driven precisely on demand by `OnScheduleMessagePumpWork(delay_ms)`.
-    NSTimer *timer = [NSTimer timerWithTimeInterval:0.5
-                                             target:self
-                                           selector:@selector(handleFallbackTick:)
-                                           userInfo:nil
-                                            repeats:YES];
-    timer.tolerance = 0.1;
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSDefaultRunLoopMode];
-    self.fallbackTimer = timer;
-}
-
-- (void)stopFallbackTimer {
-    if (self.fallbackTimer != nil) {
-        [self.fallbackTimer invalidate];
-        self.fallbackTimer = nil;
-    }
-}
-
-- (void)handleFallbackTick:(NSTimer *)timer {
-    (void)timer;
-    prism_cef_handle_fallback_pump_tick();
-}
-
-- (void)dealloc {
-    [self stopFallbackTimer];
-}
-
-@end
-
-// ============================================================================
-// Internal Helpers & Global Runtime State
-// ============================================================================
+// Strictly follows `include/cef_app.h` (`CefDoMessageLoopWork`) and CEF's
+// `MainMessageLoopExternalPumpMac`:
+// - Both immediate wakeup source and delayed safety-ceiling timer are registered in
+//   `kCFRunLoopCommonModes` so CJK IME candidate windows, Caps Lock switches, menu
+//   tracking, and scrolling NEVER freeze CEF work.
+// - Maximum interval is bounded to 33ms (30Hz ceiling) so Chromium/IME IPC never starves.
+// - A later `OnScheduleMessagePumpWork(delay_ms)` NEVER cancels or postpones an earlier
+//   already-armed timer deadline.
 
 namespace {
+
+constexpr int64_t kMaxExternalPumpTimerDelayMs = 33;
+constexpr double kExternalPumpDistantFutureSec = 1.0e10;
 
 std::atomic<uint64_t> g_active_host_count{0};
 std::atomic<bool> g_runtime_initialized{false};
 std::atomic<bool> g_shutting_down{false};
-std::atomic<bool> g_pump_work_scheduled{false};
-std::atomic<uint64_t> g_delayed_pump_generation{0};
 std::atomic<bool> g_in_message_loop_work{false};
 std::atomic<bool> g_reentrant_pump_requested{false};
-std::atomic<uint64_t> g_last_pump_work_ns{0};
+
+std::mutex g_pump_runloop_mutex;
+CFRunLoopRef g_pump_main_runloop = nullptr;
+CFRunLoopSourceRef g_pump_immediate_source = nullptr;
+CFRunLoopTimerRef g_pump_timer = nullptr;
+double g_pump_scheduled_fire_time = 0.0;
+
+void prism_cef_pump_immediate_source_callback(void * /*info*/) {
+    prism_cef_do_message_loop_work();
+}
+
+void prism_cef_pump_timer_callback(CFRunLoopTimerRef /*timer*/, void * /*info*/) {
+    {
+        std::lock_guard<std::mutex> lock(g_pump_runloop_mutex);
+        g_pump_scheduled_fire_time = 0.0;
+    }
+    prism_cef_do_message_loop_work();
+}
+
+void arm_pump_timer_locked(double now_sec, int64_t delay_ms) {
+    if (g_pump_timer == nullptr) {
+        return;
+    }
+    int64_t current_remaining_ms = -1;
+    if (g_pump_scheduled_fire_time > 0.0) {
+        const double remaining_sec = g_pump_scheduled_fire_time - now_sec;
+        current_remaining_ms = (remaining_sec <= 0.0)
+            ? 0
+            : static_cast<int64_t>(std::ceil(remaining_sec * 1000.0));
+    }
+    const int64_t effective_ms =
+        prism_cef_compute_next_pump_delay_ms(delay_ms, current_remaining_ms);
+    if (effective_ms <= 0) {
+        if (g_pump_immediate_source != nullptr && g_pump_main_runloop != nullptr) {
+            CFRunLoopSourceSignal(g_pump_immediate_source);
+            CFRunLoopWakeUp(g_pump_main_runloop);
+        }
+        return;
+    }
+    const double target_sec = now_sec + (static_cast<double>(effective_ms) / 1000.0);
+    // Avoid redundant `CFRunLoopTimerSetNextFireDate` syscalls when an equally early or earlier
+    // deadline is already armed (within 0.5ms tolerance).
+    if (g_pump_scheduled_fire_time <= 0.0 || (target_sec + 0.0005) < g_pump_scheduled_fire_time) {
+        g_pump_scheduled_fire_time = target_sec;
+        CFRunLoopTimerSetNextFireDate(g_pump_timer, target_sec);
+    }
+}
+
+void install_external_pump_on_main_runloop() {
+    auto installBlock = ^{
+        std::lock_guard<std::mutex> lock(g_pump_runloop_mutex);
+        if (g_pump_immediate_source != nullptr && g_pump_timer != nullptr) {
+            return;
+        }
+        CFRunLoopRef mainLoop = CFRunLoopGetMain();
+        if (mainLoop == nullptr) {
+            return;
+        }
+        CFRetain(mainLoop);
+        g_pump_main_runloop = mainLoop;
+
+        CFRunLoopSourceContext sourceCtx = {};
+        sourceCtx.version = 0;
+        sourceCtx.perform = prism_cef_pump_immediate_source_callback;
+        CFRunLoopSourceRef source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &sourceCtx);
+        if (source != nullptr) {
+            CFRunLoopAddSource(mainLoop, source, kCFRunLoopCommonModes);
+            g_pump_immediate_source = source;
+        }
+
+        const CFAbsoluteTime distantFuture =
+            CFAbsoluteTimeGetCurrent() + kExternalPumpDistantFutureSec;
+        CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+            kCFAllocatorDefault,
+            distantFuture,
+            kExternalPumpDistantFutureSec,
+            0,
+            0,
+            prism_cef_pump_timer_callback,
+            nullptr
+        );
+        if (timer != nullptr) {
+            CFRunLoopAddTimer(mainLoop, timer, kCFRunLoopCommonModes);
+            g_pump_timer = timer;
+        }
+        g_pump_scheduled_fire_time = 0.0;
+    };
+
+    if ([NSThread isMainThread]) {
+        installBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), installBlock);
+    }
+}
+
+void teardown_external_pump_on_main_runloop() {
+    CFRunLoopRef loopToRelease = nullptr;
+    CFRunLoopSourceRef sourceToRelease = nullptr;
+    CFRunLoopTimerRef timerToRelease = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_pump_runloop_mutex);
+        loopToRelease = g_pump_main_runloop;
+        sourceToRelease = g_pump_immediate_source;
+        timerToRelease = g_pump_timer;
+        g_pump_main_runloop = nullptr;
+        g_pump_immediate_source = nullptr;
+        g_pump_timer = nullptr;
+        g_pump_scheduled_fire_time = 0.0;
+    }
+
+    auto cleanupBlock = ^{
+        if (sourceToRelease != nullptr) {
+            if (loopToRelease != nullptr) {
+                CFRunLoopRemoveSource(loopToRelease, sourceToRelease, kCFRunLoopCommonModes);
+            }
+            CFRunLoopSourceInvalidate(sourceToRelease);
+            CFRelease(sourceToRelease);
+        }
+        if (timerToRelease != nullptr) {
+            if (loopToRelease != nullptr) {
+                CFRunLoopRemoveTimer(loopToRelease, timerToRelease, kCFRunLoopCommonModes);
+            }
+            CFRunLoopTimerInvalidate(timerToRelease);
+            CFRelease(timerToRelease);
+        }
+        if (loopToRelease != nullptr) {
+            CFRelease(loopToRelease);
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        cleanupBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), cleanupBlock);
+    }
+}
+
+void schedule_external_message_pump_work(int64_t delay_ms) {
+    if (g_shutting_down.load(std::memory_order_acquire)
+        || !g_runtime_initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_pump_runloop_mutex);
+    if (g_pump_main_runloop == nullptr) {
+        return;
+    }
+
+    if (delay_ms <= 0) {
+        if (g_pump_immediate_source != nullptr) {
+            CFRunLoopSourceSignal(g_pump_immediate_source);
+            CFRunLoopWakeUp(g_pump_main_runloop);
+        }
+        return;
+    }
+
+    arm_pump_timer_locked(CFAbsoluteTimeGetCurrent(), delay_ms);
+}
 
 }  // namespace
 
-static void prism_cef_handle_fallback_pump_tick(void) {
-    // Skip redundant ticks when `OnScheduleMessagePumpWork` already pumped recently or has work queued.
-    if (g_pump_work_scheduled.load(std::memory_order_acquire)
-        || g_in_message_loop_work.load(std::memory_order_acquire)) {
-        return;
-    }
-    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t last_ns = g_last_pump_work_ns.load(std::memory_order_acquire);
-    if (last_ns > 0 && now_ns >= last_ns && (now_ns - last_ns) < 400ULL * NSEC_PER_MSEC) {
-        return;
-    }
-    prism_cef_do_message_loop_work();
+static void prism_cef_request_immediate_pump_work_if_running(void) {
+    schedule_external_message_pump_work(0);
 }
 
 namespace {
 
 std::mutex g_runtime_lifecycle_mutex;
-PrismCefMessagePumpDriver * __strong g_message_pump_driver = nil;
 
 std::mutex g_relaunch_callback_mutex;
 PrismCefAppRelaunchCallback g_relaunch_callback = nullptr;
@@ -721,6 +831,9 @@ static void prism_fallback_send_event(id self, SEL _cmd, NSEvent *event) {
     } @finally {
         prism_fallback_set_handling_send_event(self, _cmd, previous);
     }
+    if (event != nil && prism_cef_should_wake_pump_for_nsevent_type(static_cast<int64_t>(event.type))) {
+        prism_cef_request_immediate_pump_work_if_running();
+    }
 }
 
 void install_cef_app_protocol_safeguard_on_existing_nsapp(NSApplication *app) {
@@ -1225,36 +1338,7 @@ std::string ensure_writable_root_cache_path(const char *requested_cache_path) {
 }
 
 void schedule_message_pump_work_on_main(int64_t delay_ms) {
-    if (g_shutting_down.load(std::memory_order_acquire)
-        || !g_runtime_initialized.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    if (delay_ms <= 0) {
-        // Invalidate any pending delayed timer generation because immediate work supersedes it.
-        g_delayed_pump_generation.fetch_add(1, std::memory_order_acq_rel);
-        bool expected = false;
-        if (g_pump_work_scheduled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                g_pump_work_scheduled.store(false, std::memory_order_release);
-                prism_cef_do_message_loop_work();
-            });
-        }
-        return;
-    }
-
-    const int64_t clamped_ms = std::min<int64_t>(delay_ms, 1000);
-    const uint64_t generation =
-        g_delayed_pump_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const dispatch_time_t when =
-        dispatch_time(DISPATCH_TIME_NOW, clamped_ms * NSEC_PER_MSEC);
-
-    dispatch_after(when, dispatch_get_main_queue(), ^{
-        if (g_delayed_pump_generation.load(std::memory_order_acquire) != generation) {
-            return;
-        }
-        prism_cef_do_message_loop_work();
-    });
+    schedule_external_message_pump_work(delay_ms);
 }
 
 const char *cef_resource_type_to_cstr(CefRequest::ResourceType type) noexcept {
@@ -7972,6 +8056,30 @@ void prism_cef_install_nsapplication(void) {
     }
 }
 
+int64_t prism_cef_external_pump_max_timer_delay_ms(void) {
+    return kMaxExternalPumpTimerDelayMs;
+}
+
+int64_t prism_cef_compute_next_pump_delay_ms(
+    int64_t requested_delay_ms,
+    int64_t current_remaining_ms
+) {
+    if (requested_delay_ms <= 0) {
+        return 0;
+    }
+    const int64_t clamped = std::clamp<int64_t>(requested_delay_ms, 1, kMaxExternalPumpTimerDelayMs);
+    if (current_remaining_ms < 0) {
+        return clamped;
+    }
+    return std::min<int64_t>(clamped, current_remaining_ms);
+}
+
+bool prism_cef_should_wake_pump_for_nsevent_type(int64_t event_type) {
+    return event_type == static_cast<int64_t>(NSEventTypeFlagsChanged)
+        || event_type == static_cast<int64_t>(NSEventTypeKeyDown)
+        || event_type == static_cast<int64_t>(NSEventTypeKeyUp);
+}
+
 void prism_cef_do_message_loop_work(void) {
     if (![NSThread isMainThread]) {
         return;
@@ -7987,30 +8095,49 @@ void prism_cef_do_message_loop_work(void) {
         return;
     }
 
-    g_last_pump_work_ns.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+    // Clear the currently armed timer before executing `CefDoMessageLoopWork()` so any fresh
+    // `OnScheduleMessagePumpWork(delay_ms)` emitted during this tick takes effect cleanly.
+    {
+        std::lock_guard<std::mutex> lock(g_pump_runloop_mutex);
+        g_pump_scheduled_fire_time = 0.0;
+        if (g_pump_timer != nullptr) {
+            CFRunLoopTimerSetNextFireDate(
+                g_pump_timer,
+                CFAbsoluteTimeGetCurrent() + kExternalPumpDistantFutureSec
+            );
+        }
+    }
+
+    const uint64_t work_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
 #if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
     CefDoMessageLoopWork();
 #endif
 
+    const uint64_t work_end_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t elapsed_ms = (work_end_ns >= work_start_ns)
+        ? ((work_end_ns - work_start_ns) / NSEC_PER_MSEC)
+        : 0;
+
     g_in_message_loop_work.store(false, std::memory_order_release);
 
+    if (!g_runtime_initialized.load(std::memory_order_acquire)
+        || g_shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+
     if (g_reentrant_pump_requested.exchange(false, std::memory_order_acq_rel)) {
-        if (g_runtime_initialized.load(std::memory_order_acquire)
-            && !g_shutting_down.load(std::memory_order_acquire)) {
-            // Coalesce reentrant requests over one frame interval (16ms) instead of tight zero-delay
-            // recursion so nested runloops cannot starve AppKit input or scrolling.
-            const uint64_t generation =
-                g_delayed_pump_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-            const dispatch_time_t when =
-                dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC);
-            dispatch_after(when, dispatch_get_main_queue(), ^{
-                if (g_delayed_pump_generation.load(std::memory_order_acquire) != generation) {
-                    return;
-                }
-                prism_cef_do_message_loop_work();
-            });
-        }
+        // Yield back to AppKit's current run-loop turn so input/IME events drain first, then
+        // resume immediately (0ms via `CFRunLoopSource` for fast turns, or 2ms breather if heavy).
+        schedule_external_message_pump_work(elapsed_ms < 8 ? 0 : 2);
+        return;
+    }
+
+    // Enforce CEF's documented 33ms maximum interval ceiling (`cef_app.h`) in `kCFRunLoopCommonModes`
+    // without overwriting any earlier deadline already scheduled during `CefDoMessageLoopWork()`.
+    {
+        std::lock_guard<std::mutex> lock(g_pump_runloop_mutex);
+        arm_pump_timer_locked(CFAbsoluteTimeGetCurrent(), kMaxExternalPumpTimerDelayMs);
     }
 }
 
@@ -8144,10 +8271,7 @@ bool prism_cef_runtime_initialize(const char *cache_path) {
         );
     });
 
-    if (g_message_pump_driver == nil) {
-        g_message_pump_driver = [[PrismCefMessagePumpDriver alloc] init];
-    }
-    [g_message_pump_driver startFallbackTimer];
+    install_external_pump_on_main_runloop();
     schedule_message_pump_work_on_main(0);
     return true;
 #else
@@ -8164,21 +8288,8 @@ void prism_cef_runtime_shutdown(void) {
     }
 
     g_shutting_down.store(true, std::memory_order_release);
-    g_delayed_pump_generation.fetch_add(1, std::memory_order_acq_rel);
-    g_pump_work_scheduled.store(false, std::memory_order_release);
     g_reentrant_pump_requested.store(false, std::memory_order_release);
-
-    if (g_message_pump_driver != nil) {
-        if ([NSThread isMainThread]) {
-            [g_message_pump_driver stopFallbackTimer];
-        } else {
-            PrismCefMessagePumpDriver *driver = g_message_pump_driver;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [driver stopFallbackTimer];
-            });
-        }
-        g_message_pump_driver = nil;
-    }
+    teardown_external_pump_on_main_runloop();
 
 #if defined(PRISM_HAS_CEF) && PRISM_HAS_CEF
     {

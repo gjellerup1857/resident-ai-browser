@@ -76,7 +76,6 @@ public enum IntelligenceDashboardTab: String, CaseIterable, Identifiable, Sendab
 @MainActor
 public final class IntelligenceWorkspaceCoordinator: ObservableObject {
     public let researchController: AiReaderResearchController
-    public let selectionBar: SelectionActionBarController
     public let remodelEngine: PageRemodelingEngine
     public let radarEngine: CrossTabRadarEngine
     public let videoAssistant: VideoTimelineAssistant
@@ -88,19 +87,17 @@ public final class IntelligenceWorkspaceCoordinator: ObservableObject {
 
     public init(
         researchController: AiReaderResearchController,
-        selectionBar: SelectionActionBarController,
         remodelEngine: PageRemodelingEngine,
         radarEngine: CrossTabRadarEngine,
         videoAssistant: VideoTimelineAssistant
     ) {
         self.researchController = researchController
-        self.selectionBar = selectionBar
         self.remodelEngine = remodelEngine
         self.radarEngine = radarEngine
         self.videoAssistant = videoAssistant
     }
 
-    /// Convenience factory wiring all 5 native intelligence modules to a shared `DualTargetCdpBridge`,
+    /// Convenience factory wiring all native intelligence modules to a shared `DualTargetCdpBridge`,
     /// `OraAIClient`, and `OraAIConfigStore`.
     public convenience init(
         bridge: DualTargetCdpBridge,
@@ -117,7 +114,6 @@ public final class IntelligenceWorkspaceCoordinator: ObservableObject {
         )
         self.init(
             researchController: resolvedResearch,
-            selectionBar: SelectionActionBarController(securityGate: gate, dispatcher: dispatcher),
             remodelEngine: PageRemodelingEngine(securityGate: gate, dispatcher: dispatcher),
             radarEngine: CrossTabRadarEngine(securityGate: gate, dispatcher: dispatcher, bridge: bridge),
             videoAssistant: VideoTimelineAssistant(securityGate: gate, dispatcher: dispatcher)
